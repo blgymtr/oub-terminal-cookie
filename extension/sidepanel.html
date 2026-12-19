@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>oub Cookie</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #05070c;
+      --surface: #0b101b;
+      --card: #101726;
+      --line: #1d2940;
+      --fg: #eef3ff;
+      --mut: #8b9bb8;
+      --acc: #3b82f6;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font: 12.5px/1.48 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+    header {
+      flex: 0 0 auto;
+      padding: 10px 12px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .logo { width: 22px; height: 22px; border-radius: 6px; display: block; }
+    .brand { font-weight: 700; font-size: 13px; letter-spacing: .2px; }
+    .ver { font-size: 10px; color: var(--mut); }
+    .hdr-right { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+    .pill {
+      font-size: 10.5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--card);
+      color: var(--mut);
+      max-width: 135px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pill.in { color: #bbf7d0; border-color: #166534; background: #0b2618; }
+    .pill.out { color: #fecaca; border-color: #7f1d1d; background: #2a1014; }
+    #stopBtn {
+      font: inherit;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 7px;
+      border: 1px solid #881337;
+      background: #3f0e1c;
+      color: #fda4af;
+      cursor: pointer;
+    }
+    #stopBtn.paused { background: #0f3320; border-color: #15803d; color: #86efac; }
+    .tabs {
+      flex: 0 0 auto;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+      padding: 6px 10px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+    }
+    .tab {
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 6px 8px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--mut);
+      cursor: pointer;
+    }
+    .tab.active { background: var(--card); border-color: var(--line); color: var(--fg); }
+    main { flex: 1 1 auto; position: relative; overflow: hidden; }
+    .panel { position: absolute; inset: 0; display: none; flex-direction: column; }
+    .panel.active { display: flex; }
+    .scroll { flex: 1 1 auto; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .card-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .card-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px; color: var(--mut); }
+    .row-item {
+      display: flex;
+      gap: 7px;
+      align-items: flex-start;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px solid #18233a;
+    }
+    .row-item .ic { flex: 0 0 28px; font-size: 10.5px; font-weight: 700; }
+    .row-item.ok .ic { color: var(--ok); }
+    .row-item.fail .ic { color: var(--bad); }
+    .row-item .tx { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; }
+    .row-item .tm { display: block; font-size: 10px; color: var(--mut); }
+    .ctrls { display: flex; flex-wrap: wrap; gap: 6px; }
+    .btn {
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--line);
+      background: #142038;
+      color: var(--fg);
+      cursor: pointer;
+    }
+    .btn:hover { background: #1c2c4a; }
+    .btn.primary { background: var(--acc); border-color: var(--acc); color: #fff; }
+    .btn.danger { background: #3b111a; border-color: #7f1d1d; color: #fecaca; }
+    .btn:disabled { opacity: .45; cursor: not-allowed; }
+    input, select, textarea {
+      font: inherit;
+      width: 100%;
+      padding: 6px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: #080d17;
+      color: var(--fg);
+    }
+    textarea { min-height: 54px; resize: vertical; }
+    .inline-row { display: flex; gap: 6px; align-items: center; }
+    .inline-row > input { flex: 1 1 auto; }
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #132038;
+      border: 1px solid var(--line);
+      color: var(--fg);
+    }
+    .chip button {
+      border: 0;
+      background: transparent;
+      color: var(--mut);
+      cursor: pointer;
+      padding: 0 2px;
+      font-weight: 700;
+    }
+    .tags { display: flex; flex-wrap: wrap; gap: 4px; }
+    .tag {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: #17233a;
+      color: var(--mut);
+    }
+    .tag.ok { background: #0f2e1d; color: #86efac; }
+    .tag.warn { background: #362508; color: #fcd34d; }
+    .tag.bad { background: #3b111a; color: #fca5a5; }
+    .tag.acc { background: #10264a; color: #93c5fd; }
+    .muted { color: var(--mut); font-size: 11px; }
+    .acct-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px;
+      border-radius: 8px;
+      background: #080d17;
+      border: 1px solid var(--line);
+    }
+    .acct-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    pre {
+      margin: 0;
+      padding: 8px;
+      border-radius: 8px;
+      background: #080d17;
+      border: 1px solid var(--line);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 28vh;
+      overflow: auto;
+      font: 11px/1.45 ui-monospace, Consolas, monospace;
+    }
+    .composer {
+      flex: 0 0 auto;
+      display: flex;
+      gap: 6px;
+      padding: 8px 10px;
+      background: var(--surface);
+      border-top: 1px solid var(--line);
+    }
+    .composer input { flex: 1 1 auto; }
+    .chk-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--mut); }
+    .chk-row input { width: auto; }
+    .status-bar {
+      flex: 0 0 auto;
+      padding: 4px 12px;
+      background: #070b13;
+      border-top: 1px solid var(--line);
+      font-size: 10.5px;
+      color: var(--mut);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <img class="logo" src="icons/icon48.png" alt="oub" />
+    <div>
+      <div class="brand">oub Cookie <span class="ver">v2.0</span></div>
+    </div>
+    <div class="hdr-right">
+      <span id="scopePill" class="pill out">OUT-OF-SCOPE</span>
+      <button id="stopBtn" type="button">STOP</button>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="hunt" type="button">Hunt</button>
+    <button class="tab" data-tab="vault" type="button">Vault</button>
+    <button class="tab" data-tab="audit" type="button">Audit</button>
+    <button class="tab" data-tab="ai" type="button">AI</button>
+  </div>
+
+  <main>
+    <!-- HUNT TAB -->
+    <section class="panel active" id="tab-hunt">
+      <div class="scroll" id="feed"></div>
+      <div style="padding: 0 12px 8px; display:flex; flex-direction:column; gap:6px;">
+        <div class="ctrls">
+          <button class="btn primary" id="btn-snapshot" type="button">Snapshot</button>
+          <button class="btn" id="btn-read" type="button">Read</button>
+          <button class="btn" id="btn-shot" type="button">Shot</button>
+          <button class="btn" id="btn-hud" type="button">HUD</button>
+          <button class="btn" id="btn-clear-feed" type="button">Clear</button>
+        </div>
+        <pre id="out" class="muted">Add an authorized target domain in Vault > Scope, then run Snapshot or ask your AI below.</pre>
+      </div>
+      <div class="composer">
+        <input id="prompt" placeholder="Ask your AI, or run /snapshot, /read, /click o1, /type o1 text, /goto https://..." autocomplete="off" />
+        <button class="btn primary" id="btn-send" type="button">Send</button>
+      </div>
+    </section>
+
+    <!-- VAULT TAB -->
+    <section class="panel" id="tab-vault">
+      <div class="scroll">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Authorized Scope Allowlist (Fail-Closed)</span>
+            <button class="btn primary" id="btn-scope-cur" type="button">+ Current Tab</button>
+          </div>
+          <div class="inline-row">
+            <input id="scopeInput" placeholder="e.g. app.target.com or *.target.com" autocomplete="off" />
+            <button class="btn" id="btn-scope-add" type="button">Add</button>
+          </div>
+          <div id="scopeChips" class="chips"></div>
+          <div class="muted">Personal, bank, email, AI, and bounty-platform domains are permanently blocked by PROTECTED_HOSTS.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Local A / B / C Session Vault</span>
+            <button class="btn" id="btn-logout" type="button">Logout Tab</button>
+          </div>
+          <div id="vaultList" style="display:flex; flex-direction:column; gap:7px;"></div>
+          <div class="ctrls">
+            <button class="btn danger" id="btn-wipe" type="button">Wipe All Local Vault &amp; Findings</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- AUDIT TAB -->
+    <section class="panel" id="tab-audit">
+      <div class="scroll">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">JWT Claims &amp; Crypto Inspector</span>
+            <button class="btn primary" id="btn-refresh-audit" type="button">Refresh</button>
+          </div>
+          <div id="jwtList" style="display:flex; flex-direction:column; gap:6px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Live Cookie Editor (In-Scope Only)</span>
+          </div>
+          <div id="cookieList" style="display:flex; flex-direction:column; gap:6px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Passive Security Findings</span>
+          </div>
+          <div id="findingsList" style="display:flex; flex-direction:column; gap:6px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- BYO-AI TAB -->
+    <section class="panel" id="tab-ai">
+      <div class="scroll">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Bring Your Own AI (Zero-Telemetry)</span>
+          </div>
+          <div class="muted">Connect any OpenAI-compatible API or local Ollama. Raw cookies, JWTs, and API keys are automatically redacted before any prompt leaves your browser.</div>
+          <label class="muted" for="aiPreset">Provider Preset</label>
+          <select id="aiPreset">
+            <option value="ollama">Ollama (Local 127.0.0.1:11434 -- Private, No Key)</option>
+            <option value="openrouter">OpenRouter (https://openrouter.ai/api/v1)</option>
+            <option value="deepseek">DeepSeek (https://api.deepseek.com/v1)</option>
+            <option value="openai">OpenAI (https://api.openai.com/v1)</option>
+            <option value="groq">Groq (https://api.groq.com/openai/v1)</option>
+            <option value="custom">Custom HTTPS / Localhost Endpoint</option>
+          </select>
+          <label class="muted" for="aiBaseUrl">Base URL (HTTPS or 127.0.0.1 only)</label>
+          <input id="aiBaseUrl" placeholder="https://openrouter.ai/api/v1" autocomplete="off" />
+          <label class="muted" for="aiModel">Model ID</label>
+          <input id="aiModel" placeholder="e.g. deepseek/deepseek-chat or qwen2.5-coder:7b" autocomplete="off" />
+          <label class="muted" for="aiKey">API Key (stored locally in chrome.storage.local only)</label>
+          <input id="aiKey" type="password" placeholder="Leave blank for local Ollama" autocomplete="off" />
+          <label class="chk-row">
+            <input id="aiAllowJs" type="checkbox" />
+            <span>Allow AI to execute run_js via CDP (off by default -- safer off)</span>
+          </label>
+          <label class="muted" for="aiPersona">System Persona / Rules</label>
+          <textarea id="aiPersona"></textarea>
+          <div class="ctrls">
+            <button class="btn primary" id="btn-save-ai" type="button">Save AI Settings</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="status-bar" id="statusBar">Ready -- 100% local, zero telemetry.</div>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

@@ -1,0 +1,434 @@
+'use strict';
+// sidepanel.js -- oub Cookie v2.0.0 UI controller.
+// Safe DOM rendering only -- strictly createElement + textContent. Pure ASCII.
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const feed = $('feed');
+  const out = $('out');
+  const statusBar = $('statusBar');
+  const scopePill = $('scopePill');
+  const stopBtn = $('stopBtn');
+  let paused = false;
+
+  const AI_PRESETS = {
+    ollama: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5-coder:7b' },
+    openrouter: { baseUrl: 'https://openrouter.ai/api/v1', model: 'deepseek/deepseek-chat' },
+    deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+    openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1-mini' },
+    groq: { baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
+  };
+
+  function send(msg) {
+    return new Promise((resolve) => {
+      try { chrome.runtime.sendMessage(msg, (r) => resolve(r)); } catch { resolve(null); }
+    });
+  }
+
+  function setStatus(text) {
+    statusBar.textContent = String(text || '');
+  }
+
+  function clearNode(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function makeTag(text, cls) {
+    const s = document.createElement('span');
+    s.className = 'tag' + (cls ? ' ' + cls : '');
+    s.textContent = String(text || '');
+    return s;
+  }
+
+  function addFeedRow(text, ok, at) {
+    const row = document.createElement('div');
+    row.className = 'row-item ' + (ok ? 'ok' : 'fail');
+    const ic = document.createElement('span');
+    ic.className = 'ic';
+    ic.textContent = ok ? '[ok]' : '[x]';
+    const tx = document.createElement('span');
+    tx.className = 'tx';
+    const tm = document.createElement('span');
+    tm.className = 'tm';
+    tm.textContent = at ? new Date(at).toLocaleTimeString() : '';
+    tx.appendChild(tm);
+    tx.appendChild(document.createTextNode(String(text || '')));
+    row.appendChild(ic);
+    row.appendChild(tx);
+    feed.appendChild(row);
+    while (feed.children.length > 180) feed.removeChild(feed.firstChild);
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function showOutput(data) {
+    if (data == null) { out.textContent = '(no response)'; return; }
+    if (typeof data === 'string') { out.textContent = data; return; }
+    if (data.reply) { out.textContent = data.reply; return; }
+    if (data.items && Array.isArray(data.items)) {
+      const lines = [String(data.count | 0) + ' element(s) on ' + (data.url || '')];
+      for (const it of data.items.slice(0, 60)) {
+        lines.push(it.id + ' [' + it.tag + (it.type ? ':' + it.type : '') + '] ' + (it.text || it.name || it.href || ''));
+      }
+      out.textContent = lines.join('\n');
+      return;
+    }
+    if (typeof data.dataUrl === 'string' && data.dataUrl.indexOf('data:image') === 0) {
+      out.textContent = 'Screenshot captured (' + data.dataUrl.length + ' bytes)';
+      return;
+    }
+    out.textContent = JSON.stringify(data, null, 2).slice(0, 12000);
+  }
+
+  // Tab switching
+  for (const btn of document.querySelectorAll('.tab')) {
+    btn.addEventListener('click', () => {
+      const tab = btn.dataset.tab;
+      for (const b of document.querySelectorAll('.tab')) b.classList.toggle('active', b === btn);
+      for (const p of document.querySelectorAll('.panel')) p.classList.toggle('active', p.id === 'tab-' + tab);
+      if (tab === 'audit') refreshAudit();
+      if (tab === 'vault') refreshStatus();
+    });
+  }
+
+  function setPausedUi(p) {
+    paused = !!p;
+    stopBtn.textContent = paused ? 'RESUME' : 'STOP';
+    stopBtn.classList.toggle('paused', paused);
+  }
+
+  function renderScopeChips(hosts) {
+    const wrap = $('scopeChips');
+    clearNode(wrap);
+    if (!hosts.length) {
+      const m = document.createElement('span');
+      m.className = 'muted';
+      m.textContent = 'No domains added yet (fail-closed: everything blocked).';
+      wrap.appendChild(m);
+      return;
+    }
+    for (const h of hosts) {
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      chip.appendChild(document.createTextNode(h));
+      const x = document.createElement('button');
+      x.type = 'button';
+      x.textContent = 'x';
+      x.title = 'Remove ' + h;
+      x.addEventListener('click', async () => {
+        const r = await send({ type: 'oub-scope-remove', entry: h });
+        if (r && r.ok) { setStatus('Removed scope: ' + h); refreshStatus(); }
+      });
+      chip.appendChild(x);
+      wrap.appendChild(chip);
+    }
+  }
+
+  function renderVault(vault, activeAcct) {
+    const wrap = $('vaultList');
+    clearNode(wrap);
+    for (const acct of ['A', 'B', 'C']) {
+      const slot = vault && vault[acct];
+      const saved = !!(slot && slot.saved);
+      const a = (slot && slot.analysis) || {};
+
+      const box = document.createElement('div');
+      box.className = 'acct-row';
+
+      const top = document.createElement('div');
+      top.className = 'acct-top';
+      const title = document.createElement('div');
+      const strong = document.createElement('b');
+      strong.textContent = 'Account ' + acct + (activeAcct === acct && saved ? ' (active)' : '');
+      const sub = document.createElement('div');
+      sub.className = 'muted';
+      sub.textContent = saved ? (slot.host + ' -- saved ' + new Date(slot.capturedAt).toLocaleTimeString()) : 'Empty -- log in on in-scope tab and click Save';
+      title.appendChild(strong);
+      title.appendChild(sub);
+
+      const acts = document.createElement('div');
+      acts.className = 'ctrls';
+
+      const saveBtn = document.createElement('button');
+      saveBtn.className = 'btn primary';
+      saveBtn.type = 'button';
+      saveBtn.textContent = 'Save';
+      saveBtn.addEventListener('click', async () => {
+        const r = await send({ type: 'oub-vault-save', account: acct });
+        setStatus(r && r.ok ? 'Saved Account ' + acct + ' (' + r.host + ')' : (r && r.error) || 'Save failed');
+        refreshStatus();
+      });
+
+      const swBtn = document.createElement('button');
+      swBtn.className = 'btn';
+      swBtn.type = 'button';
+      swBtn.textContent = 'Switch';
+      swBtn.disabled = !saved;
+      swBtn.addEventListener('click', async () => {
+        const r = await send({ type: 'oub-vault-switch', account: acct });
+        setStatus(r && r.ok ? 'Switched to Account ' + acct : (r && r.error) || 'Switch failed');
+        refreshStatus();
+      });
+
+      const curlBtn = document.createElement('button');
+      curlBtn.className = 'btn';
+      curlBtn.type = 'button';
+      curlBtn.textContent = 'cURL';
+      curlBtn.disabled = !saved;
+      curlBtn.addEventListener('click', async () => {
+        const r = await send({ type: 'oub-vault-export-curl', account: acct });
+        if (r && r.ok && r.curl) {
+          try { await navigator.clipboard.writeText(r.curl); setStatus('Copied Account ' + acct + ' cURL to clipboard'); }
+          catch { setStatus('Clipboard blocked'); }
+        }
+      });
+
+      acts.appendChild(saveBtn);
+      acts.appendChild(swBtn);
+      acts.appendChild(curlBtn);
+      top.appendChild(title);
+      top.appendChild(acts);
+      box.appendChild(top);
+
+      if (saved) {
+        const tags = document.createElement('div');
+        tags.className = 'tags';
+        tags.appendChild(makeTag((a.cookieCount || 0) + 'c', 'acc'));
+        tags.appendChild(makeTag((a.storageKeys || 0) + 'st'));
+        if (a.jwtAlg) tags.appendChild(makeTag(a.jwtAlg, a.jwtAlg.toLowerCase() === 'none' ? 'bad' : ''));
+        if (typeof a.expiresInMin === 'number') {
+          tags.appendChild(makeTag(a.expiresInMin <= 0 ? 'EXPIRED' : 'exp:' + a.expiresInMin + 'm', a.expiresInMin <= 0 ? 'bad' : a.expiresInMin < 15 ? 'warn' : 'ok'));
+        }
+        if (a.xssAtoRisk === 'HIGH') tags.appendChild(makeTag('XSS->ATO', 'warn'));
+        if (a.crossSiteCsrfRisk) tags.appendChild(makeTag('SameSite=None', 'warn'));
+        if (a.cookieTossingNames && a.cookieTossingNames.length) tags.appendChild(makeTag('toss:' + a.cookieTossingNames.length, 'warn'));
+        box.appendChild(tags);
+      }
+      wrap.appendChild(box);
+    }
+  }
+
+  let aiLoadedOnce = false;
+  async function refreshStatus() {
+    const r = await send({ type: 'oub-status' });
+    if (!r || !r.ok) return;
+    setPausedUi(r.paused);
+    if (r.inScope) {
+      scopePill.textContent = 'IN: ' + r.tabHost;
+      scopePill.className = 'pill in';
+    } else if (r.protectedHost) {
+      scopePill.textContent = 'PROTECTED';
+      scopePill.className = 'pill out';
+    } else {
+      scopePill.textContent = r.tabHost ? 'OUT: ' + r.tabHost : 'NO TAB';
+      scopePill.className = 'pill out';
+    }
+    renderScopeChips(r.scopeHosts || []);
+    renderVault(r.vault || {}, r.activeAccount);
+    if (!aiLoadedOnce && r.ai) {
+      aiLoadedOnce = true;
+      $('aiPreset').value = r.ai.preset || 'ollama';
+      $('aiBaseUrl').value = r.ai.baseUrl || '';
+      $('aiModel').value = r.ai.model || '';
+      $('aiAllowJs').checked = !!r.ai.allowAiJs;
+      $('aiPersona').value = r.ai.persona || '';
+      if (r.ai.hasKey) $('aiKey').placeholder = '(saved locally -- leave blank to keep existing key)';
+    }
+  }
+
+  async function refreshAudit() {
+    // JWTs
+    const jr = await send({ type: 'oub-inspect-jwt' });
+    const jwtWrap = $('jwtList');
+    clearNode(jwtWrap);
+    const jwts = (jr && Array.isArray(jr.jwts)) ? jr.jwts : [];
+    if (!jwts.length) {
+      const m = document.createElement('div');
+      m.className = 'muted';
+      m.textContent = jr && jr.blocked ? 'Scope Guard: active tab is out-of-scope or protected.' : 'No JWT detected on active in-scope tab.';
+      jwtWrap.appendChild(m);
+    } else {
+      for (const j of jwts) {
+        const box = document.createElement('div');
+        box.className = 'acct-row';
+        const hdr = document.createElement('b');
+        hdr.textContent = j.source + ' [' + (j.alg || '?') + ']';
+        const pre = document.createElement('pre');
+        pre.textContent = JSON.stringify({ claims: j.claims, warnings: j.warnings }, null, 2);
+        box.appendChild(hdr);
+        box.appendChild(pre);
+        jwtWrap.appendChild(box);
+      }
+    }
+
+    // Live cookies
+    const cr = await send({ type: 'oub-list-cookies' });
+    const cWrap = $('cookieList');
+    clearNode(cWrap);
+    const cookies = (cr && Array.isArray(cr.cookies)) ? cr.cookies : [];
+    if (!cookies.length) {
+      const m = document.createElement('div');
+      m.className = 'muted';
+      m.textContent = cr && cr.blocked ? 'Scope Guard: active tab is out-of-scope or protected.' : 'No cookies on active in-scope tab.';
+      cWrap.appendChild(m);
+    } else {
+      for (const c of cookies.slice(0, 30)) {
+        const box = document.createElement('div');
+        box.className = 'acct-row';
+        const top = document.createElement('div');
+        top.className = 'acct-top';
+        const nameEl = document.createElement('b');
+        nameEl.textContent = c.name;
+        const tags = document.createElement('div');
+        tags.className = 'tags';
+        tags.appendChild(makeTag(c.httpOnly ? 'HttpOnly' : 'JS-READ', c.httpOnly ? 'ok' : 'warn'));
+        tags.appendChild(makeTag(c.secure ? 'Secure' : 'NoSecure', c.secure ? 'ok' : 'warn'));
+        if (c.sameSite) tags.appendChild(makeTag(String(c.sameSite)));
+        top.appendChild(nameEl);
+        top.appendChild(tags);
+
+        const editRow = document.createElement('div');
+        editRow.className = 'inline-row';
+        const valIn = document.createElement('input');
+        valIn.value = c.value || '';
+        const setBtn = document.createElement('button');
+        setBtn.className = 'btn';
+        setBtn.type = 'button';
+        setBtn.textContent = 'Set';
+        setBtn.addEventListener('click', async () => {
+          const r = await send({ type: 'oub-edit-cookie', name: c.name, value: valIn.value, path: c.path, secure: c.secure, httpOnly: c.httpOnly });
+          setStatus(r && r.ok ? 'Updated cookie ' + c.name : (r && r.error) || 'Update failed');
+        });
+        const delBtn = document.createElement('button');
+        delBtn.className = 'btn danger';
+        delBtn.type = 'button';
+        delBtn.textContent = 'Del';
+        delBtn.addEventListener('click', async () => {
+          const r = await send({ type: 'oub-edit-cookie', name: c.name, remove: true });
+          setStatus(r && r.ok ? 'Removed cookie ' + c.name : (r && r.error) || 'Remove failed');
+          refreshAudit();
+        });
+        editRow.appendChild(valIn);
+        editRow.appendChild(setBtn);
+        editRow.appendChild(delBtn);
+
+        box.appendChild(top);
+        box.appendChild(editRow);
+        cWrap.appendChild(box);
+      }
+    }
+
+    // Passive findings
+    const fr = await send({ type: 'oub-findings' });
+    const fWrap = $('findingsList');
+    clearNode(fWrap);
+    const list = (fr && Array.isArray(fr.findings)) ? fr.findings : [];
+    if (!list.length) {
+      const m = document.createElement('div');
+      m.className = 'muted';
+      m.textContent = 'No passive findings logged yet.';
+      fWrap.appendChild(m);
+    } else {
+      for (const f of list.slice().reverse().slice(0, 30)) {
+        const box = document.createElement('div');
+        box.className = 'acct-row';
+        const top = document.createElement('div');
+        top.className = 'acct-top';
+        const sevCls = f.severity === 'critical' || f.severity === 'high' ? 'bad' : f.severity === 'medium' ? 'warn' : 'acc';
+        top.appendChild(makeTag(String(f.severity || 'info').toUpperCase() + ' | ' + f.kind, sevCls));
+        const hostEl = document.createElement('span');
+        hostEl.className = 'muted';
+        hostEl.textContent = (f.host || '') + (f.path || '');
+        top.appendChild(hostEl);
+        const det = document.createElement('div');
+        det.textContent = (f.cookieName ? '[' + f.cookieName + '] ' : '') + (f.detail || '');
+        box.appendChild(top);
+        box.appendChild(det);
+        fWrap.appendChild(box);
+      }
+    }
+  }
+
+  // Controls
+  $('btn-snapshot').addEventListener('click', async () => { showOutput(await send({ type: 'oub-local-drive', op: 'snapshot' })); });
+  $('btn-read').addEventListener('click', async () => { showOutput(await send({ type: 'oub-local-drive', op: 'read' })); });
+  $('btn-shot').addEventListener('click', async () => { showOutput(await send({ type: 'oub-local-drive', op: 'screenshot' })); });
+  $('btn-hud').addEventListener('click', async () => { showOutput(await send({ type: 'oub-local-drive', op: 'hud', show: true, text: 'active', ms: 3000 })); });
+  $('btn-clear-feed').addEventListener('click', () => { clearNode(feed); out.textContent = 'Ready.'; });
+
+  stopBtn.addEventListener('click', async () => {
+    const next = !paused;
+    await chrome.storage.local.set({ paused: next });
+    setPausedUi(next);
+    addFeedRow(next ? 'STOP activated -- all driving paused' : 'Resumed', true, Date.now());
+    setStatus(next ? 'STOP active' : 'Ready');
+  });
+
+  $('btn-scope-add').addEventListener('click', async () => {
+    const val = $('scopeInput').value.trim();
+    if (!val) return;
+    const r = await send({ type: 'oub-scope-add', entry: val });
+    if (r && r.ok) { $('scopeInput').value = ''; setStatus('Added to scope: ' + r.entry); refreshStatus(); }
+    else setStatus((r && r.error) || 'Scope add refused');
+  });
+  $('btn-scope-cur').addEventListener('click', async () => {
+    const r = await send({ type: 'oub-scope-add-current' });
+    if (r && r.ok) { setStatus('Added current tab to scope: ' + r.entry); refreshStatus(); }
+    else setStatus((r && r.error) || 'Current tab blocked by Scope Guard');
+  });
+  $('btn-logout').addEventListener('click', async () => {
+    const r = await send({ type: 'oub-vault-logout' });
+    setStatus(r && r.ok ? 'Cleared ' + r.removed + ' cookies on ' + r.host : (r && r.error) || 'Logout failed');
+  });
+  $('btn-wipe').addEventListener('click', async () => {
+    const r = await send({ type: 'oub-wipe-all' });
+    if (r && r.ok) { setStatus('Wiped all local vault data & findings'); refreshStatus(); refreshAudit(); }
+  });
+  $('btn-refresh-audit').addEventListener('click', refreshAudit);
+
+  // BYO-AI controls
+  $('aiPreset').addEventListener('change', () => {
+    const p = AI_PRESETS[$('aiPreset').value];
+    if (p) { $('aiBaseUrl').value = p.baseUrl; $('aiModel').value = p.model; }
+  });
+  $('btn-save-ai').addEventListener('click', async () => {
+    const keyVal = $('aiKey').value.trim();
+    const payload = {
+      type: 'oub-save-ai',
+      preset: $('aiPreset').value,
+      baseUrl: $('aiBaseUrl').value.trim(),
+      model: $('aiModel').value.trim(),
+      allowAiJs: $('aiAllowJs').checked,
+      persona: $('aiPersona').value,
+    };
+    if (keyVal) payload.apiKey = keyVal;
+    const r = await send(payload);
+    if (r && r.ok) { $('aiKey').value = ''; $('aiKey').placeholder = '(saved locally)'; setStatus('AI settings saved locally'); }
+    else setStatus((r && r.error) || 'Invalid AI settings');
+  });
+
+  // Bottom prompt composer
+  async function submitPrompt() {
+    const box = $('prompt');
+    const text = box.value.trim();
+    if (!text) return;
+    box.value = '';
+    addFeedRow('> ' + text, true, Date.now());
+    setStatus('Running...');
+    const r = await send({ type: 'oub-prompt', text });
+    showOutput(r);
+    setStatus(r && r.ok ? 'Done' : (r && r.error) || 'Failed');
+  }
+  $('btn-send').addEventListener('click', submitPrompt);
+  $('prompt').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitPrompt(); } });
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.type === 'oub-activity-update' && msg.entry) {
+      addFeedRow(msg.entry.text, msg.entry.ok, msg.entry.at);
+    }
+  });
+  send({ type: 'oub-activity' }).then((r) => {
+    if (r && Array.isArray(r.entries)) for (const e of r.entries.slice(-50)) addFeedRow(e.text, e.ok, e.at);
+  });
+
+  refreshStatus();
+  setInterval(refreshStatus, 5000);
+})();

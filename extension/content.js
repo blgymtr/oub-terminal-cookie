@@ -1,0 +1,317 @@
+// Content script bridge: forwards passive events from page-hook.js to background.js,
+// collects on-demand auth headers + localStorage/sessionStorage snapshots on Save,
+// and applies/clears storage cleanly on Account A/B switch or Logout.
+(() => {
+  const TAG = '__OUB_LINK_EVENT__';
+  window.addEventListener('message', (ev) => {
+    if (ev.source !== window || !ev.data) return;
+    if (ev.data[TAG] === true) {
+      try {
+        chrome.runtime.sendMessage({
+          type: 'oub-event',
+          kind: ev.data.kind,
+          payload: ev.data.payload,
+          host: ev.data.host || location.hostname,
+        });
+      } catch { /* extension reloaded */ }
+      return;
+    }
+    if (ev.data.__OUB_AUTH_ROTATED__ === true && typeof ev.data.authorization === 'string') {
+      try {
+        chrome.runtime.sendMessage({
+          type: 'oub-auth-rotated',
+          pageHost: ev.data.pageHost || location.hostname,
+          apiHost: ev.data.apiHost || location.hostname,
+          authorization: ev.data.authorization,
+        });
+      } catch { /* extension reloaded */ }
+    }
+  });
+
+  function snapshotStorage() {
+    const out = { local: {}, session: {} };
+    let total = 0;
+    const MAX_TOTAL = 60 * 1024;
+    for (const [name, store] of [['local', window.localStorage], ['session', window.sessionStorage]]) {
+      try {
+        if (!store) continue;
+        for (let i = 0; i < Math.min(store.length, 60); i++) {
+          const k = store.key(i);
+          if (!k) continue;
+          const v = store.getItem(k) || '';
+          if (v.length > 8192 || total + k.length + v.length > MAX_TOTAL) continue;
+          out[name][k] = v;
+          total += k.length + v.length;
+        }
+      } catch { /* storage blocked */ }
+    }
+    return out;
+  }
+
+  // ---- Active page control (OUB-COOKIE v1.3): stable-id snapshot, structured read, and one action. ----
+  // Elements get a stable integer id (data-oub-id) so an agent never guesses a CSS selector.
+  let __oubSeq = 0;
+  function ensureId(el) {
+    let id = el.getAttribute('data-oub-id');
+    if (!id) { id = 'o' + (++__oubSeq); el.setAttribute('data-oub-id', id); }
+    return id;
+  }
+  function isVisible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    let s;
+    try { s = getComputedStyle(el); } catch { return true; }
+    return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+  }
+  function buildSnapshot() {
+    const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[onclick],[contenteditable="true"]';
+    let els = [];
+    try { els = [...document.querySelectorAll(sel)].filter(isVisible).slice(0, 200); } catch { els = []; }
+    const items = els.map((el) => ({
+      id: ensureId(el),
+      tag: el.tagName.toLowerCase(),
+      type: (el.getAttribute('type') || '').slice(0, 20),
+      name: (el.getAttribute('name') || el.id || '').slice(0, 60),
+      text: (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+      href: el.tagName === 'A' ? (el.getAttribute('href') || '').slice(0, 200) : '',
+      disabled: !!el.disabled,
+    }));
+    return { ok: true, url: location.href, title: document.title, count: items.length, items };
+  }
+  function buildRead() {
+    const text = (document.body && document.body.innerText || '').replace(/\s+/g, ' ').trim();
+    let headings = [];
+    try { headings = [...document.querySelectorAll('h1,h2,h3')].slice(0, 30).map((h) => (h.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120)).filter(Boolean); } catch { /* ignore */ }
+    return { ok: true, url: location.href, title: document.title, headings, text: text.slice(0, 4000) };
+  }
+  function elById(id) {
+    if (!id) return null;
+    try { const q = document.querySelector(`[data-oub-id="${String(id).replace(/["\\]/g, '')}"]`); if (q) return q; } catch { /* ignore */ }
+    return document.getElementById(String(id));
+  }
+  function setInputValue(node, val) {
+    node.focus();
+    const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
+      || Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+    if (proto && proto.set) proto.set.call(node, val); else node.value = val;
+    node.dispatchEvent(new Event('input', { bubbles: true }));
+    node.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  const DESTRUCTIVE_CLICK_RE = /\b(delete\s+(?:my\s+)?account|close\s+(?:my\s+)?account|deactivate\s+account|delete\s+(?:org|organization|workspace|team|project|all)|wipe\s+all|purge\s+all|permanently\s+delete|terminate\s+account|confirm\s+purchase|place\s+order|complete\s+order|pay\s+now|send\s+payment|wire\s+transfer|transfer\s+funds|withdraw\s+all|revoke\s+all)\b/i;
+  function elementLabel(el) {
+    return [el.innerText, el.value, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('name')]
+      .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+  }
+  function performAct(msg) {
+    const op = String(msg.op || '');
+    showHud(op + (msg.id ? ' ' + msg.id : ''));
+    let el = null;
+    if (msg.selector) { try { el = document.querySelector(String(msg.selector)); } catch { el = null; } }
+    if (!el && msg.id) el = elById(msg.id);
+    try {
+      if (op === 'click') {
+        if (!el) return { ok: false, error: 'element not found' };
+        const lbl = elementLabel(el);
+        if (DESTRUCTIVE_CLICK_RE.test(lbl)) {
+          return { ok: false, error: `Refused destructive/financial click ("${lbl.slice(0, 60)}") -- requires explicit human action` };
+        }
+        el.scrollIntoView({ block: 'center' });
+        el.click();
+      }
+      else if (op === 'type') { if (!el) return { ok: false, error: 'element not found' }; setInputValue(el, String(msg.value == null ? '' : msg.value)); }
+      else if (op === 'select') { if (!el) return { ok: false, error: 'element not found' }; el.value = String(msg.value == null ? '' : msg.value); el.dispatchEvent(new Event('change', { bubbles: true })); }
+      else if (op === 'press') { const node = el || document.activeElement || document.body; node.dispatchEvent(new KeyboardEvent('keydown', { key: String(msg.key || 'Enter'), bubbles: true })); node.dispatchEvent(new KeyboardEvent('keyup', { key: String(msg.key || 'Enter'), bubbles: true })); }
+      else if (op === 'hover') { if (!el) return { ok: false, error: 'element not found' }; el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); }
+      else if (op === 'scroll') { window.scrollBy(0, Number(msg.deltaY) || 500); }
+      else if (op === 'rightclick') { if (!el) return { ok: false, error: 'element not found' }; el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); }
+      else if (op === 'focus') { if (!el) return { ok: false, error: 'element not found' }; el.focus(); }
+      else if (op === 'clear') { if (!el) return { ok: false, error: 'element not found' }; setInputValue(el, ''); }
+      else if (op === 'text') { if (!el) return { ok: false, error: 'element not found' }; return { ok: true, op, text: (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 2000) }; }
+      else if (op === 'drag') {
+        const to = elById(msg.to) || (msg.toSelector ? (() => { try { return document.querySelector(String(msg.toSelector)); } catch { return null; } })() : null);
+        if (!el || !to) return { ok: false, error: 'drag needs a source and a target element' };
+        const r1 = el.getBoundingClientRect(); const r2 = to.getBoundingClientRect();
+        const fire = (node, type, x, y) => node.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+        fire(el, 'mousedown', r1.left + r1.width / 2, r1.top + r1.height / 2);
+        fire(to, 'mousemove', r2.left + r2.width / 2, r2.top + r2.height / 2);
+        fire(to, 'mouseup', r2.left + r2.width / 2, r2.top + r2.height / 2);
+      }
+      else if (op === 'navigate') {
+        const u = String(msg.url || '');
+        if (!/^https?:\/\//i.test(u)) return { ok: false, error: 'navigate requires an http(s) url' };
+        location.href = u;
+      }
+      else return { ok: false, error: 'unknown op ' + op };
+    } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+    return { ok: true, op, ui: buildSnapshot() };
+  }
+
+  // ---- On-page HUD (OUB-COOKIE): a small badge so the person sees when the agent is driving. ----
+  let __hudTimer = null;
+  function ensureHud() {
+    let hud = document.getElementById('__oub_hud');
+    if (hud) return hud;
+    hud = document.createElement('div');
+    hud.id = '__oub_hud';
+    hud.setAttribute('aria-hidden', 'true');
+    hud.style.cssText = 'position:fixed;z-index:2147483647;top:10px;right:10px;padding:4px 8px;border-radius:6px;font:12px/1.4 system-ui,sans-serif;background:#0b1220;color:#e6edf7;opacity:0;transition:opacity .15s;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,.35)';
+    hud.textContent = 'OUB';
+    try { (document.documentElement || document.body).appendChild(hud); } catch { /* ignore */ }
+    return hud;
+  }
+  function showHud(text, ms) {
+    const hud = ensureHud();
+    hud.textContent = 'OUB ' + String(text || '').slice(0, 60);
+    hud.style.opacity = '1';
+    if (__hudTimer) clearTimeout(__hudTimer);
+    __hudTimer = setTimeout(() => { hud.style.opacity = '0'; }, Number(ms) || 1500);
+  }
+  function hideHud() { const hud = document.getElementById('__oub_hud'); if (hud) hud.style.opacity = '0'; }
+
+  // Read the mail tab: pull OTP codes and verification links from the current page (no network).
+  function extractMail() {
+    const text = ((document.body && document.body.innerText) || '') + '\n' + (document.documentElement ? document.documentElement.innerHTML.slice(0, 200000) : '');
+    const codes = new Set();
+    for (const m of text.matchAll(/(?:code|otp|pin|verification|verify)[^0-9]{0,24}(\d{4,8})\b/gi)) codes.add(m[1]);
+    for (const m of text.matchAll(/\b(\d{6})\b/g)) codes.add(m[1]);
+    const links = new Set();
+    for (const m of text.matchAll(/https?:\/\/[^\s"'<>)]+/gi)) {
+      const u = m[0].replace(/[.,;]+$/, '');
+      if (/unsubscribe|privacy|terms|logo|\.png|\.jpg|\.css/i.test(u)) continue;
+      if (/verif|confirm|reset|token|activate|magic|otp|code|login|signin/i.test(u)) links.add(u);
+    }
+    return { ok: true, op: 'mail', url: location.href, subject: document.title || '', codes: [...codes].slice(0, 10), links: [...links].slice(0, 10) };
+  }
+
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || typeof msg !== 'object') return false;
+    if (msg.type === 'oub-mail') { sendResponse(extractMail()); return false; }
+    if (msg.type === 'oub-hud') { if (msg.show === false) hideHud(); else showHud(msg.text || 'active', msg.ms); sendResponse({ ok: true }); return false; }
+    if (msg.type === 'oub-snapshot') { sendResponse(buildSnapshot()); return false; }
+    if (msg.type === 'oub-read') { sendResponse(buildRead()); return false; }
+    if (msg.type === 'oub-act') { sendResponse(performAct(msg)); return false; }
+    if (msg.type === 'oub-collect-auth') {
+      const reqId = Math.random().toString(36).slice(2, 10);
+      let done = false;
+      const finish = (data) => {
+        if (done) return;
+        done = true;
+        window.removeEventListener('message', onReply);
+        clearTimeout(timer);
+        const d = data || { authorization: '', extraHeaders: {} };
+        d.storage = snapshotStorage();
+        sendResponse(d);
+      };
+      const onReply = (ev) => {
+        if (ev.source !== window || !ev.data || ev.data.__OUB_AUTH_REPLY__ !== true || ev.data.reqId !== reqId) return;
+        finish({
+          authorization: ev.data.authorization || '',
+          extraHeaders: ev.data.extraHeaders || {},
+          hostTokens: ev.data.hostTokens && typeof ev.data.hostTokens === 'object' ? ev.data.hostTokens : {},
+        });
+      };
+      window.addEventListener('message', onReply);
+      const timer = setTimeout(() => finish({ authorization: '', extraHeaders: {} }), 350);
+      try { window.postMessage({ __OUB_GET_AUTH__: true, reqId }, '*'); } catch { finish(); }
+      return true;
+    }
+    if (msg.type === 'oub-apply-storage') {
+      const st = msg.storage && typeof msg.storage === 'object' ? msg.storage : {};
+      let applied = 0;
+      for (const [name, store] of [['local', window.localStorage], ['session', window.sessionStorage]]) {
+        try {
+          if (!store) continue;
+          store.clear();
+          const entries = st[name] && typeof st[name] === 'object' ? st[name] : {};
+          for (const [k, v] of Object.entries(entries)) {
+            store.setItem(k, String(v));
+            applied++;
+          }
+        } catch { /* ignore */ }
+      }
+      sendResponse({ ok: true, applied });
+      return false;
+    }
+    if (msg.type === 'oub-clear-storage') {
+      try { window.localStorage.clear(); } catch { /* ignore */ }
+      try { window.sessionStorage.clear(); } catch { /* ignore */ }
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (msg.type === 'oub-fill-email') {
+      const email = String(msg.email || '').trim();
+      if (!email) { sendResponse({ ok: false, error: 'empty email' }); return false; }
+      const sels = [
+        'input[type="email"]',
+        'input[autocomplete="email"]',
+        'input[name*="email" i]',
+        'input[id*="email" i]',
+        'input[placeholder*="email" i]',
+        'input[name="username"]',
+        'input[autocomplete="username"]',
+      ];
+      let target = null;
+      for (const sel of sels) {
+        const list = document.querySelectorAll(sel);
+        for (const el of list) {
+          if (el && !el.disabled && !el.readOnly && el.offsetParent !== null) { target = el; break; }
+        }
+        if (target) break;
+      }
+      if (!target) { sendResponse({ ok: false, error: 'No visible email field found on this page' }); return false; }
+      try {
+        target.focus();
+        const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+        if (proto && proto.set) proto.set.call(target, email);
+        else target.value = email;
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+        target.dispatchEvent(new Event('change', { bubbles: true }));
+        sendResponse({ ok: true, field: target.name || target.id || target.type || 'email' });
+      } catch {
+        sendResponse({ ok: false, error: 'Failed to fill email input' });
+      }
+      return false;
+    }
+    if (msg.type === 'oub-fill-creds') {
+      const setVal = (el, val) => {
+        el.focus();
+        const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+        if (proto && proto.set) proto.set.call(el, val);
+        else el.value = val;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      const pickVis = (sels) => {
+        for (const sel of sels) {
+          for (const el of document.querySelectorAll(sel)) {
+            if (el && !el.disabled && !el.readOnly && el.offsetParent !== null) return el;
+          }
+        }
+        return null;
+      };
+      const fields = [];
+      const emailOrUser = String(msg.email || msg.username || '').trim();
+      const pw = String(msg.password || '');
+      if (emailOrUser) {
+        const el = pickVis([
+          'input[type="email"]', 'input[autocomplete="email"]', 'input[name*="email" i]',
+          'input[id*="email" i]', 'input[placeholder*="email" i]', 'input[name="username"]',
+          'input[autocomplete="username"]', 'input[id*="user" i]',
+        ]);
+        if (el) { setVal(el, emailOrUser); fields.push(el.name || el.id || 'email'); }
+      }
+      if (pw) {
+        const pwInputs = [...document.querySelectorAll('input[type="password"]')]
+          .filter((el) => el && !el.disabled && !el.readOnly && el.offsetParent !== null);
+        for (const el of pwInputs.slice(0, 2)) {
+          setVal(el, pw);
+          fields.push(el.name || el.id || 'password');
+        }
+      }
+      sendResponse(fields.length ? { ok: true, fields } : { ok: false, error: 'No visible email/password inputs found' });
+      return false;
+    }
+    return false;
+  });
+})();

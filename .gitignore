@@ -1,0 +1,14 @@
+# secrets, local configs, runtime state
+.env
+.env.*
+auto-config.json
+*.pem
+*.key
+*.db
+*.sqlite
+*.log
+
+# dependencies & OS files
+node_modules/
+.DS_Store
+Thumbs.db
