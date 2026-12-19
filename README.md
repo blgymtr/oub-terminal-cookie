@@ -4,6 +4,8 @@
 
 Zero telemetry. Zero external servers. Zero npm runtime dependencies. Everything stays in your browser unless you explicitly connect your own AI provider.
 
+> **Product Demo Video (1080p, 14s):** [docs/oub-cookie-promo.mp4](docs/oub-cookie-promo.mp4)
+
 ---
 
 ## Quick Start (60 Seconds)
