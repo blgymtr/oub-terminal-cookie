@@ -92,8 +92,9 @@
   }
   function setInputValue(node, val) {
     node.focus();
-    const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
-      || Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+    const proto = node instanceof window.HTMLTextAreaElement
+      ? Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')
+      : Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
     if (proto && proto.set) proto.set.call(node, val); else node.value = val;
     node.dispatchEvent(new Event('input', { bubbles: true }));
     node.dispatchEvent(new Event('change', { bubbles: true }));
