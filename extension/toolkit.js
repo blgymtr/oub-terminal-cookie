@@ -274,7 +274,7 @@
     ['dom-sinks', 'innerHTML / outerHTML assignment', /\.(?:innerHTML|outerHTML)\s*=/gi],
     ['dom-sinks', 'insertAdjacentHTML', /insertAdjacentHTML\s*\(/gi],
     ['dom-sinks', 'document.write', /document\.write(?:ln)?\s*\(/gi],
-    ['dom-sinks', 'eval / Function call', /\b(?:eval|Function)\s*\(/gi],
+    ['dom-sinks', 'eval / new Function', /\beval\s*\(|\bnew\s+Function\s*\(/g],
     ['dom-sinks', 'setTimeout/setInterval string body', /set(?:Timeout|Interval)\s*\(\s*['"]/gi],
     ['dom-sinks', 'dangerouslySetInnerHTML', /dangerouslySetInnerHTML/gi],
     ['dom-sinks', 'iframe srcdoc', /\.srcdoc\s*=/gi],
