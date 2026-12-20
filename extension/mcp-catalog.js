@@ -107,5 +107,5 @@
   function get(name) { return BY_NAME[String(name || '')] || null; }
   function names() { return tools.map((t) => t.name); }
 
-  return { VERSION: '2.1.0', tools, BY_NAME, list, get, names };
+  return { VERSION: '2.2.0', tools, BY_NAME, list, get, names };
 });

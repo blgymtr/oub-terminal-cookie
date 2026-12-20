@@ -71,7 +71,7 @@
     .tabs {
       flex: 0 0 auto;
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(6, 1fr);
       gap: 4px;
       padding: 6px 10px;
       background: var(--surface);
@@ -79,9 +79,9 @@
     }
     .tab {
       font: inherit;
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
-      padding: 6px 8px;
+      padding: 6px 4px;
       border-radius: 8px;
       border: 1px solid transparent;
       background: transparent;
@@ -213,6 +213,10 @@
     .composer input { flex: 1 1 auto; }
     .chk-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--mut); }
     .chk-row input { width: auto; }
+    .mini-pre { max-height: 18vh; }
+    .net-url { font: 10.5px/1.4 ui-monospace, Consolas, monospace; word-break: break-all; }
+    .mono { font: 10.5px/1.4 ui-monospace, Consolas, monospace; word-break: break-all; color: var(--mut); }
+    .compact-card { gap: 6px; padding: 8px; }
     .status-bar {
       flex: 0 0 auto;
       padding: 4px 12px;
@@ -230,7 +234,7 @@
   <header>
     <img class="logo" src="icons/icon48.png" alt="oub" />
     <div>
-      <div class="brand">oub Cookie <span class="ver">v2.1</span></div>
+      <div class="brand">oub Cookie <span class="ver">v2.2</span></div>
     </div>
     <div class="hdr-right">
       <span id="scopePill" class="pill out">OUT-OF-SCOPE</span>
@@ -240,8 +244,10 @@
 
   <div class="tabs">
     <button class="tab active" data-tab="hunt" type="button">Hunt</button>
-    <button class="tab" data-tab="vault" type="button">Vault</button>
+    <button class="tab" data-tab="repeater" type="button">Repeater</button>
+    <button class="tab" data-tab="net" type="button">Net</button>
     <button class="tab" data-tab="audit" type="button">Audit</button>
+    <button class="tab" data-tab="vault" type="button">Vault</button>
     <button class="tab" data-tab="ai" type="button">AI</button>
   </div>
 
@@ -262,6 +268,113 @@
       <div class="composer">
         <input id="prompt" placeholder="Ask your AI, or run /snapshot, /read, /click o1, /type o1 text, /goto https://..." autocomplete="off" />
         <button class="btn primary" id="btn-send" type="button">Send</button>
+      </div>
+    </section>
+
+    <!-- REPEATER TAB -->
+    <section class="panel" id="tab-repeater">
+      <div class="scroll">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">HTTP Repeater (In-Scope, Bridge-Backed)</span>
+            <span class="muted" id="repeaterHost">-</span>
+          </div>
+          <div class="inline-row">
+            <select id="repeaterMethod" style="width:95px;">
+              <option>GET</option>
+              <option>POST</option>
+              <option>PUT</option>
+              <option>PATCH</option>
+              <option>DELETE</option>
+              <option>HEAD</option>
+              <option>OPTIONS</option>
+            </select>
+            <input id="repeaterUrl" placeholder="https://target.example/api/orders/123" autocomplete="off" />
+          </div>
+          <label class="muted" for="repeaterHeaders">Headers (one Name: value per line)</label>
+          <textarea id="repeaterHeaders" placeholder="Accept: application/json"></textarea>
+          <label class="muted" for="repeaterBody">Body</label>
+          <textarea id="repeaterBody" placeholder='{"id":1}'></textarea>
+          <div class="inline-row">
+            <label class="muted" for="repeaterIdentity" style="white-space:nowrap;">Identity</label>
+            <select id="repeaterIdentity">
+              <option value="jar">Browser jar (current tab)</option>
+              <option value="unauth">Unauth</option>
+            </select>
+            <button class="btn" id="btn-repeater-refresh-id" type="button">Reload</button>
+          </div>
+          <label class="muted" for="repeaterGrep">Grep / body filter (optional)</label>
+          <input id="repeaterGrep" placeholder="e.g. secret|admin|email" autocomplete="off" />
+          <div class="ctrls">
+            <button class="btn primary" id="btn-repeater-send" type="button">Send</button>
+            <button class="btn" id="btn-repeater-matrix" type="button">A/B/Unauth Matrix</button>
+            <button class="btn" id="btn-repeater-import" type="button">Import cURL</button>
+            <button class="btn" id="btn-repeater-export-curl" type="button">Copy cURL</button>
+            <button class="btn" id="btn-repeater-shot" type="button">Screenshot</button>
+            <button class="btn" id="btn-repeater-save-finding" type="button">Add to Finding</button>
+          </div>
+          <div class="muted" id="repeaterStatus">Ready.</div>
+          <pre id="repeaterResp" class="mini-pre">No response yet.</pre>
+          <div id="repeaterMatrix" style="display:flex; flex-direction:column; gap:6px;"></div>
+        </div>
+        <div class="card compact-card">
+          <div class="card-hdr">
+            <span class="card-title">Add Finding</span>
+          </div>
+          <label class="muted" for="findingTitle">Title</label>
+          <input id="findingTitle" placeholder="BOLA: cross-account order read via /api/orders/{id}" autocomplete="off" />
+          <div class="inline-row">
+            <label class="muted" for="findingSeverity" style="white-space:nowrap;">Severity</label>
+            <select id="findingSeverity">
+              <option>critical</option>
+              <option>high</option>
+              <option selected>medium</option>
+              <option>low</option>
+              <option>info</option>
+            </select>
+            <label class="muted" for="findingEndpoint" style="white-space:nowrap;">Endpoint</label>
+            <input id="findingEndpoint" placeholder="GET /api/orders/123" autocomplete="off" />
+          </div>
+          <label class="muted" for="findingImpact">Impact</label>
+          <textarea id="findingImpact" placeholder="Impact: cross-tenant read of another user's orders"></textarea>
+        </div>
+      </div>
+    </section>
+
+    <!-- NET TAB -->
+    <section class="panel" id="tab-net">
+      <div class="scroll">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Network Capture &amp; HAR Export (CDP, In-Scope)</span>
+            <span class="muted" id="netHost">-</span>
+          </div>
+          <div class="ctrls">
+            <button class="btn primary" id="btn-net-start" type="button">Start Capture</button>
+            <button class="btn" id="btn-net-stop" type="button">Stop</button>
+            <button class="btn" id="btn-net-list" type="button">Refresh</button>
+            <button class="btn" id="btn-net-har" type="button">Export HAR</button>
+            <button class="btn danger" id="btn-net-clear" type="button">Clear</button>
+          </div>
+          <div class="inline-row">
+            <input id="netFilterUrl" placeholder="URL contains..." autocomplete="off" />
+            <select id="netFilterMethod" style="width:95px;">
+              <option value="">Any</option>
+              <option>GET</option>
+              <option>POST</option>
+              <option>PUT</option>
+              <option>PATCH</option>
+              <option>DELETE</option>
+            </select>
+            <input id="netFilterStatus" placeholder="status" style="width:72px;" autocomplete="off" />
+          </div>
+          <label class="chk-row">
+            <input id="netOnlyId" type="checkbox" />
+            <span>Only ID-bearing requests (BOLA candidates)</span>
+          </label>
+          <div class="muted" id="netStatus">Capture not started.</div>
+          <div id="netList" style="display:flex; flex-direction:column; gap:5px;"></div>
+        </div>
       </div>
     </section>
 
@@ -291,12 +404,74 @@
             <button class="btn danger" id="btn-wipe" type="button">Wipe All Local Vault &amp; Findings</button>
           </div>
         </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Vault Encryption (AES-256-GCM + PBKDF2)</span>
+            <span class="muted" id="vaultSecStatus">Unlocked</span>
+          </div>
+          <label class="muted" for="vaultPass">Passphrase (min 8 chars; never stored, only its derived key encrypts the vault)</label>
+          <input id="vaultPass" type="password" placeholder="vault passphrase" autocomplete="off" />
+          <div class="inline-row">
+            <label class="muted" for="vaultAutoLock" style="white-space:nowrap;">Auto-lock (min)</label>
+            <input id="vaultAutoLock" type="number" min="1" max="240" value="10" style="width:80px;" />
+          </div>
+          <div class="ctrls">
+            <button class="btn primary" id="btn-vault-lock" type="button">Encrypt &amp; Lock</button>
+            <button class="btn" id="btn-vault-unlock" type="button">Unlock</button>
+            <button class="btn" id="btn-vault-backup" type="button">Export Encrypted Backup</button>
+            <button class="btn" id="btn-vault-import" type="button">Import Backup</button>
+            <button class="btn" id="btn-vault-diff" type="button">Diff Vault A vs B</button>
+          </div>
+          <input id="vaultImportFile" type="file" accept=".json,application/json" style="display:none;" />
+          <pre id="vaultDiffOut" class="mini-pre" style="display:none;"></pre>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">OOB Collector (Loopback Bridge)</span>
+          </div>
+          <div class="muted">Start a local loopback OOB collector through the bridge (token-guarded). Hits from in-scope blind SSRF / XXE / XSS callbacks arrive here.</div>
+          <div class="ctrls">
+            <button class="btn primary" id="btn-oob-start" type="button">Start OOB Collector</button>
+            <button class="btn" id="btn-oob-check" type="button">Check Hits</button>
+            <button class="btn" id="btn-oob-template" type="button">Copy SSRF Template</button>
+          </div>
+          <div class="inline-row">
+            <input id="oobUrl" readonly placeholder="collector URL appears here" autocomplete="off" />
+            <button class="btn" id="btn-oob-copy" type="button">Copy</button>
+          </div>
+          <div class="muted" id="oobStatus">Not started.</div>
+          <div id="oobHits" style="display:flex; flex-direction:column; gap:5px;"></div>
+        </div>
       </div>
     </section>
 
     <!-- AUDIT TAB -->
     <section class="panel" id="tab-audit">
       <div class="scroll">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Passive Audit &amp; Endpoint Map</span>
+            <button class="btn primary" id="btn-passive-audit" type="button">Run Passive Scan</button>
+          </div>
+          <div class="muted" id="passiveAuditStatus">No passive scan yet.</div>
+          <div id="passiveAuditCounts" class="tags"></div>
+          <div id="passiveAuditFindings" style="display:flex; flex-direction:column; gap:5px;"></div>
+          <pre id="endpointMapOut" class="mini-pre">Endpoint map empty.</pre>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Findings Workbench</span>
+            <div class="ctrls">
+              <button class="btn" id="btn-fw-refresh" type="button">Refresh</button>
+              <button class="btn" id="btn-fw-export-md" type="button">Export Markdown</button>
+            </div>
+          </div>
+          <div id="fwList" style="display:flex; flex-direction:column; gap:6px;"></div>
+        </div>
+
         <div class="card">
           <div class="card-hdr">
             <span class="card-title">JWT Claims &amp; Crypto Inspector</span>
@@ -385,6 +560,14 @@
           <input id="agentOcProvider" placeholder="opencode" autocomplete="off" />
           <label class="muted" for="agentOcModel">OpenCode Model ID</label>
           <input id="agentOcModel" placeholder="opencode/deepseek-v4.1-flash-free" autocomplete="off" />
+          <label class="muted" for="agentModelPreset">Model Preset (fills Provider + Model)</label>
+          <select id="agentModelPreset">
+            <option value="">-- pick a preset --</option>
+            <option value="opencode|opencode/deepseek-v4.1-flash-free">DeepSeek V4.1 Flash Free (opencode)</option>
+            <option value="opencode|opencode/deepseek-v4-pro">DeepSeek V4 Pro (opencode)</option>
+            <option value="opencode|opencode/kimi-k3.1-pro">Kimi K3.1 Pro (opencode)</option>
+            <option value="openai|openai/gpt-4.1-mini">GPT-4.1 Mini (openai)</option>
+          </select>
           <label class="muted" for="agentOcVariant">OpenCode Variant (optional)</label>
           <input id="agentOcVariant" placeholder="optional" autocomplete="off" />
           <label class="muted" for="agentOcKey">OpenCode / Provider API Key (optional; stored locally)</label>
@@ -399,15 +582,29 @@
           </label>
           <div class="ctrls">
             <button class="btn primary" id="btn-save-agent" type="button">Save Agent Settings</button>
+            <button class="btn" id="btn-agent-test" type="button">Test Connection</button>
             <button class="btn danger" id="btn-agent-abort" type="button">Abort Running Run</button>
           </div>
           <div class="muted" id="agentBridgeStatus">Bridge: not configured</div>
+          <div class="muted" id="agentTestOut">Not tested.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Agent Session History (Local, Last 30)</span>
+            <div class="ctrls">
+              <button class="btn" id="btn-agent-history-refresh" type="button">Refresh</button>
+              <button class="btn danger" id="btn-agent-history-clear" type="button">Clear History</button>
+            </div>
+          </div>
+          <div id="agentHistoryList" style="display:flex; flex-direction:column; gap:6px;"></div>
         </div>
       </div>
     </section>
   </main>
 
   <div class="status-bar" id="statusBar">Ready -- 100% local, zero telemetry.</div>
+  <script src="toolkit.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>

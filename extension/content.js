@@ -352,8 +352,86 @@
     fire(target, 'mouseup', x2, y2);
     return { ok: true, op: 'drag', from: [Math.round(x1), Math.round(y1)], to: [Math.round(x2), Math.round(y2)] };
   }
+  // Passive page audit snapshot: response headers (same-origin GET), DOM forms/scripts/resources.
+  // Runs only when the user clicks "Run Scan" in the side panel (read-only, in-scope tab only).
+  async function agentAuditPage() {
+    const headers = {};
+    try {
+      const res = await fetch(location.href, { method: 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'follow' });
+      res.headers.forEach((v, k) => { headers[String(k).toLowerCase()] = String(v).slice(0, 1200); });
+    } catch (e) { /* headers unavailable (CSP/connect/opaque) */ }
+    const abs = (raw) => { try { return new URL(String(raw || ''), location.href).href; } catch { return ''; } };
+    const links = [];
+    try {
+      for (const a of [...document.querySelectorAll('a[href]')].slice(0, 300)) {
+        const href = a.getAttribute('href') || '';
+        if (!href || /^(javascript:|data:|blob:|mailto:|tel:)/i.test(href)) continue;
+        links.push(href.slice(0, 500));
+      }
+    } catch { /* ignore */ }
+    const forms = [];
+    try {
+      for (const f of [...document.querySelectorAll('form')].slice(0, 60)) {
+        const actionAttr = f.getAttribute('action') || '';
+        const action = actionAttr ? abs(actionAttr) : location.href;
+        const method = (f.getAttribute('method') || 'GET').toUpperCase();
+        const inputs = [...f.querySelectorAll('input,button,textarea,select')];
+        const hasPassword = inputs.some((el) => (el.getAttribute('type') || '').toLowerCase() === 'password');
+        const csrfInputs = inputs.filter((el) => /csrf|xsrf|authenticity|_token|token/i.test([el.getAttribute('name'), el.id].filter(Boolean).join(' '))).length;
+        forms.push({ action, method, hasPassword, csrfInputs, hasSessionContext: (String(document.cookie || '').length > 0) || hasPassword });
+      }
+    } catch { /* ignore */ }
+    const scripts = [];
+    const inlineScripts = [];
+    let inlineTotal = 0;
+    try {
+      for (const s of [...document.scripts].slice(0, 120)) {
+        if (s.src) scripts.push({ src: s.src, integrity: s.getAttribute('integrity') || '' });
+        else {
+          const t = s.textContent || '';
+          if (inlineTotal + t.length <= 150000) { inlineScripts.push(t.slice(0, 24000)); inlineTotal += t.length; }
+        }
+      }
+    } catch { /* ignore */ }
+    const resources = [];
+    try {
+      const seen = new Set();
+      for (const e of performance.getEntriesByType('resource').slice(0, 300)) {
+        if (e && e.name && !seen.has(e.name)) { seen.add(e.name); resources.push({ url: e.name, tag: e.initiatorType || 'resource' }); }
+      }
+      for (const node of [...document.querySelectorAll('img[src],link[href],video[src],audio[src],source[src]')].slice(0, 300)) {
+        const raw = node.getAttribute('src') || node.getAttribute('href') || '';
+        const u = abs(raw);
+        if (u && /^https?:\/\//i.test(u) && !seen.has(u)) { seen.add(u); resources.push({ url: u, tag: node.tagName.toLowerCase() }); }
+      }
+    } catch { /* ignore */ }
+    const iframes = [];
+    try {
+      for (const fr of [...document.querySelectorAll('iframe[src]')].slice(0, 60)) {
+        const u = abs(fr.getAttribute('src'));
+        if (u && /^https?:\/\//i.test(u)) iframes.push(u);
+      }
+    } catch { /* ignore */ }
+    let inlineEventHandlers = 0;
+    try { inlineEventHandlers = document.querySelectorAll('[onclick],[onerror],[onload],[onmouseover],[onfocus]').length; } catch { /* ignore */ }
+    let targetBlankUnsafe = 0;
+    try {
+      targetBlankUnsafe = [...document.querySelectorAll('a[target="_blank"]')].filter((a) => !/noopener|noreferrer/i.test(a.getAttribute('rel') || '')).length;
+    } catch { /* ignore */ }
+    let metaCsp = '';
+    try {
+      const m = document.querySelector('meta[http-equiv="Content-Security-Policy"],meta[http-equiv="content-security-policy"]');
+      if (m) metaCsp = m.getAttribute('content') || '';
+    } catch { /* ignore */ }
+    return {
+      ok: true, url: location.href, headers: headers,
+      dom: { links, forms, scripts, inlineScripts, resources, iframes, inlineEventHandlers, targetBlankUnsafe, metaCsp },
+    };
+  }
+
   function agentAct(msg) {
     const op = String(msg.op || '');
+    if (op === 'audit_page') return agentAuditPage();
     if (op === 'context') return agentContext();
     if (op === 'summary') return buildRead();
     if (op === 'snapshot') return agentSnapshot(msg.limit);

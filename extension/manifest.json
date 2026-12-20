@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "oub Cookie",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "incognito": "spanning",
-  "description": "Standalone local-first security Side Panel: fail-closed Scope Guard, multi-account A/B/C session vault, JWT & Cookie auditor, passive DOM-XSS detector, BYO-AI, and OpenCode + 66 MCP tools via a local loopback bridge.",
+  "description": "Standalone local-first security Side Panel: fail-closed Scope Guard, encrypted multi-account A/B/C vault, HTTP Repeater with A/B authz matrix, passive audit + endpoint map, network capture/HAR, findings workbench, loopback OOB collector, BYO-AI, and OpenCode + 66 MCP tools via a hardened local bridge.",
   "permissions": [
     "alarms",
     "cookies",

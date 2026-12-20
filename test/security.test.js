@@ -189,7 +189,7 @@ function startFakeExtension(bridge, handler) {
 }
 
 test('MCP catalog ships 66 unique ASCII tools with valid JSON schemas', () => {
-  assert.equal(CAT.VERSION, '2.1.0');
+  assert.equal(CAT.VERSION, '2.2.0');
   assert.equal(CAT.tools.length, 66);
   assert.equal(new Set(CAT.names()).size, 66);
   for (const t of CAT.tools) {
@@ -356,6 +356,138 @@ test('HTTP client validates scope, caches/greps bodies and blocks mutating metho
   assert.equal(empty.ok, false);
 });
 
+test('v2.2 toolkit: encrypted vault, cURL round-trip, passive audit, endpoints and HAR', async () => {
+  const TK = require('../extension/toolkit.js');
+  assert.equal(TK.VERSION, '2.2.0');
+  assert.ok(TK.VAULT_ITERATIONS >= 100000);
+
+  const sealed = await TK.sealVault('correct horse battery', { vault: { A: { saved: true, host: 'app.acme.example' } } });
+  assert.equal(sealed.v, 1);
+  assert.equal(sealed.alg, 'AES-GCM');
+  assert.equal(sealed.kdf, 'PBKDF2-SHA256');
+  assert.equal(/[^\x00-\x7F]/.test(JSON.stringify(sealed)), false);
+  const opened = await TK.openVault('correct horse battery', sealed);
+  assert.equal(opened.vault.A.host, 'app.acme.example');
+  await assert.rejects(() => TK.openVault('wrong passphrase', sealed), /Wrong passphrase/);
+  await assert.rejects(() => TK.sealVault('short', {}), /at least 8/);
+
+  const hdrs = TK.parseHeaderLines('Accept: application/json\nX-Test: 1\n# comment');
+  assert.equal(hdrs.ok, true);
+  assert.deepEqual(hdrs.headers, { Accept: 'application/json', 'X-Test': '1' });
+  const badHdr = TK.parseHeaderLines('bad line');
+  assert.equal(badHdr.ok, false);
+  assert.equal(TK.headersToLines(hdrs.headers), 'Accept: application/json\nX-Test: 1');
+
+  const curl = TK.buildCurl({ method: 'POST', url: 'https://app.acme.example/api/items?x=1', headers: { 'Content-Type': 'application/json' }, body: '{"id":1}' });
+  const parsed = TK.parseCurl(curl);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.method, 'POST');
+  assert.equal(parsed.url, 'https://app.acme.example/api/items?x=1');
+  assert.equal(parsed.headers['Content-Type'], 'application/json');
+  assert.equal(parsed.body, '{"id":1}');
+  assert.equal(TK.parseCurl('curl -X GET').ok, false);
+
+  const report = TK.analyzeAudit({
+    url: 'https://app.acme.example/dashboard',
+    headers: { 'content-security-policy': "default-src 'self' 'unsafe-inline'", 'x-frame-options': 'DENY' },
+    cookies: [
+      { name: 'sid', httpOnly: false, secure: false, sameSite: 'no_restriction' },
+      { name: 'csrf', httpOnly: true, secure: true, sameSite: 'lax' },
+    ],
+    dom: {
+      links: ['/api/users/1', 'https://cdn.example.net/lib.js'],
+      forms: [{ action: 'http://app.acme.example/login', method: 'POST', hasPassword: true, csrfInputs: 0, hasSessionContext: true }],
+      scripts: [{ src: 'https://cdn.example.net/lib.js', integrity: '' }],
+      resources: [{ url: 'http://cdn.example.net/a.png', tag: 'img' }],
+      iframes: ['https://app.acme.example/frame'],
+      inlineScripts: ['const key="AKIAABCDEFGHIJKLMNOP";'],
+      inlineEventHandlers: 2,
+      targetBlankUnsafe: 1,
+      metaCsp: '',
+    },
+  });
+  assert.equal(report.ok, true);
+  assert.equal(report.host, 'app.acme.example');
+  assert.ok(report.findings.some((f) => f.id === 'csp-unsafe-inline'));
+  assert.ok(report.findings.some((f) => f.id === 'cookie-no-httponly'));
+  assert.ok(report.findings.some((f) => f.id === 'form-http-action'));
+  assert.ok(report.findings.some((f) => f.id === 'mixed-content'));
+  assert.ok(report.findings.some((f) => f.id === 'script-no-sri'));
+  assert.ok(report.findings.some((f) => f.id === 'js-secret-aws-access-key'));
+  assert.ok(report.counts.medium >= 1);
+  assert.ok(report.endpointCount >= 4);
+  assert.ok(report.endpoints.some((e) => e.type === 'api' && e.url.endsWith('/api/users/1')));
+  assert.equal(/[^\x00-\x7F]/.test(JSON.stringify(report)), false);
+
+  assert.equal(TK.idBearing('https://app.acme.example/api/users/12345'), true);
+  assert.equal(TK.idBearing('https://app.acme.example/api/users?uid=550e8400-e29b-41d4-a716-446655440000'), true);
+  assert.equal(TK.idBearing('https://app.acme.example/static/app.js'), false);
+
+  const har = TK.buildHar([
+    { ts: Date.parse('2026-01-01T00:00:00Z'), method: 'GET', url: 'https://app.acme.example/api/users/1', status: 200, mime: 'application/json', durationMs: 12, resHeaders: { 'content-type': 'application/json' } },
+    { method: 'GET', url: 'not-a-url' },
+  ], { version: '2.2.0' });
+  assert.equal(har.log.version, '1.2');
+  assert.equal(har.log.creator.version, '2.2.0');
+  assert.equal(har.log.entries.length, 1);
+  assert.equal(har.log.entries[0].request.url, 'https://app.acme.example/api/users/1');
+  assert.equal(har.log.entries[0].response.status, 200);
+
+  const diff = TK.cookieDiff(
+    [{ name: 'sid', value: 'a' }, { name: 'same', value: 'x' }],
+    [{ name: 'sid', value: 'bb' }, { name: 'other', value: 'y' }]
+  );
+  assert.equal(diff.aCount, 2);
+  assert.equal(diff.bCount, 2);
+  assert.deepEqual(diff.onlyA, ['same']);
+  assert.deepEqual(diff.onlyB, ['other']);
+  assert.equal(diff.changed[0].name, 'sid');
+  assert.equal(diff.risky, 3);
+
+  const md = TK.findingsMarkdown([{ id: 'F1', title: 'BOLA on orders', severity: 'high', endpoint: 'GET /api/orders/1', impact: 'Cross-tenant read' }], { host: 'app.acme.example' });
+  assert.ok(md.includes('F1 -- BOLA on orders'));
+  assert.equal(/[^\x00-\x7F]/.test(md), false);
+});
+
+test('v2.2 P0: OpenCode config disables built-in tools and keeps only the oub MCP server', () => {
+  const OC = require('../bridge/opencode-config.js');
+  const cfg = OC.buildOpenCodeConfig({ mcpCommand: ['node', 'mcp-stdio.js'] });
+  assert.equal(cfg.tools.bash, false);
+  assert.equal(cfg.tools.read, false);
+  assert.equal(cfg.tools.write, false);
+  assert.equal(cfg.tools.edit, false);
+  assert.equal(cfg.tools.webfetch, false);
+  assert.equal(cfg.tools.websearch, false);
+  assert.equal(cfg.permission.bash, 'deny');
+  assert.equal(cfg.permission.edit, 'deny');
+  assert.equal(cfg.permission.webfetch, 'deny');
+  assert.equal(cfg.permission.external_directory, 'deny');
+  assert.deepEqual(Object.keys(cfg.mcp), ['oub-cookie']);
+  assert.equal(cfg.mcp['oub-cookie'].enabled, true);
+  assert.equal(cfg.mcp['oub-cookie'].type, 'local');
+  assert.deepEqual(cfg.mcp['oub-cookie'].command, ['node', 'mcp-stdio.js']);
+  assert.equal(cfg.provider, undefined);
+  assert.equal(JSON.stringify(cfg).includes('burp'), false);
+  assert.equal(JSON.stringify(cfg).includes('browse'), false);
+
+  const withProvider = OC.buildOpenCodeConfig({ provider: 'opencode', apiKey: 'k', baseURL: 'https://api.example.com/v1' });
+  assert.equal(withProvider.provider.opencode.options.apiKey, 'k');
+  assert.equal(withProvider.provider.opencode.options.baseURL, 'https://api.example.com/v1');
+  assert.equal(/[^\x00-\x7F]/.test(JSON.stringify(withProvider)), false);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oub-oc-config-'));
+  try {
+    const iso = OC.writeIsolatedConfig(tmp, { mcpCommand: ['node', 'x.js'] });
+    assert.ok(fs.existsSync(iso.file));
+    assert.ok(iso.file.endsWith(path.join('xdg', 'opencode', 'opencode.json')));
+    const onDisk = JSON.parse(fs.readFileSync(iso.file, 'utf8'));
+    assert.equal(onDisk.tools.bash, false);
+    assert.deepEqual(Object.keys(onDisk.mcp), ['oub-cookie']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('Local bridge relays MCP jobs to a polling extension (no Chrome needed)', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oub-bridge-test-'));
   const token = 'test-token-0123456789';
@@ -371,7 +503,17 @@ test('Local bridge relays MCP jobs to a polling extension (no Chrome needed)', a
   const health = await (await fetch(bridge.url + '/health')).json();
   assert.equal(health.ok, true);
   assert.equal(health.name, 'oub-cookie-bridge');
-  assert.equal(health.version, '2.1.0');
+  assert.equal(health.version, '2.2.0');
+
+  const status = await postJson(bridge.url + '/agent/status', {}, token);
+  assert.equal(status.ok, true);
+  assert.equal(status.version, '2.2.0');
+  assert.equal(typeof status.opencode.available, 'boolean');
+  assert.equal(typeof status.extensionConnected, 'boolean');
+  assert.equal(status.pendingJobs, 0);
+  assert.equal(status.activeRuns, 0);
+  const statusUnauth = await postJson(bridge.url + '/agent/status', {}, '');
+  assert.equal(statusUnauth.httpStatus, 401);
 
   const unauth = await postJson(bridge.url + '/mcp/call', { tool: 'get_page_context', args: {} }, '');
   assert.equal(unauth.httpStatus, 401);
@@ -471,7 +613,7 @@ test('MCP stdio server handshake, tools/list (66) and tools/call against the bri
   const init = await request({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } });
   assert.equal(init.result.protocolVersion, '2024-11-05');
   assert.equal(init.result.serverInfo.name, 'oub-cookie');
-  assert.equal(init.result.serverInfo.version, '2.1.0');
+  assert.equal(init.result.serverInfo.version, '2.2.0');
   assert.equal(init.result.capabilities.tools.listChanged, false);
 
   const list = await request({ jsonrpc: '2.0', id: 2, method: 'tools/list' });

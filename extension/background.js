@@ -1,11 +1,13 @@
 'use strict';
-// background.js -- oub Cookie v2.0.0 (Standalone Local-First Security Side Panel, MV3).
+// background.js -- oub Cookie v2.2.0 (Standalone Local-First Security Side Panel, MV3).
 // Zero telemetry, zero external servers except the user's own optional BYO-AI provider.
 // All active and passive actions pass fail-closed Scope Guard + PROTECTED_HOSTS + STOP + Rate Fuse.
 importScripts('guards.js');
+importScripts('toolkit.js');
 importScripts('agent-tools.js');
 
 const G = self.OubGuards;
+const TK = self.OubToolkit;
 const AGENT_TOOLS = self.OubAgentTools;
 
 const DEFAULT_CFG = {
@@ -13,6 +15,10 @@ const DEFAULT_CFG = {
   scopeHosts: [],
   activeAccount: 'A',
   vault: { A: null, B: null, C: null },
+  vaultLocked: false,
+  vaultAutoLockMin: 10,
+  vaultSealed: null,
+  vaultUnlockedAt: 0,
   findings: [],
   ai: {
     preset: 'ollama',
@@ -56,6 +62,9 @@ const __askQueue = [];
 let __agentQuestion = null;
 let __agentPollRunning = false;
 let __agentExec = null;
+let __vaultPass = '';
+let __vaultLockTimer = null;
+let __oobSession = { token: '', url: '', at: 0 };
 
 // Open full-height Side Panel directly on toolbar icon click.
 function openPanelOnActionClick() {
@@ -78,8 +87,10 @@ if (chrome.tabs && chrome.tabs.onRemoved) {
 }
 if (chrome.alarms && chrome.alarms.create) {
   try { chrome.alarms.create('oub-bridge-keepalive', { periodInMinutes: 0.5 }); } catch { /* ignore */ }
+  try { chrome.alarms.create('oub-vault-autolock', { periodInMinutes: 1 }); } catch { /* ignore */ }
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm && alarm.name === 'oub-bridge-keepalive') agentEnsurePoll();
+    if (alarm && alarm.name === 'oub-vault-autolock') vaultAutoLockTick();
   });
 }
 
@@ -670,11 +681,109 @@ async function recordFinding(cfg, finding) {
   await chrome.storage.local.set({ findings: list });
 }
 
+function clearVaultTimer() {
+  if (__vaultLockTimer) { clearTimeout(__vaultLockTimer); __vaultLockTimer = null; }
+}
+
+function autoLockMinutes(cfg) {
+  const n = Number(cfg && cfg.vaultAutoLockMin);
+  return Number.isFinite(n) && n >= 1 ? Math.min(Math.round(n), 240) : 10;
+}
+
+function scheduleVaultAutoLock(cfg) {
+  clearVaultTimer();
+  if (!cfg || cfg.vaultLocked) return;
+  const ms = autoLockMinutes(cfg) * 60000;
+  __vaultLockTimer = setTimeout(() => { vaultAutoLockTick(); }, ms);
+}
+
+async function refreshVaultSeal(vaultObj) {
+  if (!__vaultPass) return null;
+  try {
+    const blob = await TK.sealVault(__vaultPass, { vault: vaultObj, savedAt: new Date().toISOString() });
+    await chrome.storage.local.set({ vaultSealed: blob, vaultSealedAt: blob.createdAt });
+    return blob;
+  } catch { return null; }
+}
+
+async function lockVaultWithPass(pass, autoLockMin) {
+  const cfg = await getCfg();
+  const p = String(pass == null ? '' : pass);
+  if (p.length < 8) return { ok: false, error: 'Passphrase must be at least 8 characters' };
+  let blob;
+  try { blob = await TK.sealVault(p, { vault: cfg.vault, savedAt: new Date().toISOString() }); }
+  catch (e) { return { ok: false, error: G.redactSecrets(String((e && e.message) || e), 200) }; }
+  const min = autoLockMin != null ? Math.min(Math.max(Math.round(Number(autoLockMin) || 10), 1), 240) : autoLockMinutes(cfg);
+  await chrome.storage.local.set({ vaultSealed: blob, vaultSealedAt: blob.createdAt, vaultLocked: true, vaultAutoLockMin: min, vaultUnlockedAt: 0 });
+  await chrome.storage.local.remove('vault');
+  __vaultPass = '';
+  clearVaultTimer();
+  logActivity('vault', 'Vault encrypted and locked (AES-256-GCM, PBKDF2-SHA256)', true);
+  return { ok: true, locked: true, iterations: blob.iterations, autoLockMin: min, sealedAt: blob.createdAt };
+}
+
+async function vaultAutoLockTick() {
+  try {
+    const cfg = await getCfg();
+    if (cfg.vaultLocked || !cfg.vaultUnlockedAt || !cfg.vaultSealed) return;
+    const min = autoLockMinutes(cfg);
+    if (Date.now() - Number(cfg.vaultUnlockedAt) < min * 60000) {
+      if (__vaultPass) scheduleVaultAutoLock(cfg);
+      return;
+    }
+    await chrome.storage.local.set({ vaultLocked: true, vaultUnlockedAt: 0 });
+    await chrome.storage.local.remove('vault');
+    __vaultPass = '';
+    clearVaultTimer();
+    logActivity('vault', 'Vault auto-locked after ' + min + ' minutes', true);
+  } catch { /* ignore */ }
+}
+
+async function unlockVaultWithPass(pass) {
+  const data = await chrome.storage.local.get(['vaultSealed']);
+  if (!data.vaultSealed) return { ok: false, error: 'No encrypted vault found -- click Encrypt & Lock first' };
+  let payload;
+  try { payload = await TK.openVault(String(pass == null ? '' : pass), data.vaultSealed); }
+  catch (e) { return { ok: false, error: String((e && e.message) || e).slice(0, 200) }; }
+  const vaultIn = payload && typeof payload === 'object' && payload.vault && typeof payload.vault === 'object' ? payload.vault : {};
+  const vault = { A: null, B: null, C: null, ...vaultIn };
+  const cfg = await getCfg();
+  await chrome.storage.local.set({ vault, vaultLocked: false, vaultUnlockedAt: Date.now() });
+  __vaultPass = String(pass == null ? '' : pass);
+  scheduleVaultAutoLock({ ...cfg, vaultLocked: false });
+  const saved = ['A', 'B', 'C'].filter((k) => vault[k] && vault[k].saved);
+  logActivity('vault', 'Vault unlocked (accounts: ' + (saved.join(',') || 'none') + ')', true);
+  return { ok: true, locked: false, accounts: saved };
+}
+
+// ---- Agent session history (last 30 turns, local only) ----
+async function pushAgentHistory(item) {
+  try {
+    const data = await chrome.storage.local.get(['oubAgentHistory']);
+    const list = Array.isArray(data.oubAgentHistory) ? data.oubAgentHistory.slice() : [];
+    const rec = {
+      id: 'h' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
+      at: Date.now(),
+      engine: String((item && item.engine) || 'direct').slice(0, 16),
+      prompt: G.redactSecrets(String((item && item.prompt) || ''), 3000).slice(0, 3000),
+      reply: G.redactSecrets(String((item && item.reply) || ''), 6000).slice(0, 6000),
+      error: G.redactSecrets(String((item && item.error) || ''), 600).slice(0, 600),
+      ok: !!(item && item.ok),
+      sessionId: item && item.sessionId ? String(item.sessionId).slice(0, 80) : null,
+    };
+    list.push(rec);
+    while (list.length > 30) list.shift();
+    await chrome.storage.local.set({ oubAgentHistory: list });
+    return rec;
+  } catch { return null; }
+}
+
 // ---- Standalone A/B/C Session Vault operations ----
 async function saveSlot(slot) {
   const acct = ['A', 'B', 'C'].includes(String(slot || '').toUpperCase()) ? String(slot).toUpperCase() : 'A';
   const cfg = await getCfg();
   if (cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume first' };
+  if (cfg.vaultLocked) return { ok: false, error: 'Vault is locked -- unlock it in the Vault tab first' };
   const tab = await getActiveTab();
   if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'No active http(s) tab' };
   const u = new URL(tab.url);
@@ -705,6 +814,7 @@ async function saveSlot(slot) {
     analysis,
   };
   await chrome.storage.local.set({ vault: nextVault, activeAccount: acct });
+  await refreshVaultSeal(nextVault);
   if (analysis.xssAtoRisk === 'HIGH') {
     await recordFinding(cfg, {
       severity: 'medium',
@@ -732,6 +842,7 @@ async function switchSlot(slot) {
   const acct = ['A', 'B', 'C'].includes(String(slot || '').toUpperCase()) ? String(slot).toUpperCase() : 'A';
   const cfg = await getCfg();
   if (cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume first' };
+  if (cfg.vaultLocked) return { ok: false, error: 'Vault is locked -- unlock it in the Vault tab first' };
   const entry = cfg.vault[acct];
   if (!entry || !entry.saved) return { ok: false, error: `Account ${acct} is empty -- click Save first` };
   if (!G.isHostInScope(entry.host, cfg.scopeHosts)) return { ok: false, error: G.scopeGuardError(entry.host, cfg.scopeHosts) };
@@ -1045,6 +1156,98 @@ async function runAiChat(userPrompt) {
   return { ok: true, reply: lastReply || '(done)' };
 }
 
+// ---- v2.2 shared helpers (Repeater / Findings / Audit / Network / Vault / OOB) ----
+async function activeInScope() {
+  const cfg = await getCfg();
+  const tab = await getActiveTab();
+  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, cfg, tab: null, host: '', error: 'No active http(s) tab' };
+  const host = new URL(tab.url).hostname.toLowerCase();
+  if (!G.isHostInScope(host, cfg.scopeHosts)) return { ok: false, cfg, tab, host, error: G.scopeGuardError(host, cfg.scopeHosts) };
+  return { ok: true, cfg, tab, host };
+}
+
+async function loadAgentStateRaw() {
+  const data = await chrome.storage.local.get(['oubAgentState']);
+  const st = data.oubAgentState;
+  if (st && typeof st === 'object' && st.hosts) return st;
+  return { v: 1, hosts: {} };
+}
+
+function sanitizeHeadersForEvidence(h) {
+  const out = {};
+  for (const [k, v] of Object.entries(h && typeof h === 'object' ? h : {})) {
+    if (/^(cookie|set-cookie|authorization|x-api-key|x-auth-token|x-csrf-token|proxy-authorization)$/i.test(k)) out[k] = '***REDACTED***';
+    else out[k] = G.redactSecrets(String(v), 300);
+  }
+  return out;
+}
+
+async function getOobSession() {
+  if (__oobSession && __oobSession.token) return __oobSession;
+  try {
+    const data = await chrome.storage.local.get(['oubOobSession']);
+    if (data.oubOobSession && data.oubOobSession.token) __oobSession = data.oubOobSession;
+  } catch { /* ignore */ }
+  return __oobSession && __oobSession.token ? __oobSession : null;
+}
+
+async function setOobSession(rec) {
+  __oobSession = rec || { token: '', url: '', at: 0 };
+  try { await chrome.storage.local.set({ oubOobSession: __oobSession.token ? __oobSession : null }); } catch { /* ignore */ }
+}
+
+function mergeNetEntries(existing, incoming, limit) {
+  const keyOf = (e) => String(e.ts || 0) + '|' + String(e.method || '') + '|' + String(e.url || '');
+  const map = new Map();
+  for (const e of (Array.isArray(existing) ? existing : [])) {
+    if (e && e.url) map.set(keyOf(e), e);
+  }
+  for (const e of (Array.isArray(incoming) ? incoming : [])) {
+    if (e && e.url) map.set(keyOf(e), e);
+  }
+  const list = [...map.values()].sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
+  return list.slice(-Math.max(limit || 250, 1));
+}
+
+async function persistNetEntries(host, incoming) {
+  try {
+    const data = await chrome.storage.local.get(['oubNetLog']);
+    const logs = data.oubNetLog && typeof data.oubNetLog === 'object' ? data.oubNetLog : {};
+    if (!Array.isArray(logs[host])) logs[host] = [];
+    logs[host] = mergeNetEntries(logs[host], incoming, 250);
+    // keep at most 6 hosts (oldest dropped by lastAt)
+    const hosts = Object.keys(logs);
+    if (hosts.length > 6) {
+      hosts.sort((a, b) => {
+        const ta = logs[a].length ? Number(logs[a][logs[a].length - 1].ts || 0) : 0;
+        const tb = logs[b].length ? Number(logs[b][logs[b].length - 1].ts || 0) : 0;
+        return ta - tb;
+      });
+      for (const h of hosts.slice(0, hosts.length - 6)) delete logs[h];
+    }
+    await chrome.storage.local.set({ oubNetLog: logs });
+    return logs[host];
+  } catch { return []; }
+}
+
+async function readNetEntries(host) {
+  try {
+    const data = await chrome.storage.local.get(['oubNetLog']);
+    const logs = data.oubNetLog && typeof data.oubNetLog === 'object' ? data.oubNetLog : {};
+    return Array.isArray(logs[host]) ? logs[host] : [];
+  } catch { return []; }
+}
+
+function filterNetEntries(list, f) {
+  const o = f || {};
+  let out = Array.isArray(list) ? list.slice() : [];
+  if (o.urlContains) out = out.filter((e) => String(e.url || '').includes(String(o.urlContains)));
+  if (o.method) out = out.filter((e) => String(e.method || '').toUpperCase() === String(o.method).toUpperCase());
+  if (o.status) out = out.filter((e) => Number(e.status) === Number(o.status));
+  if (o.type) out = out.filter((e) => String(e.type || '').toLowerCase() === String(o.type).toLowerCase());
+  return out;
+}
+
 // ---- Message router ----
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return false;
@@ -1106,6 +1309,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           },
           question: __agentQuestion,
         },
+        vaultSecurity: {
+          locked: !!cfg.vaultLocked,
+          hasSealed: !!cfg.vaultSealed,
+          autoLockMin: autoLockMinutes(cfg),
+          sealedAt: cfg.vaultSealed ? (cfg.vaultSealed.createdAt || '') : '',
+          unlockedAt: Number(cfg.vaultUnlockedAt) || 0,
+        },
       };
     });
   }
@@ -1156,6 +1366,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'oub-vault-export-curl') {
     return wrap(async () => {
       const cfg = await getCfg();
+      if (cfg.vaultLocked) return { ok: false, error: 'Vault is locked -- unlock it in the Vault tab first' };
       const entry = cfg.vault[String(msg.account || 'A').toUpperCase()];
       if (!entry || !entry.saved) return { ok: false, error: 'Slot is empty' };
       const cookieStr = (entry.cookies || []).map((c) => `${c.name}=${c.value}`).join('; ');
@@ -1171,13 +1382,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return wrap(async () => {
       __aiHistory.length = 0;
       __activity.length = 0;
+      __vaultPass = '';
+      clearVaultTimer();
+      __oobSession = { token: '', url: '', at: 0 };
       for (const r of __askQueue.splice(0, __askQueue.length)) {
         if (!r.done) { r.done = true; try { r.resolve({ ok: false, error: 'Wiped by user (Wipe All)' }); } catch { /* ignore */ } }
       }
       __agentQuestion = null;
-      await chrome.storage.local.set({ vault: { A: null, B: null, C: null }, findings: [], oubAgentQuestion: null });
-      await chrome.storage.local.remove('oubAgentState');
-      logActivity('vault', 'Wiped all local vault slots, findings and agent state', true);
+      await chrome.storage.local.set({
+        vault: { A: null, B: null, C: null },
+        findings: [],
+        oubAgentQuestion: null,
+        vaultLocked: false,
+        vaultSealed: null,
+        vaultUnlockedAt: 0,
+        vaultSealedAt: '',
+        vaultAutoLockMin: 10,
+        oubAgentHistory: [],
+        oubAuditReports: {},
+        oubEndpointMaps: {},
+        oubNetLog: {},
+        oubShots: {},
+        oubOobSession: null,
+      });
+      await chrome.storage.local.remove(['oubAgentState', 'vault']);
+      logActivity('vault', 'Wiped all local vault slots, findings, history, audit and network logs', true);
       return { ok: true };
     });
   }
@@ -1209,6 +1438,491 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await chrome.storage.local.set({ ai: nextAi });
       logActivity('ai', `Saved AI config (${nextAi.preset} / ${nextAi.model || 'default'})`, true);
       return { ok: true };
+    });
+  }
+
+  // ---- v2.2: Agent UX (connection test + history) ----
+  if (msg.type === 'oub-agent-test') {
+    return wrap(async () => {
+      const cfg = await getCfg();
+      const rawBase = String(cfg.agent.bridgeUrl || '').trim().replace(/\/+$/, '');
+      if (!G.isSafeLocalHubUrl(rawBase)) return { ok: false, error: 'Bridge URL must be http://127.0.0.1:<port>' };
+      if (!cfg.agent.bridgeToken) return { ok: false, error: 'Bridge token not configured' };
+      const started = Date.now();
+      let health = null;
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 5000);
+        try {
+          const res = await fetch(rawBase + '/health', { signal: ctrl.signal });
+          health = await res.json().catch(() => null);
+        } finally { clearTimeout(timer); }
+      } catch (e) {
+        return { ok: false, online: false, bridgeUrl: rawBase, error: 'Bridge unreachable at ' + rawBase, detail: G.redactSecrets(String((e && e.message) || e), 200) };
+      }
+      let status = null;
+      try { status = await bridgeFetchWithCfg(cfg, '/agent/status', {}, 8000); }
+      catch (e) { return { ok: false, online: false, bridgeUrl: rawBase, health, error: G.redactSecrets(String((e && e.message) || e), 240) }; }
+      return { ok: true, online: true, bridgeUrl: rawBase, latencyMs: Date.now() - started, health, status };
+    });
+  }
+
+  if (msg.type === 'oub-agent-history') {
+    return wrap(async () => {
+      const action = String(msg.action || 'list');
+      const data = await chrome.storage.local.get(['oubAgentHistory']);
+      const list = Array.isArray(data.oubAgentHistory) ? data.oubAgentHistory : [];
+      if (action === 'list') return { ok: true, history: list };
+      if (action === 'delete') {
+        const id = String(msg.id || '');
+        const next = list.filter((x) => x && x.id !== id);
+        await chrome.storage.local.set({ oubAgentHistory: next });
+        return { ok: true, removed: list.length - next.length, count: next.length };
+      }
+      if (action === 'clear') {
+        await chrome.storage.local.set({ oubAgentHistory: [] });
+        return { ok: true, count: 0 };
+      }
+      return { ok: false, error: 'Unknown history action: ' + action };
+    });
+  }
+
+  // ---- v2.2: Vault encryption (WebCrypto AES-GCM), backup, A/B diff ----
+  if (msg.type === 'oub-vault-lock') return wrap(() => lockVaultWithPass(msg.passphrase, msg.autoLockMin));
+  if (msg.type === 'oub-vault-unlock') return wrap(() => unlockVaultWithPass(msg.passphrase));
+  if (msg.type === 'oub-vault-backup-export') {
+    return wrap(async () => {
+      const cfg = await getCfg();
+      if (!cfg.vaultSealed) return { ok: false, error: 'Lock the vault first (Encrypt & Lock) to create a sealed backup' };
+      const backup = {
+        app: 'oub-cookie', kind: 'vault-backup', format: 1,
+        createdAt: new Date().toISOString(),
+        note: 'Encrypted backup: AES-256-GCM + PBKDF2-SHA256. Passphrase is not stored in this file.',
+        sealed: cfg.vaultSealed,
+      };
+      return { ok: true, backup, text: JSON.stringify(backup, null, 2) };
+    });
+  }
+  if (msg.type === 'oub-vault-backup-import') {
+    return wrap(async () => {
+      let backup = msg.backup;
+      if (!backup && msg.text) {
+        try { backup = JSON.parse(String(msg.text)); }
+        catch { return { ok: false, error: 'Invalid backup JSON' }; }
+      }
+      const sealed = backup && backup.sealed && typeof backup.sealed === 'object' ? backup.sealed : (backup && backup.ct ? backup : null);
+      if (!sealed || sealed.alg !== 'AES-GCM' || sealed.kdf !== 'PBKDF2-SHA256' || !sealed.salt || !sealed.iv || !sealed.ct) {
+        return { ok: false, error: 'Not a valid oub Cookie sealed vault backup' };
+      }
+      const it = Number(sealed.iterations);
+      if (!Number.isFinite(it) || it < 10000 || it > 1000000) return { ok: false, error: 'Invalid backup KDF iterations' };
+      await chrome.storage.local.set({ vaultSealed: sealed, vaultSealedAt: new Date().toISOString(), vaultLocked: true, vaultUnlockedAt: 0 });
+      await chrome.storage.local.remove('vault');
+      __vaultPass = '';
+      clearVaultTimer();
+      logActivity('vault', 'Imported encrypted vault backup (vault is locked)', true);
+      return { ok: true, imported: true, locked: true, sealedAt: sealed.createdAt || '' };
+    });
+  }
+  if (msg.type === 'oub-vault-diff') {
+    return wrap(async () => {
+      const cfg = await getCfg();
+      if (cfg.vaultLocked) return { ok: false, error: 'Vault is locked -- unlock it in the Vault tab first' };
+      const a = String(msg.a || 'A').toUpperCase();
+      const b = String(msg.b || 'B').toUpperCase();
+      if (!['A', 'B', 'C'].includes(a) || !['A', 'B', 'C'].includes(b) || a === b) return { ok: false, error: 'Pick two different accounts (A/B/C)' };
+      const ea = cfg.vault[a];
+      const eb = cfg.vault[b];
+      if (!ea || !ea.saved || !eb || !eb.saved) return { ok: false, error: 'Both slots must be saved first' };
+      const diff = TK.cookieDiff(ea.cookies || [], eb.cookies || []);
+      return { ok: true, a, b, hostA: ea.host || '', hostB: eb.host || '', ...diff };
+    });
+  }
+
+  // ---- v2.2: Repeater (send / A-B-unauth matrix / body / identities) ----
+  if (msg.type === 'oub-repeater-identities') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      const st = await loadAgentStateRaw();
+      const hs = st.hosts[info.host] || null;
+      const identities = Object.keys((hs && hs.identities) || {});
+      const vaultSlots = ['A', 'B', 'C'].filter((k) => !info.cfg.vaultLocked && info.cfg.vault[k] && info.cfg.vault[k].saved && info.cfg.vault[k].host === info.host);
+      return { ok: true, host: info.host, identities, vaultSlots, vaultLocked: !!info.cfg.vaultLocked };
+    });
+  }
+  if (msg.type === 'oub-repeater-send') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      if (info.cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume first' };
+      const method = String(msg.method || 'GET').toUpperCase();
+      if (!/^[A-Z]{3,10}$/.test(method)) return { ok: false, error: 'Invalid HTTP method' };
+      const headers = msg.headers && typeof msg.headers === 'object' ? msg.headers : {};
+      const body = msg.body == null ? '' : String(msg.body);
+      const identity = String(msg.identity || 'jar');
+      const outHeaders = { ...headers };
+      const args = {
+        url: String(msg.url || ''), method, headers: outHeaders, body,
+        maxBytes: Math.min(Math.max(Number(msg.maxBytes) || 64000, 256), 128000),
+        followRedirects: msg.followRedirects !== false,
+      };
+      if (identity === 'unauth') {
+        args.as = 'unauth';
+      } else if (/^vault-[ABC]$/i.test(identity)) {
+        if (info.cfg.vaultLocked) return { ok: false, error: 'Vault is locked -- unlock it in the Vault tab first' };
+        const slot = identity.slice(6).toUpperCase();
+        const entry = info.cfg.vault[slot];
+        if (!entry || !entry.saved) return { ok: false, error: 'Vault slot ' + slot + ' is empty' };
+        if (String(entry.host || '').toLowerCase() !== info.host) return { ok: false, error: 'Vault slot ' + slot + ' was saved for ' + entry.host + ', not ' + info.host };
+        const cookie = (entry.cookies || []).map((c) => c.name + '=' + c.value).join('; ');
+        const hasCookie = Object.keys(outHeaders).some((k) => k.toLowerCase() === 'cookie');
+        const hasAuth = Object.keys(outHeaders).some((k) => k.toLowerCase() === 'authorization');
+        if (cookie && !hasCookie) outHeaders.Cookie = cookie;
+        if (entry.authorization && !hasAuth) outHeaders.Authorization = String(entry.authorization);
+      } else if (identity && identity !== 'jar') {
+        args.as = identity;
+      }
+      if (msg.grep) args.grep = String(msg.grep).slice(0, 400);
+      const r = await getAgentExec().exec('http_request', args);
+      if (!r || !r.ok) return { ok: false, error: (r && r.error) || 'Request failed' };
+      return { ok: true, identity, method, url: String(msg.url || ''), ...r };
+    });
+  }
+  if (msg.type === 'oub-repeater-matrix') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      if (info.cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume first' };
+      const method = String(msg.method || 'GET').toUpperCase();
+      if (!/^[A-Z]{3,10}$/.test(method)) return { ok: false, error: 'Invalid HTTP method' };
+      const headers = msg.headers && typeof msg.headers === 'object' ? msg.headers : {};
+      const body = msg.body == null ? '' : String(msg.body);
+      const st = await loadAgentStateRaw();
+      const hs = st.hosts[info.host] || null;
+      const identities = [{ name: 'jar' }, { name: 'unauth', as: 'unauth' }];
+      if (!info.cfg.vaultLocked) {
+        for (const k of ['A', 'B', 'C']) {
+          const e = info.cfg.vault[k];
+          if (!e || !e.saved || e.host !== info.host) continue;
+          const cookie = (e.cookies || []).map((c) => c.name + '=' + c.value).join('; ');
+          identities.push({ name: 'vault-' + k, cookie, headers: e.authorization ? { Authorization: e.authorization } : {} });
+        }
+      }
+      for (const n of Object.keys((hs && hs.identities) || {}).slice(0, 8)) identities.push(n);
+      if (identities.length > 12) identities.length = 12;
+      const r = await getAgentExec().exec('authz_matrix', { url: String(msg.url || ''), method, headers, body, identities });
+      if (!r || !r.ok) return { ok: false, error: (r && r.error) || 'Matrix failed' };
+      return { ok: true, ...r };
+    });
+  }
+  if (msg.type === 'oub-repeater-body') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      const args = { bodyId: String(msg.bodyId || ''), offset: Math.max(Number(msg.offset) || 0, 0), maxBytes: 64000 };
+      if (msg.grep) args.grep = String(msg.grep).slice(0, 400);
+      return getAgentExec().exec('http_body', args);
+    });
+  }
+
+  // ---- v2.2: Findings workbench ----
+  if (msg.type === 'oub-agent-findings') {
+    return wrap(async () => {
+      const cfg = await getCfg();
+      const tab = await getActiveTab();
+      const host = tab && tab.url && /^https?:\/\//i.test(tab.url) ? new URL(tab.url).hostname.toLowerCase() : '';
+      const st = await loadAgentStateRaw();
+      const hs = host ? (st.hosts[host] || null) : null;
+      const findings = ((hs && hs.findings) || []).slice().reverse().slice(0, 100).map((f) => ({
+        id: f.id, title: f.title, severity: f.severity, endpoint: f.endpoint, impact: f.impact || '',
+        poc: String(f.poc || '').slice(0, 1200), status: f.status || 'recorded',
+        triage: f.triage || null,
+        manualEvidence: f.manualEvidence || null,
+        evidence: f.evidence ? { attachedAt: f.evidence.attachedAt, selector: f.evidence.selector || '' } : null,
+        createdAt: f.createdAt || null,
+      }));
+      return {
+        ok: true, host, inScope: host ? G.isHostInScope(host, cfg.scopeHosts) : false,
+        findings, passive: (cfg.findings || []).slice(-40).reverse(),
+      };
+    });
+  }
+  if (msg.type === 'oub-repeater-add-finding') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      if (info.cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume first' };
+      const title = String(msg.title || '').trim().slice(0, 240);
+      const endpoint = String(msg.endpoint || '').trim().slice(0, 300);
+      const impact = String(msg.impact || '').trim().slice(0, 1200);
+      const severity = String(msg.severity || 'medium').toLowerCase();
+      if (!title) return { ok: false, error: 'Title required' };
+      if (!endpoint) return { ok: false, error: 'Endpoint required' };
+      if (!impact) return { ok: false, error: 'Impact required' };
+      if (!['critical', 'high', 'medium', 'low', 'info'].includes(severity)) return { ok: false, error: 'Invalid severity' };
+      const req = msg.request && typeof msg.request === 'object' ? msg.request : {};
+      const res = msg.response && typeof msg.response === 'object' ? msg.response : {};
+      const poc = String(msg.poc || [
+        String(req.method || 'GET').toUpperCase() + ' ' + String(req.url || ''),
+        'Response: HTTP ' + String(res.status || '') + ' (' + String(res.len || 0) + ' bytes, ' + String(res.timingMs || 0) + ' ms)',
+      ].join('\n')).slice(0, 4000);
+      const r = await getAgentExec().exec('report_finding', { title, severity, endpoint, impact, poc, confidence: 'confirmed' });
+      if (!r || !r.ok) return { ok: false, error: (r && r.error) || 'Could not record finding' };
+      const st = await loadAgentStateRaw();
+      const hs = st.hosts[info.host] || (st.hosts[info.host] = { findings: [] });
+      const f = (hs.findings || []).find((x) => x.id === r.id);
+      if (f) {
+        f.manualEvidence = {
+          at: new Date().toISOString(),
+          request: {
+            method: String(req.method || 'GET').toUpperCase(),
+            url: String(req.url || '').slice(0, 1200),
+            headers: sanitizeHeadersForEvidence(req.headers),
+            bodyLen: String(req.body || '').length,
+            bodyPreview: G.redactSecrets(String(req.body || ''), 1200),
+          },
+          response: {
+            status: Number(res.status) || 0, len: Number(res.len) || 0, timingMs: Number(res.timingMs) || 0,
+            bodyId: res.bodyId || null, headers: sanitizeHeadersForEvidence(res.headers),
+            snippet: G.redactSecrets(String(res.snippet || ''), 4000),
+          },
+        };
+        await chrome.storage.local.set({ oubAgentState: st });
+      }
+      logActivity('finding', 'Finding ' + r.id + ' added from Repeater [' + severity + '] ' + title, true);
+      return {
+        ok: true, id: r.id, deduped: !!r.deduped,
+        finding: f ? { id: f.id, title: f.title, severity: f.severity, endpoint: f.endpoint, status: f.status || 'recorded' } : null,
+      };
+    });
+  }
+  if (msg.type === 'oub-finding-screenshot') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      const id = String(msg.id || '');
+      const st = await loadAgentStateRaw();
+      const hs = st.hosts[info.host];
+      const f = ((hs && hs.findings) || []).find((x) => x.id === id);
+      if (!f) return { ok: false, error: 'Finding not found: ' + id };
+      let dataUrl;
+      try { dataUrl = await chrome.tabs.captureVisibleTab(info.tab.windowId, { format: 'png' }); }
+      catch (e) { return { ok: false, error: 'Screenshot failed: ' + G.redactSecrets(String((e && e.message) || e), 160) }; }
+      if (typeof dataUrl !== 'string' || dataUrl.indexOf('data:image/png;base64,') !== 0) return { ok: false, error: 'captureVisibleTab returned no PNG' };
+      if (dataUrl.length > 1500000) return { ok: false, error: 'Screenshot too large to store locally (' + dataUrl.length + ' chars)' };
+      const shotId = 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+      const d = await chrome.storage.local.get(['oubShots']);
+      const shots = d.oubShots && typeof d.oubShots === 'object' ? d.oubShots : {};
+      shots[shotId] = { dataUrl, at: Date.now(), host: info.host, findingId: id };
+      const ids = Object.keys(shots).sort((a, b) => Number(shots[a].at || 0) - Number(shots[b].at || 0));
+      for (const old of ids.slice(0, Math.max(0, ids.length - 4))) delete shots[old];
+      f.manualEvidence = f.manualEvidence || { at: new Date().toISOString(), request: null, response: null };
+      f.manualEvidence.screenshot = { id: shotId, bytes: dataUrl.length, at: new Date().toISOString() };
+      await chrome.storage.local.set({ oubAgentState: st, oubShots: shots });
+      logActivity('finding', 'Screenshot evidence attached to ' + id + ' (' + dataUrl.length + ' chars)', true);
+      return { ok: true, id, shotId, preview: dataUrl };
+    });
+  }
+  if (msg.type === 'oub-shot-get') {
+    return wrap(async () => {
+      const d = await chrome.storage.local.get(['oubShots']);
+      const shot = d.oubShots && d.oubShots[String(msg.id || '')];
+      if (!shot) return { ok: false, error: 'Screenshot not found' };
+      return { ok: true, id: msg.id, dataUrl: shot.dataUrl, at: shot.at || 0 };
+    });
+  }
+  if (msg.type === 'oub-finding-triage') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      const id = String(msg.id || '');
+      const verdict = String(msg.verdict || '').toLowerCase();
+      if (!['valid', 'confirmed', 'false_positive', 'duplicate', 'informational'].includes(verdict)) return { ok: false, error: 'Invalid verdict' };
+      const r = await getAgentExec().exec('triage_finding', { id, verdict, reason: String(msg.reason || 'Set from Findings Workbench').slice(0, 500) });
+      return r && r.ok ? { ok: true, id, verdict } : { ok: false, error: (r && r.error) || 'Triage failed' };
+    });
+  }
+  if (msg.type === 'oub-finding-delete') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      const id = String(msg.id || '');
+      const st = await loadAgentStateRaw();
+      const hs = st.hosts[info.host];
+      if (!hs || !Array.isArray(hs.findings)) return { ok: false, error: 'No findings for ' + info.host };
+      const before = hs.findings.length;
+      hs.findings = hs.findings.filter((x) => x.id !== id);
+      if (hs.findings.length === before) return { ok: false, error: 'Finding not found: ' + id };
+      await chrome.storage.local.set({ oubAgentState: st });
+      logActivity('finding', 'Deleted local finding ' + id, true);
+      return { ok: true, id, removed: 1 };
+    });
+  }
+
+  // ---- v2.2: Passive page audit + endpoint map ----
+  if (msg.type === 'oub-passive-audit') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      if (info.cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume first' };
+      let dom = null;
+      try { dom = await chrome.tabs.sendMessage(info.tab.id, { type: 'oub-agent', op: 'audit_page' }); }
+      catch (e) { dom = null; }
+      if (dom && dom.ok === false) dom = null;
+      const storeId = await storeIdForTab(info.tab);
+      const cookies = await getScopedCookies(info.tab.url, info.host, storeId);
+      const report = TK.analyzeAudit({
+        url: info.tab.url,
+        headers: (dom && dom.headers) || {},
+        cookies: cookies.map((c) => ({
+          name: c.name, domain: c.domain, path: c.path,
+          secure: !!c.secure, httpOnly: !!c.httpOnly, sameSite: c.sameSite || '', session: !!c.session,
+        })),
+        dom: (dom && dom.dom) || {},
+      });
+      if (!report || !report.ok) return report || { ok: false, error: 'Audit failed' };
+      const d = await chrome.storage.local.get(['oubAuditReports', 'oubEndpointMaps']);
+      const reports = d.oubAuditReports && typeof d.oubAuditReports === 'object' ? d.oubAuditReports : {};
+      reports[info.host] = {
+        at: Date.now(), url: info.tab.url, counts: report.counts, findingCount: report.findings.length,
+        endpointCount: report.endpointCount, findings: report.findings.slice(0, 80), domAvailable: !!dom,
+      };
+      const rkeys = Object.keys(reports);
+      if (rkeys.length > 10) {
+        rkeys.sort((a, b) => Number(reports[a].at || 0) - Number(reports[b].at || 0));
+        for (const h of rkeys.slice(0, rkeys.length - 10)) delete reports[h];
+      }
+      const maps = d.oubEndpointMaps && typeof d.oubEndpointMaps === 'object' ? d.oubEndpointMaps : {};
+      const cur = Array.isArray(maps[info.host]) ? maps[info.host] : [];
+      const byUrl = new Map(cur.map((e) => [e.url, e]));
+      for (const e of report.endpoints) {
+        const ex = byUrl.get(e.url) || { url: e.url, kinds: [], type: e.type, hits: 0 };
+        ex.kinds = [...new Set([...(ex.kinds || []), ...(e.kinds || [])])];
+        ex.type = ex.type || e.type;
+        ex.hits = (Number(ex.hits) || 0) + 1;
+        ex.lastAt = Date.now();
+        byUrl.set(e.url, ex);
+      }
+      maps[info.host] = [...byUrl.values()].slice(0, 500);
+      const mkeys = Object.keys(maps);
+      if (mkeys.length > 10) {
+        const drop = mkeys.filter((h) => !reports[h]).slice(0, mkeys.length - 10);
+        for (const h of drop) delete maps[h];
+      }
+      await chrome.storage.local.set({ oubAuditReports: reports, oubEndpointMaps: maps });
+      logActivity('audit', 'Passive audit ' + info.host + ': ' + report.findings.length + ' finding(s), ' + report.endpointCount + ' endpoint(s)', true);
+      return { ok: true, host: info.host, at: Date.now(), report, endpoints: maps[info.host] };
+    });
+  }
+  if (msg.type === 'oub-audit-state') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      const d = await chrome.storage.local.get(['oubAuditReports', 'oubEndpointMaps']);
+      const reports = d.oubAuditReports && typeof d.oubAuditReports === 'object' ? d.oubAuditReports : {};
+      const maps = d.oubEndpointMaps && typeof d.oubEndpointMaps === 'object' ? d.oubEndpointMaps : {};
+      return { ok: true, host: info.host, report: reports[info.host] || null, endpoints: Array.isArray(maps[info.host]) ? maps[info.host] : [] };
+    });
+  }
+
+  // ---- v2.2: Network capture + persistent request log + HAR ----
+  if (msg.type === 'oub-net-start') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      if (info.cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume first' };
+      const r = await netStart(info.tab.id);
+      logActivity('network', 'Started network capture on ' + info.host, true);
+      return { ok: true, host: info.host, recording: true, note: (r && r.note) || '' };
+    });
+  }
+  if (msg.type === 'oub-net-stop') {
+    return wrap(async () => {
+      const tab = await getActiveTab();
+      if (!tab || !/^https?:\/\//i.test(tab.url || '')) return { ok: false, error: 'No active http(s) tab' };
+      const r = await netStop(tab.id);
+      logActivity('network', 'Stopped network capture (' + String((r && r.captured) || 0) + ' entries)', true);
+      return { ok: true, recording: false, captured: Number((r && r.captured) || 0) };
+    });
+  }
+  if (msg.type === 'oub-net-list') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      const cap = __netCapture.get(info.tab.id);
+      const recording = !!(cap && cap.active);
+      const r = await netGet(info.tab.id, {
+        urlContains: msg.urlContains || '', method: msg.method || '', status: msg.status || '', type: msg.type || '',
+        includeAssets: true, headers: true, limit: 200,
+      });
+      const capEntries = (r && r.entries) || [];
+      if (capEntries.length) await persistNetEntries(info.host, capEntries.map((e) => ({ ...e, idBearing: TK.idBearing(e.url) })));
+      const stored = await readNetEntries(info.host);
+      const all = mergeNetEntries(stored, capEntries, 250).map((e) => ({
+        ts: e.ts, method: e.method, url: e.url, status: e.status, type: e.type, mime: e.mime, finished: e.finished,
+        idBearing: typeof e.idBearing === 'boolean' ? e.idBearing : TK.idBearing(e.url),
+      }));
+      const filtered = filterNetEntries(all, msg);
+      const lim = Math.min(Math.max(Number(msg.limit) || 120, 1), 200);
+      return { ok: true, host: info.host, recording, count: filtered.length, total: all.length, entries: filtered.slice(-lim) };
+    });
+  }
+  if (msg.type === 'oub-net-clear') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      try { await netGet(info.tab.id, { clear: true, limit: 1 }); } catch { /* ignore */ }
+      const data = await chrome.storage.local.get(['oubNetLog']);
+      const logs = data.oubNetLog && typeof data.oubNetLog === 'object' ? data.oubNetLog : {};
+      delete logs[info.host];
+      await chrome.storage.local.set({ oubNetLog: logs });
+      logActivity('network', 'Cleared network log for ' + info.host, true);
+      return { ok: true, host: info.host };
+    });
+  }
+  if (msg.type === 'oub-net-har') {
+    return wrap(async () => {
+      const info = await activeInScope();
+      if (!info.ok) return { ok: false, error: info.error };
+      const r = await netGet(info.tab.id, { includeAssets: true, headers: true, limit: 200 });
+      const capEntries = (r && r.entries) || [];
+      if (capEntries.length) await persistNetEntries(info.host, capEntries.map((e) => ({ ...e, idBearing: TK.idBearing(e.url) })));
+      const stored = await readNetEntries(info.host);
+      const all = mergeNetEntries(stored, capEntries, 250).map((e) => ({ ...e, idBearing: TK.idBearing(e.url) }));
+      const har = TK.buildHar(all, { version: '2.2.0' });
+      logActivity('network', 'HAR export: ' + all.length + ' entries for ' + info.host, true);
+      return { ok: true, host: info.host, count: all.length, har };
+    });
+  }
+
+  // ---- v2.2: OOB collector (loopback bridge) ----
+  if (msg.type === 'oub-oob-start') {
+    return wrap(async () => {
+      const cfg = await getCfg();
+      const r = await bridgeFetchWithCfg(cfg, '/oob/start', {}, 8000);
+      if (!r || r.ok === false) return { ok: false, error: (r && r.error) || 'OOB start failed' };
+      const rec = { token: r.token, url: r.url, at: Date.now() };
+      await setOobSession(rec);
+      logActivity('oob', 'Started loopback OOB collector (' + r.url + ')', true);
+      return { ok: true, token: r.token, url: r.url, note: r.note || '' };
+    });
+  }
+  if (msg.type === 'oub-oob-check') {
+    return wrap(async () => {
+      const cfg = await getCfg();
+      const sess = await getOobSession();
+      const token = String(msg.token || (sess && sess.token) || '');
+      if (!token) return { ok: false, error: 'No OOB collector started' };
+      const r = await bridgeFetchWithCfg(cfg, '/oob/check', { token }, 8000);
+      if (!r || r.ok === false) return { ok: false, error: (r && r.error) || 'OOB check failed' };
+      return { ok: true, token, url: r.url || (sess && sess.url) || '', count: r.count || 0, hits: Array.isArray(r.hits) ? r.hits : [] };
+    });
+  }
+  if (msg.type === 'oub-oob-status') {
+    return wrap(async () => {
+      const sess = await getOobSession();
+      return { ok: true, active: !!(sess && sess.token), token: (sess && sess.token) || '', url: (sess && sess.url) || '' };
     });
   }
 
@@ -1301,8 +2015,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return driveAction(p, 'manual');
       }
       const freshCfg = await getCfg();
-      if (freshCfg.agent.engine === 'opencode') return runOpenCodeTurn(freshCfg, text);
-      return runAiChat(text);
+      let result;
+      if (freshCfg.agent.engine === 'opencode') result = await runOpenCodeTurn(freshCfg, text);
+      else result = await runAiChat(text);
+      await pushAgentHistory({
+        engine: freshCfg.agent.engine,
+        prompt: text,
+        reply: (result && result.reply) || '',
+        error: (result && result.error) || '',
+        ok: !!(result && result.ok),
+        sessionId: result && result.sessionId ? result.sessionId : null,
+      });
+      return result;
     });
   }
 

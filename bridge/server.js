@@ -11,8 +11,9 @@ const { spawn, execFile } = require('node:child_process');
 const G = require(path.join(__dirname, '..', 'extension', 'guards.js'));
 const CATALOG = require(path.join(__dirname, '..', 'extension', 'mcp-catalog.js'));
 const HC = require(path.join(__dirname, 'http-client.js'));
+const OC = require(path.join(__dirname, 'opencode-config.js'));
 
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const RUNTIME_FILE = process.env.OUB_RUNTIME_FILE || path.join(__dirname, 'runtime.json');
 const RUNS_DIR = process.env.OUB_RUNS_DIR || path.join(__dirname, 'runs');
 const DEFAULT_PORT = 7332;
@@ -183,29 +184,10 @@ function sanitizeKey(raw) {
 }
 
 function patchOpenCodeConfig(runDir, provider, apiKey, baseURL, turnId) {
-  const cfg = {
-    $schema: 'https://opencode.ai/config.json',
-    mcp: {
-      'oub-cookie': {
-        type: 'local',
-        command: [process.execPath, MCP_STDIO, '--url', 'http://127.0.0.1:' + SERVER_PORT, '--token', TOKEN, '--turn', turnId],
-        environment: {},
-        enabled: true,
-        timeout: 130000,
-      },
-    },
-    permission: 'allow',
-  };
-  if (provider && (apiKey || baseURL)) {
-    const opts = {};
-    if (apiKey) opts.apiKey = String(apiKey);
-    if (baseURL) opts.baseURL = String(baseURL);
-    cfg.provider = { [provider]: { options: opts } };
-  }
-  fs.mkdirSync(runDir, { recursive: true });
-  const file = path.join(runDir, 'opencode.json');
-  fs.writeFileSync(file, JSON.stringify(cfg, null, 2), 'utf8');
-  return file;
+  return OC.writeIsolatedConfig(runDir, {
+    provider, apiKey, baseURL,
+    mcpCommand: [process.execPath, MCP_STDIO, '--url', 'http://127.0.0.1:' + SERVER_PORT, '--token', TOKEN, '--turn', turnId],
+  });
 }
 
 function buildPrompt(body, firstTurn) {
@@ -343,15 +325,17 @@ async function runOpenCode(body) {
   const prevSession = oc.resume === false || body.freshSession ? '' : (sessions.get(sessionKey) || '');
   const firstTurn = !prevSession;
   const promptText = buildPrompt({ ...body, prompt }, firstTurn);
-  patchOpenCodeConfig(runDir, provider, apiKey, baseUrl, turnId);
+  const iso = patchOpenCodeConfig(runDir, provider, apiKey, baseUrl, turnId);
 
   const bin = resolveOpencodeBin();
-  const baseArgs = ['run', '--auto', '--model', model, '--format', 'json'];
+  const baseArgs = ['run', '--pure', '--auto', '--model', model, '--format', 'json'];
   if (variant) baseArgs.push('--variant', variant);
   if (prevSession) baseArgs.push('--session', prevSession, promptText);
   else baseArgs.push(promptText);
   const env = { ...process.env };
   if (apiKey) env[provider.toUpperCase() + '_API_KEY'] = apiKey;
+  // Isolate config so global OpenCode MCP servers, plugins and permissions are not merged in.
+  env.XDG_CONFIG_HOME = iso.xdgConfigHome;
   // Keep the bridge's own token out of the model process env.
   delete env.OUB_BRIDGE_TOKEN;
 
@@ -361,7 +345,7 @@ async function runOpenCode(body) {
   if (!res.ok && prevSession && /no reply|not found|session/i.test(String(res.error || ''))) {
     sessions.delete(sessionKey);
     const freshPrompt = buildPrompt({ ...body, prompt }, true);
-    const freshArgs = ['run', '--auto', '--model', model, '--format', 'json'];
+    const freshArgs = ['run', '--pure', '--auto', '--model', model, '--format', 'json'];
     if (variant) freshArgs.push('--variant', variant);
     freshArgs.push(freshPrompt);
     const retryArgs = bin.shell ? { command: bin.command, args: freshArgs, shell: true } : { command: bin.command, args: freshArgs, shell: false };
@@ -566,6 +550,16 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/agent/run') {
       const r = await runOpenCode(body);
       json(res, 200, r);
+      return;
+    }
+    if (req.method === 'POST' && p === '/agent/status') {
+      const bin = resolveOpencodeBin();
+      const available = bin.shell ? false : fs.existsSync(bin.command);
+      json(res, 200, {
+        ok: true, version: VERSION, extensionConnected: extensionConnected(),
+        pendingJobs: jobQueue.length, activeRuns: runs.size, paused: ext.paused,
+        opencode: { available },
+      });
       return;
     }
     if (req.method === 'POST' && p === '/agent/abort') {

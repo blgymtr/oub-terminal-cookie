@@ -3,6 +3,7 @@
 // Safe DOM rendering only -- strictly createElement + textContent. Pure ASCII.
 (() => {
   const $ = (id) => document.getElementById(id);
+  const TK = window.OubToolkit;
   const feed = $('feed');
   const out = $('out');
   const statusBar = $('statusBar');
@@ -84,8 +85,11 @@
       const tab = btn.dataset.tab;
       for (const b of document.querySelectorAll('.tab')) b.classList.toggle('active', b === btn);
       for (const p of document.querySelectorAll('.panel')) p.classList.toggle('active', p.id === 'tab-' + tab);
-      if (tab === 'audit') refreshAudit();
-      if (tab === 'vault') refreshStatus();
+      if (tab === 'audit') { refreshAudit(); refreshPassiveAudit(); refreshFindingsWorkbench(); }
+      if (tab === 'vault') { refreshStatus(); refreshOobStatus(); }
+      if (tab === 'repeater') refreshRepeaterIdentities();
+      if (tab === 'net') refreshNetList();
+      if (tab === 'ai') refreshAgentHistory();
     });
   }
 
@@ -247,6 +251,7 @@
     }
     renderScopeChips(r.scopeHosts || []);
     renderVault(r.vault || {}, r.activeAccount);
+    if (r.vaultSecurity) refreshVaultSecurity(r.vaultSecurity);
     if (!aiLoadedOnce && r.ai) {
       aiLoadedOnce = true;
       $('aiPreset').value = r.ai.preset || 'ollama';
@@ -537,6 +542,714 @@
   });
   send({ type: 'oub-activity' }).then((r) => {
     if (r && Array.isArray(r.entries)) for (const e of r.entries.slice(-50)) addFeedRow(e.text, e.ok, e.at);
+  });
+
+  // ---------------- v2.2: Vault security, Repeater, Net, Audit, OOB, Agent UX ----------------
+  function downloadText(filename, text, mime) {
+    try {
+      const blob = new Blob([String(text == null ? '' : text)], { type: mime || 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        try { document.body.removeChild(a); } catch { /* ignore */ }
+        try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+      }, 300);
+      return true;
+    } catch { return false; }
+  }
+
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(String(text == null ? '' : text)); return true; }
+    catch { return false; }
+  }
+
+  function setSelectValue(sel, value) {
+    const v = String(value || '');
+    if (!Array.from(sel.options).some((o) => o.value === v)) {
+      const opt = document.createElement('option');
+      opt.value = v;
+      opt.textContent = v;
+      sel.appendChild(opt);
+    }
+    sel.value = v;
+  }
+
+  let vaultSecLoaded = false;
+  function refreshVaultSecurity(sec) {
+    const s = sec || {};
+    const el = $('vaultSecStatus');
+    if (s.locked) {
+      el.textContent = 'LOCKED (encrypted' + (s.hasSealed ? ', sealed copy ready' : '') + ')';
+      el.style.color = '#fca5a5';
+    } else if (s.hasSealed) {
+      el.textContent = 'Unlocked (sealed copy exists, auto-lock ' + (s.autoLockMin || 10) + 'm)';
+      el.style.color = '#86efac';
+    } else {
+      el.textContent = 'Unlocked (not encrypted yet)';
+      el.style.color = '';
+    }
+    if (!vaultSecLoaded) {
+      vaultSecLoaded = true;
+      $('vaultAutoLock').value = String(s.autoLockMin || 10);
+    }
+  }
+
+  $('btn-vault-lock').addEventListener('click', async () => {
+    const pass = $('vaultPass').value;
+    const min = Number($('vaultAutoLock').value) || 10;
+    const r = await send({ type: 'oub-vault-lock', passphrase: pass, autoLockMin: min });
+    if (r && r.ok) {
+      $('vaultPass').value = '';
+      setStatus('Vault encrypted and locked (auto-lock ' + r.autoLockMin + 'm)');
+      refreshStatus();
+    } else setStatus((r && r.error) || 'Lock failed');
+  });
+
+  $('btn-vault-unlock').addEventListener('click', async () => {
+    const pass = $('vaultPass').value;
+    const r = await send({ type: 'oub-vault-unlock', passphrase: pass });
+    if (r && r.ok) {
+      $('vaultPass').value = '';
+      setStatus('Vault unlocked (accounts: ' + ((r.accounts || []).join(',') || 'none') + ')');
+      refreshStatus();
+    } else setStatus((r && r.error) || 'Unlock failed');
+  });
+
+  $('btn-vault-backup').addEventListener('click', async () => {
+    const r = await send({ type: 'oub-vault-backup-export' });
+    if (!r || !r.ok) { setStatus((r && r.error) || 'Backup failed'); return; }
+    const copied = await copyText(r.text);
+    const dl = downloadText('oub-vault-backup.json', r.text, 'application/json');
+    setStatus(copied ? 'Encrypted backup copied to clipboard' : dl ? 'Encrypted backup downloaded' : 'Encrypted backup generated');
+  });
+
+  $('btn-vault-import').addEventListener('click', async () => {
+    const input = $('vaultImportFile');
+    const text = await new Promise((resolve) => {
+      const onChange = () => {
+        input.removeEventListener('change', onChange);
+        const f = input.files && input.files[0];
+        if (!f) { resolve(''); return; }
+        try { f.text().then((t) => resolve(String(t || '')), () => resolve('')); }
+        catch { resolve(''); }
+      };
+      input.value = '';
+      input.addEventListener('change', onChange);
+      input.click();
+    });
+    if (!text) return;
+    const r = await send({ type: 'oub-vault-backup-import', text });
+    setStatus(r && r.ok ? 'Encrypted backup imported (vault is locked)' : (r && r.error) || 'Import failed');
+    refreshStatus();
+  });
+
+  $('btn-vault-diff').addEventListener('click', async () => {
+    const out = $('vaultDiffOut');
+    out.style.display = 'block';
+    const r = await send({ type: 'oub-vault-diff', a: 'A', b: 'B' });
+    if (!r || !r.ok) { out.textContent = (r && r.error) || 'Diff failed'; return; }
+    const lines = [
+      'Vault A vs B (cookie names + lengths only)',
+      'A cookies: ' + r.aCount + ' | B cookies: ' + r.bCount,
+      'only in A: ' + (r.onlyA.join(', ') || 'none'),
+      'only in B: ' + (r.onlyB.join(', ') || 'none'),
+      'changed: ' + (r.changed.map((c) => c.name + ' (len ' + c.aLen + ' -> ' + c.bLen + ')').join(', ') || 'none'),
+      'same: ' + r.sameCount,
+      'risky differences: ' + r.risky,
+    ];
+    out.textContent = lines.join('\n');
+    setStatus('Vault A vs B: ' + r.risky + ' risky cookie difference(s)');
+  });
+
+  // ---- OOB collector panel ----
+  async function refreshOobStatus() {
+    const r = await send({ type: 'oub-oob-status' });
+    if (r && r.ok && r.active) {
+      $('oobUrl').value = r.url || '';
+      $('oobStatus').textContent = 'Collector active: ' + (r.url || '');
+    }
+  }
+
+  $('btn-oob-start').addEventListener('click', async () => {
+    const r = await send({ type: 'oub-oob-start' });
+    if (r && r.ok) {
+      $('oobUrl').value = r.url || '';
+      $('oobStatus').textContent = 'Collector active: ' + (r.url || '') + (r.note ? ' | ' + r.note : '');
+      setStatus('OOB collector started');
+    } else {
+      $('oobStatus').textContent = (r && r.error) || 'OOB start failed';
+      setStatus((r && r.error) || 'OOB start failed');
+    }
+  });
+
+  $('btn-oob-check').addEventListener('click', async () => {
+    const r = await send({ type: 'oub-oob-check' });
+    const wrap = $('oobHits');
+    clearNode(wrap);
+    if (!r || !r.ok) { $('oobStatus').textContent = (r && r.error) || 'OOB check failed'; return; }
+    $('oobStatus').textContent = 'Hits: ' + (r.count || 0);
+    for (const h of (r.hits || []).slice(-30).reverse()) {
+      const box = document.createElement('div');
+      box.className = 'acct-row';
+      const top = document.createElement('div');
+      top.className = 'acct-top';
+      const b = document.createElement('b');
+      b.textContent = String(h.method || '') + ' ' + String(h.path || '');
+      const m = document.createElement('span');
+      m.className = 'muted';
+      m.textContent = String(h.ip || '') + ' ' + String(h.ts || '');
+      top.appendChild(b);
+      top.appendChild(m);
+      const pre = document.createElement('pre');
+      pre.className = 'mini-pre';
+      pre.textContent = String(h.body || '(no body)').slice(0, 600);
+      box.appendChild(top);
+      box.appendChild(pre);
+      wrap.appendChild(box);
+    }
+    setStatus('OOB hits: ' + (r.count || 0));
+  });
+
+  $('btn-oob-copy').addEventListener('click', async () => {
+    const u = $('oobUrl').value.trim();
+    if (!u) { setStatus('Start the OOB collector first'); return; }
+    setStatus(await copyText(u) ? 'OOB URL copied' : 'Clipboard blocked');
+  });
+
+  $('btn-oob-template').addEventListener('click', async () => {
+    const u = $('oobUrl').value.trim();
+    if (!u) { setStatus('Start the OOB collector first'); return; }
+    const tpl = u + '/ssrf?url=http://169.254.169.254/latest/meta-data/';
+    setStatus(await copyText(tpl) ? 'SSRF payload template copied' : 'Clipboard blocked');
+  });
+
+  // ---- Repeater + matrix + findings ----
+  let lastRepeater = null;
+  let lastFindingId = '';
+
+  async function refreshRepeaterIdentities() {
+    const r = await send({ type: 'oub-repeater-identities' });
+    const sel = $('repeaterIdentity');
+    if (!r || !r.ok) {
+      $('repeaterHost').textContent = 'out-of-scope';
+      setSelectValue(sel, 'jar');
+      return;
+    }
+    $('repeaterHost').textContent = r.host || '-';
+    const prev = sel.value || 'jar';
+    clearNode(sel);
+    const add = (value, label) => {
+      const opt = document.createElement('option');
+      opt.value = value;
+      opt.textContent = label;
+      sel.appendChild(opt);
+    };
+    add('jar', 'Browser jar (current tab)');
+    add('unauth', 'Unauth');
+    for (const slot of (r.vaultSlots || [])) add('vault-' + slot, 'Vault slot ' + slot);
+    for (const name of (r.identities || [])) add(name, 'Identity: ' + name);
+    setSelectValue(sel, prev);
+  }
+
+  function repeaterHeaderArgs() {
+    const parsed = TK.parseHeaderLines($('repeaterHeaders').value);
+    if (!parsed.ok) return parsed;
+    return parsed;
+  }
+
+  async function sendRepeater() {
+    const hp = repeaterHeaderArgs();
+    if (!hp.ok) { $('repeaterStatus').textContent = hp.error; setStatus(hp.error); return; }
+    const payload = {
+      type: 'oub-repeater-send',
+      method: $('repeaterMethod').value,
+      url: $('repeaterUrl').value.trim(),
+      headers: hp.headers,
+      body: $('repeaterBody').value,
+      identity: $('repeaterIdentity').value,
+      grep: $('repeaterGrep').value.trim(),
+    };
+    $('repeaterStatus').textContent = 'Sending...';
+    const r = await send(payload);
+    if (!r || !r.ok) {
+      $('repeaterStatus').textContent = (r && r.error) || 'Request failed';
+      setStatus((r && r.error) || 'Repeater request failed');
+      return;
+    }
+    lastRepeater = {
+      request: { method: payload.method, url: payload.url, headers: hp.headers, body: payload.body },
+      response: { status: r.status, len: r.len, timingMs: r.timingMs, headers: r.headers || {}, snippet: r.snippet || '', bodyId: r.bodyId || '' },
+    };
+    $('repeaterStatus').textContent = 'HTTP ' + r.status + ' | ' + r.len + ' bytes | ' + r.timingMs + ' ms | identity=' + payload.identity;
+    const lines = [];
+    lines.push(String(payload.method).toUpperCase() + ' ' + payload.url);
+    lines.push('Status: ' + r.status + ' (' + r.len + ' bytes, ' + r.timingMs + ' ms)');
+    if (Array.isArray(r.redirects) && r.redirects.length) lines.push('Redirects: ' + r.redirects.join(' -> '));
+    lines.push('');
+    for (const [k, v] of Object.entries(r.headers || {})) lines.push(k + ': ' + v);
+    lines.push('');
+    lines.push(r.snippet || '(empty body)');
+    $('repeaterResp').textContent = lines.join('\n').slice(0, 12000);
+    setStatus('Repeater HTTP ' + r.status + ' (' + r.len + ' bytes)');
+  }
+
+  async function runRepeaterMatrix() {
+    const hp = repeaterHeaderArgs();
+    if (!hp.ok) { $('repeaterStatus').textContent = hp.error; setStatus(hp.error); return; }
+    const payload = {
+      type: 'oub-repeater-matrix',
+      method: $('repeaterMethod').value,
+      url: $('repeaterUrl').value.trim(),
+      headers: hp.headers,
+      body: $('repeaterBody').value,
+    };
+    $('repeaterStatus').textContent = 'Running A/B/unauth matrix...';
+    const r = await send(payload);
+    const wrap = $('repeaterMatrix');
+    clearNode(wrap);
+    if (!r || !r.ok) {
+      $('repeaterStatus').textContent = (r && r.error) || 'Matrix failed';
+      setStatus((r && r.error) || 'Matrix failed');
+      return;
+    }
+    $('repeaterStatus').textContent = 'Matrix: ' + (r.rows || []).length + ' identities, ' + (r.differing || 0) + ' differ from baseline (' + (r.baseline || '?') + ')';
+    setStatus('Authz matrix complete: ' + (r.differing || 0) + ' differing row(s)');
+    for (const row of (r.rows || [])) {
+      const box = document.createElement('div');
+      box.className = 'acct-row';
+      const top = document.createElement('div');
+      top.className = 'acct-top';
+      const b = document.createElement('b');
+      b.textContent = String(row.identity || '?');
+      const tags = document.createElement('div');
+      tags.className = 'tags';
+      tags.appendChild(makeTag('HTTP ' + (row.status || 'ERR'), row.differsFromBaseline ? 'bad' : 'ok'));
+      if (row.differsFromBaseline) tags.appendChild(makeTag('DIFFERS', 'warn'));
+      tags.appendChild(makeTag(String(row.len || 0) + 'B'));
+      top.appendChild(b);
+      top.appendChild(tags);
+      const pre = document.createElement('pre');
+      pre.className = 'mini-pre';
+      pre.textContent = String(row.snippet || row.error || '(no body)').slice(0, 700);
+      box.appendChild(top);
+      box.appendChild(pre);
+      wrap.appendChild(box);
+    }
+  }
+
+  $('btn-repeater-send').addEventListener('click', sendRepeater);
+  $('btn-repeater-matrix').addEventListener('click', runRepeaterMatrix);
+  $('btn-repeater-refresh-id').addEventListener('click', refreshRepeaterIdentities);
+  $('btn-repeater-import').addEventListener('click', () => {
+    const raw = window.prompt('Paste cURL command:');
+    if (!raw) return;
+    const p = TK.parseCurl(raw);
+    if (!p.ok) { setStatus(p.error || 'Invalid cURL'); return; }
+    setSelectValue($('repeaterMethod'), p.method);
+    $('repeaterUrl').value = p.url;
+    $('repeaterHeaders').value = TK.headersToLines(p.headers);
+    $('repeaterBody').value = p.body || '';
+    setStatus('cURL imported into Repeater');
+  });
+  $('btn-repeater-export-curl').addEventListener('click', async () => {
+    const hp = repeaterHeaderArgs();
+    if (!hp.ok) { setStatus(hp.error); return; }
+    const curl = TK.buildCurl({
+      method: $('repeaterMethod').value,
+      url: $('repeaterUrl').value.trim(),
+      headers: hp.headers,
+      body: $('repeaterBody').value,
+    });
+    setStatus(await copyText(curl) ? 'cURL copied to clipboard' : 'Clipboard blocked');
+  });
+  $('btn-repeater-shot').addEventListener('click', async () => {
+    let id = lastFindingId;
+    if (!id) {
+      const entered = window.prompt('Finding ID for screenshot evidence (e.g. F1):');
+      if (!entered) return;
+      id = entered.trim();
+    }
+    const r = await send({ type: 'oub-finding-screenshot', id: String(id) });
+    if (r && r.ok) {
+      lastFindingId = r.id;
+      setStatus('Screenshot evidence attached to ' + r.id + ' (' + r.shotId + ')');
+      refreshFindingsWorkbench();
+    } else setStatus((r && r.error) || 'Screenshot failed');
+  });
+  $('btn-repeater-save-finding').addEventListener('click', async () => {
+    if (!lastRepeater) { setStatus('Send a request first'); return; }
+    const title = $('findingTitle').value.trim();
+    const endpoint = $('findingEndpoint').value.trim() || (lastRepeater.request.method + ' ' + lastRepeater.request.url);
+    const impact = $('findingImpact').value.trim();
+    const severity = $('findingSeverity').value;
+    if (!title || !impact) { setStatus('Finding needs a Title and Impact'); return; }
+    const r = await send({
+      type: 'oub-repeater-add-finding',
+      title, severity, endpoint, impact,
+      request: lastRepeater.request,
+      response: lastRepeater.response,
+    });
+    if (r && r.ok) {
+      lastFindingId = r.id;
+      setStatus('Finding ' + r.id + ' saved locally' + (r.deduped ? ' (deduped)' : ''));
+      refreshFindingsWorkbench();
+    } else setStatus((r && r.error) || 'Could not save finding');
+  });
+
+  // ---- Findings workbench ----
+  async function refreshFindingsWorkbench() {
+    const wrap = $('fwList');
+    if (!wrap) return;
+    const r = await send({ type: 'oub-agent-findings' });
+    clearNode(wrap);
+    if (!r || !r.ok) {
+      const m = document.createElement('div');
+      m.className = 'muted';
+      m.textContent = (r && r.error) || 'Findings unavailable.';
+      wrap.appendChild(m);
+      return;
+    }
+    const agentList = r.findings || [];
+    if (!agentList.length) {
+      const m = document.createElement('div');
+      m.className = 'muted';
+      m.textContent = 'No findings recorded for ' + (r.host || 'this host') + '. Send a request in Repeater and click Add to Finding.';
+      wrap.appendChild(m);
+    }
+    for (const f of agentList) {
+      const box = document.createElement('div');
+      box.className = 'acct-row';
+      const top = document.createElement('div');
+      top.className = 'acct-top';
+      const left = document.createElement('div');
+      const b = document.createElement('b');
+      b.textContent = f.id + ' ' + f.title;
+      const sub = document.createElement('div');
+      sub.className = 'muted';
+      const ev = f.manualEvidence || null;
+      sub.textContent = String(f.endpoint || '') + ' | status=' + String(f.status || 'recorded') +
+        (f.triage && f.triage.verdict ? ' | triage=' + f.triage.verdict : '') +
+        (ev && ev.screenshot ? ' | screenshot=' + ev.screenshot.id : '');
+      left.appendChild(b);
+      left.appendChild(sub);
+      top.appendChild(left);
+      const tags = document.createElement('div');
+      tags.className = 'tags';
+      const sev = String(f.severity || 'info').toLowerCase();
+      tags.appendChild(makeTag(sev.toUpperCase(), sev === 'critical' || sev === 'high' ? 'bad' : sev === 'medium' ? 'warn' : 'acc'));
+      top.appendChild(tags);
+      box.appendChild(top);
+      const impact = document.createElement('div');
+      impact.className = 'muted';
+      impact.textContent = String(f.impact || '').slice(0, 400);
+      box.appendChild(impact);
+      const ctrls = document.createElement('div');
+      ctrls.className = 'ctrls';
+      const mk = (label, cls, fn) => {
+        const btn = document.createElement('button');
+        btn.className = 'btn' + (cls ? ' ' + cls : '');
+        btn.type = 'button';
+        btn.textContent = label;
+        btn.addEventListener('click', fn);
+        ctrls.appendChild(btn);
+      };
+      mk('Valid', '', async () => {
+        const x = await send({ type: 'oub-finding-triage', id: f.id, verdict: 'valid', reason: 'Confirmed in Findings Workbench' });
+        setStatus(x && x.ok ? 'Triage saved for ' + f.id + ': valid' : (x && x.error) || 'Triage failed');
+        refreshFindingsWorkbench();
+      });
+      mk('False Positive', '', async () => {
+        const x = await send({ type: 'oub-finding-triage', id: f.id, verdict: 'false_positive', reason: 'Marked false positive in Findings Workbench' });
+        setStatus(x && x.ok ? 'Triage saved for ' + f.id + ': false_positive' : (x && x.error) || 'Triage failed');
+        refreshFindingsWorkbench();
+      });
+      mk('Duplicate', '', async () => {
+        const x = await send({ type: 'oub-finding-triage', id: f.id, verdict: 'duplicate', reason: 'Marked duplicate in Findings Workbench' });
+        setStatus(x && x.ok ? 'Triage saved for ' + f.id + ': duplicate' : (x && x.error) || 'Triage failed');
+        refreshFindingsWorkbench();
+      });
+      mk('Screenshot', '', async () => {
+        const x = await send({ type: 'oub-finding-screenshot', id: f.id });
+        setStatus(x && x.ok ? 'Screenshot attached to ' + f.id : (x && x.error) || 'Screenshot failed');
+        refreshFindingsWorkbench();
+      });
+      mk('Delete', 'danger', async () => {
+        const x = await send({ type: 'oub-finding-delete', id: f.id });
+        setStatus(x && x.ok ? 'Deleted finding ' + f.id : (x && x.error) || 'Delete failed');
+        refreshFindingsWorkbench();
+      });
+      box.appendChild(ctrls);
+      wrap.appendChild(box);
+    }
+  }
+
+  $('btn-fw-refresh').addEventListener('click', refreshFindingsWorkbench);
+  $('btn-fw-export-md').addEventListener('click', async () => {
+    const r = await send({ type: 'oub-agent-findings' });
+    if (!r || !r.ok) { setStatus((r && r.error) || 'Findings unavailable'); return; }
+    const md = TK.findingsMarkdown(r.findings || [], {
+      host: r.host || 'unknown',
+      generatedAt: new Date().toISOString(),
+      passive: r.passive || [],
+    });
+    const name = 'oub-findings-' + String(r.host || 'host').replace(/[^a-z0-9.-]/gi, '_') + '.md';
+    const copied = await copyText(md);
+    const dl = downloadText(name, md, 'text/markdown');
+    setStatus(dl ? 'Findings Markdown exported (' + name + ')' : copied ? 'Findings Markdown copied' : 'Markdown export failed');
+  });
+
+  // ---- Passive audit + endpoint map ----
+  function renderEndpoints(eps) {
+    const list = Array.isArray(eps) ? eps : [];
+    $('endpointMapOut').textContent = list.length
+      ? list.slice(0, 120).map((e) => '[' + String(e.type || 'path') + '] ' + String(e.url || '') + (e.kinds && e.kinds.length ? ' (' + e.kinds.join(',') + ')' : '')).join('\n')
+      : 'Endpoint map empty.';
+  }
+
+  function renderPassiveReport(rep) {
+    const tags = $('passiveAuditCounts');
+    const wrap = $('passiveAuditFindings');
+    clearNode(tags);
+    clearNode(wrap);
+    if (!rep) {
+      $('passiveAuditStatus').textContent = 'No passive scan yet.';
+      return;
+    }
+    $('passiveAuditStatus').textContent = 'Last scan: ' + String(rep.url || '') + ' | ' + (rep.findingCount || 0) + ' finding(s), ' + (rep.endpointCount || 0) + ' endpoint(s)' + (rep.domAvailable === false ? ' (DOM unavailable)' : '');
+    const counts = rep.counts || {};
+    for (const k of ['critical', 'high', 'medium', 'low', 'info']) {
+      if (counts[k]) tags.appendChild(makeTag(k + ': ' + counts[k], k === 'critical' || k === 'high' ? 'bad' : k === 'medium' ? 'warn' : k === 'low' ? '' : 'acc'));
+    }
+    for (const f of (rep.findings || []).slice(0, 60)) {
+      const box = document.createElement('div');
+      box.className = 'acct-row';
+      const top = document.createElement('div');
+      top.className = 'acct-top';
+      const b = document.createElement('b');
+      b.textContent = String(f.title || f.id || 'finding');
+      const sev = String(f.severity || 'info').toLowerCase();
+      top.appendChild(b);
+      top.appendChild(makeTag(sev.toUpperCase(), sev === 'critical' || sev === 'high' ? 'bad' : sev === 'medium' ? 'warn' : 'acc'));
+      const det = document.createElement('div');
+      det.className = 'muted';
+      det.textContent = String(f.detail || '') + (f.evidence ? ' [' + String(f.evidence).slice(0, 120) + ']' : '');
+      box.appendChild(top);
+      box.appendChild(det);
+      wrap.appendChild(box);
+    }
+  }
+
+  async function refreshPassiveAudit() {
+    const r = await send({ type: 'oub-audit-state' });
+    if (!r || !r.ok) {
+      $('passiveAuditStatus').textContent = (r && r.error) || 'Out of scope / no active tab';
+      return;
+    }
+    renderPassiveReport(r.report || null);
+    renderEndpoints(r.endpoints || []);
+  }
+
+  $('btn-passive-audit').addEventListener('click', async () => {
+    $('passiveAuditStatus').textContent = 'Scanning active in-scope tab...';
+    const r = await send({ type: 'oub-passive-audit' });
+    if (!r || !r.ok) {
+      $('passiveAuditStatus').textContent = (r && r.error) || 'Passive audit failed';
+      setStatus((r && r.error) || 'Passive audit failed');
+      return;
+    }
+    renderPassiveReport({
+      url: r.report.url,
+      counts: r.report.counts,
+      findingCount: r.report.findings.length,
+      endpointCount: r.report.endpointCount,
+      findings: r.report.findings,
+      domAvailable: true,
+    });
+    renderEndpoints(r.endpoints || []);
+    setStatus('Passive audit: ' + r.report.findings.length + ' finding(s), ' + r.report.endpointCount + ' endpoint(s)');
+  });
+
+  // ---- Network capture + HAR ----
+  async function refreshNetList() {
+    const payload = {
+      type: 'oub-net-list',
+      urlContains: $('netFilterUrl').value.trim(),
+      method: $('netFilterMethod').value,
+      status: $('netFilterStatus').value.trim(),
+      limit: 120,
+    };
+    const r = await send(payload);
+    const wrap = $('netList');
+    clearNode(wrap);
+    if (!r || !r.ok) {
+      $('netStatus').textContent = (r && r.error) || 'Network list unavailable';
+      return;
+    }
+    $('netHost').textContent = r.host || '-';
+    const onlyId = $('netOnlyId').checked;
+    const entries = (r.entries || []).filter((e) => !onlyId || e.idBearing).reverse();
+    $('netStatus').textContent = (r.recording ? 'Recording' : 'Idle') + ' | ' + entries.length + ' shown / ' + (r.total || 0) + ' stored';
+    if (!entries.length) {
+      const m = document.createElement('div');
+      m.className = 'muted';
+      m.textContent = 'No captured requests match.';
+      wrap.appendChild(m);
+      return;
+    }
+    for (const e of entries.slice(0, 120)) {
+      const box = document.createElement('div');
+      box.className = 'acct-row';
+      const top = document.createElement('div');
+      top.className = 'acct-top';
+      const left = document.createElement('div');
+      const b = document.createElement('b');
+      b.textContent = String(e.method || 'GET') + ' ' + String(e.status || 0);
+      const sub = document.createElement('div');
+      sub.className = 'net-url';
+      sub.textContent = String(e.url || '');
+      left.appendChild(b);
+      left.appendChild(sub);
+      top.appendChild(left);
+      const tags = document.createElement('div');
+      tags.className = 'tags';
+      if (e.idBearing) tags.appendChild(makeTag('ID', 'warn'));
+      tags.appendChild(makeTag(String(e.type || 'other')));
+      top.appendChild(tags);
+      box.appendChild(top);
+      const ctrls = document.createElement('div');
+      ctrls.className = 'ctrls';
+      const toRep = document.createElement('button');
+      toRep.className = 'btn';
+      toRep.type = 'button';
+      toRep.textContent = 'To Repeater';
+      toRep.addEventListener('click', () => {
+        setSelectValue($('repeaterMethod'), String(e.method || 'GET').toUpperCase());
+        $('repeaterUrl').value = String(e.url || '');
+        setStatus('Request loaded into Repeater');
+        const tabBtn = document.querySelector('.tab[data-tab="repeater"]');
+        if (tabBtn) tabBtn.click();
+      });
+      ctrls.appendChild(toRep);
+      box.appendChild(ctrls);
+      wrap.appendChild(box);
+    }
+  }
+
+  $('btn-net-start').addEventListener('click', async () => {
+    const r = await send({ type: 'oub-net-start' });
+    $('netStatus').textContent = r && r.ok ? 'Capture started on ' + r.host : (r && r.error) || 'Capture start failed';
+    setStatus(r && r.ok ? 'Network capture started' : (r && r.error) || 'Capture start failed');
+    setTimeout(refreshNetList, 400);
+  });
+  $('btn-net-stop').addEventListener('click', async () => {
+    const r = await send({ type: 'oub-net-stop' });
+    setStatus(r && r.ok ? 'Capture stopped (' + (r.captured || 0) + ' entries)' : (r && r.error) || 'Stop failed');
+    refreshNetList();
+  });
+  $('btn-net-list').addEventListener('click', refreshNetList);
+  $('btn-net-clear').addEventListener('click', async () => {
+    const r = await send({ type: 'oub-net-clear' });
+    setStatus(r && r.ok ? 'Cleared network log' : (r && r.error) || 'Clear failed');
+    refreshNetList();
+  });
+  $('btn-net-har').addEventListener('click', async () => {
+    const r = await send({ type: 'oub-net-har' });
+    if (!r || !r.ok) { setStatus((r && r.error) || 'HAR export failed'); return; }
+    const text = JSON.stringify(r.har, null, 2);
+    const name = 'oub-' + String(r.host || 'host').replace(/[^a-z0-9.-]/gi, '_') + '.har';
+    const ok = downloadText(name, text, 'application/json');
+    setStatus(ok ? 'HAR exported (' + r.count + ' entries): ' + name : 'HAR download blocked');
+  });
+
+  // ---- Agent UX: model presets, connection test, session history ----
+  $('agentModelPreset').addEventListener('change', () => {
+    const v = $('agentModelPreset').value;
+    if (!v) return;
+    const parts = v.split('|');
+    if (parts[0]) $('agentOcProvider').value = parts[0];
+    if (parts[1]) $('agentOcModel').value = parts[1];
+    setStatus('Model preset applied -- click Save Agent Settings');
+  });
+
+  $('btn-agent-test').addEventListener('click', async () => {
+    $('agentTestOut').textContent = 'Testing bridge /agent/status...';
+    const r = await send({ type: 'oub-agent-test' });
+    if (r && r.ok) {
+      const st = r.status || {};
+      const oc = st.opencode || {};
+      $('agentTestOut').textContent = 'Online | bridge v' + (st.version || '?') + ' | ' + (r.latencyMs || 0) + ' ms | extensionConnected=' + !!st.extensionConnected + ' | opencodeAvailable=' + !!oc.available + ' | activeRuns=' + (st.activeRuns || 0) + ' | pendingJobs=' + (st.pendingJobs || 0);
+      setStatus('Bridge online at ' + r.bridgeUrl);
+    } else {
+      $('agentTestOut').textContent = 'Offline: ' + ((r && r.error) || 'bridge unreachable');
+      setStatus((r && r.error) || 'Bridge test failed');
+    }
+  });
+
+  async function refreshAgentHistory() {
+    const wrap = $('agentHistoryList');
+    if (!wrap) return;
+    const r = await send({ type: 'oub-agent-history', action: 'list' });
+    clearNode(wrap);
+    const list = (r && Array.isArray(r.history)) ? r.history.slice().reverse() : [];
+    if (!list.length) {
+      const m = document.createElement('div');
+      m.className = 'muted';
+      m.textContent = 'No agent turns recorded yet.';
+      wrap.appendChild(m);
+      return;
+    }
+    for (const h of list) {
+      const box = document.createElement('div');
+      box.className = 'acct-row';
+      const top = document.createElement('div');
+      top.className = 'acct-top';
+      const b = document.createElement('b');
+      b.textContent = (h.ok ? '[ok] ' : '[x] ') + String(h.engine || 'direct') + ' ' + new Date(h.at).toLocaleString();
+      top.appendChild(b);
+      const p = document.createElement('div');
+      p.className = 'muted';
+      p.textContent = '> ' + String(h.prompt || '').slice(0, 300);
+      const rep = document.createElement('pre');
+      rep.className = 'mini-pre';
+      rep.textContent = String(h.reply || h.error || '(no reply)').slice(0, 800);
+      const ctrls = document.createElement('div');
+      ctrls.className = 'ctrls';
+      const reuse = document.createElement('button');
+      reuse.className = 'btn';
+      reuse.type = 'button';
+      reuse.textContent = 'Reuse Prompt';
+      reuse.addEventListener('click', () => {
+        $('prompt').value = String(h.prompt || '');
+        $('prompt').focus();
+        setStatus('Prompt loaded into composer');
+      });
+      const del = document.createElement('button');
+      del.className = 'btn danger';
+      del.type = 'button';
+      del.textContent = 'Delete';
+      del.addEventListener('click', async () => {
+        await send({ type: 'oub-agent-history', action: 'delete', id: h.id });
+        refreshAgentHistory();
+      });
+      ctrls.appendChild(reuse);
+      ctrls.appendChild(del);
+      box.appendChild(top);
+      box.appendChild(p);
+      box.appendChild(rep);
+      box.appendChild(ctrls);
+      wrap.appendChild(box);
+    }
+  }
+  $('btn-agent-history-refresh').addEventListener('click', refreshAgentHistory);
+  $('btn-agent-history-clear').addEventListener('click', async () => {
+    await send({ type: 'oub-agent-history', action: 'clear' });
+    refreshAgentHistory();
+    setStatus('Agent history cleared');
   });
 
   refreshStatus();
