@@ -1,5 +1,5 @@
 'use strict';
-// background.js -- oub Cookie v2.2.0 (Standalone Local-First Security Side Panel, MV3).
+// background.js -- oub Cookie v2.3.0 (Standalone Local-First Security Side Panel, MV3).
 // Zero telemetry, zero external servers except the user's own optional BYO-AI provider.
 // All active and passive actions pass fail-closed Scope Guard + PROTECTED_HOSTS + STOP + Rate Fuse.
 importScripts('guards.js');
@@ -1786,7 +1786,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const reports = d.oubAuditReports && typeof d.oubAuditReports === 'object' ? d.oubAuditReports : {};
       reports[info.host] = {
         at: Date.now(), url: info.tab.url, counts: report.counts, findingCount: report.findings.length,
-        endpointCount: report.endpointCount, findings: report.findings.slice(0, 80), domAvailable: !!dom,
+        endpointCount: report.endpointCount, findings: report.findings.slice(0, 80),
+        jsHintCount: report.jsHints.length, jsHints: report.jsHints.slice(0, 80), domAvailable: !!dom,
       };
       const rkeys = Object.keys(reports);
       if (rkeys.length > 10) {
@@ -1811,7 +1812,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         for (const h of drop) delete maps[h];
       }
       await chrome.storage.local.set({ oubAuditReports: reports, oubEndpointMaps: maps });
-      logActivity('audit', 'Passive audit ' + info.host + ': ' + report.findings.length + ' finding(s), ' + report.endpointCount + ' endpoint(s)', true);
+      logActivity('audit', 'Passive audit ' + info.host + ': ' + report.findings.length + ' finding(s), ' + report.endpointCount + ' endpoint(s), ' + report.jsHints.length + ' JS hint(s)', true);
       return { ok: true, host: info.host, at: Date.now(), report, endpoints: maps[info.host] };
     });
   }
@@ -1890,7 +1891,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (capEntries.length) await persistNetEntries(info.host, capEntries.map((e) => ({ ...e, idBearing: TK.idBearing(e.url) })));
       const stored = await readNetEntries(info.host);
       const all = mergeNetEntries(stored, capEntries, 250).map((e) => ({ ...e, idBearing: TK.idBearing(e.url) }));
-      const har = TK.buildHar(all, { version: '2.2.0' });
+      const har = TK.buildHar(all, { version: '2.3.0' });
       logActivity('network', 'HAR export: ' + all.length + ' entries for ' + info.host, true);
       return { ok: true, host: info.host, count: all.length, har };
     });

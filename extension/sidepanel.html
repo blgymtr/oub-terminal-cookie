@@ -234,7 +234,7 @@
   <header>
     <img class="logo" src="icons/icon48.png" alt="oub" />
     <div>
-      <div class="brand">oub Cookie <span class="ver">v2.2</span></div>
+      <div class="brand">oub Cookie <span class="ver">v2.3</span></div>
     </div>
     <div class="hdr-right">
       <span id="scopePill" class="pill out">OUT-OF-SCOPE</span>
@@ -458,7 +458,23 @@
           <div class="muted" id="passiveAuditStatus">No passive scan yet.</div>
           <div id="passiveAuditCounts" class="tags"></div>
           <div id="passiveAuditFindings" style="display:flex; flex-direction:column; gap:5px;"></div>
+          <div class="muted" id="passiveAuditHintLabel" style="display:none;">JS keyword hints (lead-only, masked -- not findings)</div>
+          <div id="passiveAuditHints" style="display:flex; flex-direction:column; gap:5px;"></div>
           <pre id="endpointMapOut" class="mini-pre">Endpoint map empty.</pre>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Probe Checklist (Class Battery)</span>
+            <div class="ctrls">
+              <button class="btn primary" id="btn-probe-show" type="button">Show</button>
+              <button class="btn" id="btn-probe-copy" type="button">Copy</button>
+            </div>
+          </div>
+          <label class="muted" for="probeClass">Vulnerability class (pick before probing; lead-only, never a finding)</label>
+          <select id="probeClass"></select>
+          <div class="muted" id="probeStatus">Pick a class and click Show. In-scope, read-only probes only; stop at the first confirmed proof.</div>
+          <pre id="probeOut" class="mini-pre">Probe checklist not shown yet.</pre>
         </div>
 
         <div class="card">
@@ -605,6 +621,7 @@
 
   <div class="status-bar" id="statusBar">Ready -- 100% local, zero telemetry.</div>
   <script src="toolkit.js"></script>
+  <script src="probe-checklists.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>

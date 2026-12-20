@@ -13,7 +13,7 @@ const CATALOG = require(path.join(__dirname, '..', 'extension', 'mcp-catalog.js'
 const HC = require(path.join(__dirname, 'http-client.js'));
 const OC = require(path.join(__dirname, 'opencode-config.js'));
 
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
 const RUNTIME_FILE = process.env.OUB_RUNTIME_FILE || path.join(__dirname, 'runtime.json');
 const RUNS_DIR = process.env.OUB_RUNS_DIR || path.join(__dirname, 'runs');
 const DEFAULT_PORT = 7332;

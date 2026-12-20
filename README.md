@@ -1,6 +1,6 @@
 # oub Cookie
 
-**Standalone, local-first security Side Panel for Chrome -- fail-closed Scope Guard, encrypted multi-account A/B/C session vault, HTTP Repeater with A/B/unauth authz matrix, passive audit + endpoint map, network capture + HAR export, findings workbench, loopback OOB collector, JWT & Cookie auditor, passive DOM-XSS detector, Bring-Your-Own-AI (BYO-AI), and OpenCode + 66 MCP tools via a hardened local bridge.**
+**Standalone, local-first security Side Panel for Chrome -- fail-closed Scope Guard, encrypted multi-account A/B/C session vault, HTTP Repeater with A/B/unauth authz matrix, passive audit with endpoint map + masked JS keyword hints, class probe checklists, network capture + HAR export, findings workbench, loopback OOB collector, JWT & Cookie auditor, passive DOM-XSS detector, Bring-Your-Own-AI (BYO-AI), and OpenCode + 66 MCP tools via a hardened local bridge.**
 
 Zero telemetry. Zero external servers. Zero npm runtime dependencies. Everything stays in your browser unless you explicitly connect your own AI provider.
 
@@ -42,12 +42,21 @@ Zero telemetry. Zero external servers. Zero npm runtime dependencies. Everything
 | **Repeater** | Bridge-backed in-scope HTTP Repeater: method/URL/headers/body editor, identity selector (`jar`, `unauth`, vault `A/B/C`, saved agent identities), response viewer with grep, **A/B/Unauth Matrix** authz diff, **Import cURL** / **Copy cURL**, screenshot evidence, and **Add to Finding** with redacted request/response context. |
 | **Net** | CDP network capture on the active in-scope tab, URL/method/status filters, **ID-bearing (BOLA candidate)** highlighting, **To Repeater**, persistent per-host request log (last 250), and **HAR 1.2** export. |
 | **Vault** | Fail-closed Scope Allowlist (`+ Current Tab` or manual entry) + **Account A / B / C** local session vault (`Save`, `Switch`, `Logout Tab`, `Copy cURL`, one-click `Wipe All`) with automatic `XSS->ATO`, `SameSite=None`, `alg=none`, expiry, and cookie-tossing risk tags. **Vault Encryption** seals the vault with PBKDF2-SHA256 (210k iterations) + AES-256-GCM, auto-locks after N minutes, exports/imports encrypted backups, and diffs A vs B cookie names/lengths. **OOB Collector** starts a token-guarded loopback collector, copies the collector URL / SSRF template, and lists hits. |
-| **Audit** | **Passive Audit & Endpoint Map** (CSP/HSTS/XFO/COOP/CORP/CORS/SRI, mixed content, cookie flags, masked inline-script secret scan, endpoint tree), **Findings Workbench** (agent findings with Triage valid/false-positive/duplicate, screenshot evidence, delete, Markdown export), **JWT Claims & Crypto Inspector**, **Live Cookie Editor** (in-scope hosts only), and **Passive Security Findings**. |
+| **Audit** | **Passive Audit & Endpoint Map** (CSP/HSTS/XFO/COOP/CORP/CORS/SRI, mixed content, cookie flags, masked inline-script secret scan, endpoint tree, plus **masked JS keyword hints** for sinks, postMessage, storage/tokens, API routes, redirects, cloud config, debug/roles, source maps and framework hints -- lead-only, never findings), **Probe Checklist (Class Battery)** (16 classes / 67 questions usable before probing; Show or Copy), **Findings Workbench** (agent findings with Triage valid/false-positive/duplicate, screenshot evidence, delete, Markdown export), **JWT Claims & Crypto Inspector**, **Live Cookie Editor** (in-scope hosts only), and **Passive Security Findings**. |
 | **AI (BYO-AI / Agent)** | Connect any OpenAI-compatible model or local Ollama (`http://127.0.0.1:11434/v1`). Custom system persona, safe tool loop (max 6 calls/turn), and `run_js` disabled by default. Or switch the Ask box to the **OpenCode CLI Agent** with **66 parity MCP tools** via the local bridge, model presets, **Test Connection** (`/agent/status`), and local **Session History** (last 30 turns; reuse or delete). |
 
 ---
 
-## Agent Engine: OpenCode + 66 MCP Tools (v2.2)
+## Standalone Intel Layer (v2.3)
+
+v2.3 adds two lead-only analysis aids that stay fully inside the extension and have no path dependency on any external workspace:
+
+- **Masked JS keyword hints in Passive Audit.** `Analyze` scans inline scripts for 50+ common indicators across 10 categories (DOM sinks, postMessage, storage/tokens, endpoints, redirects, cloud config, debug/internal gates, source maps, frameworks, interesting params). Every snippet is redacted (`redactHint`) and hints are shown separately from findings -- they are leads to verify, never auto-findings.
+- **Probe Checklist (Class Battery).** `extension/probe-checklists.js` ships 16 class checklists (67 scenarios: access-control, auth-session, oauth-sso, xss, csrf, ssrf, sqli-nosqli, xxe, file-upload, open-redirect, cors-cache, business-logic, race-condition, graphql-api, secrets-exposure, llm-ai). Pick a class in Audit tab, Show it, or Copy it. Checklists are in-scope, read-only and never authorize an action.
+
+---
+
+## Agent Engine: OpenCode + 66 MCP Tools (v2.3)
 
 The local bridge in [bridge/server.js](bridge/server.js) is a zero-dependency Node loopback service (`127.0.0.1:7332`, token-guarded). It is the ONLY bridge between the OpenCode CLI and this extension:
 
@@ -96,7 +105,7 @@ Run the zero-dependency security & static audit test suite (requires Node.js 18+
 npm test
 ```
 
-Checks `PROTECTED_HOSTS`, private IP blocking, fail-closed Scope Guard, AI endpoint validation, protocol pinning, secret redaction, destructive click blocking, sliding-window rate fuse, pure ASCII, zero PII, and JS syntax across every file in `extension/` and `bridge/`. It also covers the v2.1/v2.2 agent layer: 66-tool catalog schema validation, sweep/body-diff/replay-inspector helpers, HTTP client scope + body-cache + mutating-method gates, the bridge -> extension long-poll relay, a full MCP stdio `initialize` / `tools/list` / `tools/call` handshake against an ephemeral bridge (no Chrome needed), encrypted vault seal/open, cURL round-trip, passive audit/endpoint extraction, HAR 1.2 export, A/B cookie diff, findings Markdown, and the hardened OpenCode config assertions (`tools.* = false`, `permission.* = deny`, only `oub-cookie` MCP).
+Checks `PROTECTED_HOSTS`, private IP blocking, fail-closed Scope Guard, AI endpoint validation, protocol pinning, secret redaction, destructive click blocking, sliding-window rate fuse, pure ASCII, zero PII, and JS syntax across every file in `extension/` and `bridge/`. It also covers the v2.1/v2.2 agent layer: 66-tool catalog schema validation, sweep/body-diff/replay-inspector helpers, HTTP client scope + body-cache + mutating-method gates, the bridge -> extension long-poll relay, a full MCP stdio `initialize` / `tools/list` / `tools/call` handshake against an ephemeral bridge (no Chrome needed), encrypted vault seal/open, cURL round-trip, passive audit/endpoint extraction, HAR 1.2 export, A/B cookie diff, findings Markdown, the hardened OpenCode config assertions (`tools.* = false`, `permission.* = deny`, only `oub-cookie` MCP), and the v2.3 additions: masked JS keyword hints + standalone 16-class probe checklists.
 
 ---
 

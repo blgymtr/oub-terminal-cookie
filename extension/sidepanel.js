@@ -4,6 +4,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const TK = window.OubToolkit;
+  const PC = window.OubProbeChecklists;
   const feed = $('feed');
   const out = $('out');
   const statusBar = $('statusBar');
@@ -1014,13 +1015,18 @@
   function renderPassiveReport(rep) {
     const tags = $('passiveAuditCounts');
     const wrap = $('passiveAuditFindings');
+    const hints = $('passiveAuditHints');
+    const hintLabel = $('passiveAuditHintLabel');
     clearNode(tags);
     clearNode(wrap);
+    if (hints) clearNode(hints);
+    if (hintLabel) hintLabel.style.display = 'none';
     if (!rep) {
       $('passiveAuditStatus').textContent = 'No passive scan yet.';
       return;
     }
-    $('passiveAuditStatus').textContent = 'Last scan: ' + String(rep.url || '') + ' | ' + (rep.findingCount || 0) + ' finding(s), ' + (rep.endpointCount || 0) + ' endpoint(s)' + (rep.domAvailable === false ? ' (DOM unavailable)' : '');
+    const jsHints = Array.isArray(rep.jsHints) ? rep.jsHints : [];
+    $('passiveAuditStatus').textContent = 'Last scan: ' + String(rep.url || '') + ' | ' + (rep.findingCount || 0) + ' finding(s), ' + (rep.endpointCount || 0) + ' endpoint(s), ' + jsHints.length + ' JS hint(s)' + (rep.domAvailable === false ? ' (DOM unavailable)' : '');
     const counts = rep.counts || {};
     for (const k of ['critical', 'high', 'medium', 'low', 'info']) {
       if (counts[k]) tags.appendChild(makeTag(k + ': ' + counts[k], k === 'critical' || k === 'high' ? 'bad' : k === 'medium' ? 'warn' : k === 'low' ? '' : 'acc'));
@@ -1041,6 +1047,31 @@
       box.appendChild(top);
       box.appendChild(det);
       wrap.appendChild(box);
+    }
+    if (jsHints.length) {
+      if (hintLabel) hintLabel.style.display = 'block';
+      for (const h of jsHints.slice(0, 60)) {
+        const row = document.createElement('div');
+        row.className = 'acct-row';
+        const top = document.createElement('div');
+        top.className = 'acct-top';
+        const b = document.createElement('b');
+        b.textContent = String(h.label || 'JS hint');
+        const tags2 = document.createElement('div');
+        tags2.className = 'tags';
+        tags2.appendChild(makeTag(String(h.category || 'hint'), 'warn'));
+        if (Number(h.count) > 1) tags2.appendChild(makeTag('x' + Number(h.count)));
+        top.appendChild(b);
+        top.appendChild(tags2);
+        row.appendChild(top);
+        if (h.sample) {
+          const sm = document.createElement('div');
+          sm.className = 'mono';
+          sm.textContent = String(h.sample);
+          row.appendChild(sm);
+        }
+        if (hints) hints.appendChild(row);
+      }
     }
   }
 
@@ -1068,10 +1099,45 @@
       findingCount: r.report.findings.length,
       endpointCount: r.report.endpointCount,
       findings: r.report.findings,
+      jsHintCount: (r.report.jsHints || []).length,
+      jsHints: r.report.jsHints || [],
       domAvailable: true,
     });
     renderEndpoints(r.endpoints || []);
-    setStatus('Passive audit: ' + r.report.findings.length + ' finding(s), ' + r.report.endpointCount + ' endpoint(s)');
+    setStatus('Passive audit: ' + r.report.findings.length + ' finding(s), ' + r.report.endpointCount + ' endpoint(s), ' + (r.report.jsHints || []).length + ' JS hint(s)');
+  });
+
+  // ---- v2.3: Probe checklist (class battery) ----
+  function initProbeClasses() {
+    const sel = $('probeClass');
+    if (!sel || !PC || typeof PC.list !== 'function') return;
+    clearNode(sel);
+    for (const c of PC.list()) {
+      const opt = document.createElement('option');
+      opt.value = c.id;
+      opt.textContent = (c.p1 ? '[P1] ' : '') + c.id + ' -- ' + c.title + ' (' + c.scenarioCount + ')';
+      sel.appendChild(opt);
+    }
+    if (PC.find('access-control')) sel.value = 'access-control';
+  }
+
+  function showProbeChecklist() {
+    if (!PC || typeof PC.find !== 'function') {
+      $('probeOut').textContent = 'Probe checklist data not loaded.';
+      return '';
+    }
+    const cls = PC.find($('probeClass').value);
+    if (!cls) { $('probeOut').textContent = 'Unknown class.'; return ''; }
+    const text = PC.format(cls);
+    $('probeOut').textContent = text;
+    $('probeStatus').textContent = 'Class ' + cls.id + ': ' + (cls.scenarios || []).length + ' scenarios (lead-only; never a finding; in-scope read-only probes only).';
+    return text;
+  }
+
+  $('btn-probe-show').addEventListener('click', showProbeChecklist);
+  $('btn-probe-copy').addEventListener('click', async () => {
+    const text = showProbeChecklist() || $('probeOut').textContent;
+    setStatus(await copyText(text) ? 'Probe checklist copied' : 'Clipboard blocked');
   });
 
   // ---- Network capture + HAR ----
@@ -1252,6 +1318,7 @@
     setStatus('Agent history cleared');
   });
 
+  initProbeClasses();
   refreshStatus();
   setInterval(refreshStatus, 5000);
 })();

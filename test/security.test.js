@@ -189,7 +189,7 @@ function startFakeExtension(bridge, handler) {
 }
 
 test('MCP catalog ships 66 unique ASCII tools with valid JSON schemas', () => {
-  assert.equal(CAT.VERSION, '2.2.0');
+  assert.equal(CAT.VERSION, '2.3.0');
   assert.equal(CAT.tools.length, 66);
   assert.equal(new Set(CAT.names()).size, 66);
   for (const t of CAT.tools) {
@@ -358,7 +358,7 @@ test('HTTP client validates scope, caches/greps bodies and blocks mutating metho
 
 test('v2.2 toolkit: encrypted vault, cURL round-trip, passive audit, endpoints and HAR', async () => {
   const TK = require('../extension/toolkit.js');
-  assert.equal(TK.VERSION, '2.2.0');
+  assert.equal(TK.VERSION, '2.3.0');
   assert.ok(TK.VAULT_ITERATIONS >= 100000);
 
   const sealed = await TK.sealVault('correct horse battery', { vault: { A: { saved: true, host: 'app.acme.example' } } });
@@ -426,9 +426,9 @@ test('v2.2 toolkit: encrypted vault, cURL round-trip, passive audit, endpoints a
   const har = TK.buildHar([
     { ts: Date.parse('2026-01-01T00:00:00Z'), method: 'GET', url: 'https://app.acme.example/api/users/1', status: 200, mime: 'application/json', durationMs: 12, resHeaders: { 'content-type': 'application/json' } },
     { method: 'GET', url: 'not-a-url' },
-  ], { version: '2.2.0' });
+  ], { version: '2.3.0' });
   assert.equal(har.log.version, '1.2');
-  assert.equal(har.log.creator.version, '2.2.0');
+  assert.equal(har.log.creator.version, '2.3.0');
   assert.equal(har.log.entries.length, 1);
   assert.equal(har.log.entries[0].request.url, 'https://app.acme.example/api/users/1');
   assert.equal(har.log.entries[0].response.status, 200);
@@ -447,6 +447,57 @@ test('v2.2 toolkit: encrypted vault, cURL round-trip, passive audit, endpoints a
   const md = TK.findingsMarkdown([{ id: 'F1', title: 'BOLA on orders', severity: 'high', endpoint: 'GET /api/orders/1', impact: 'Cross-tenant read' }], { host: 'app.acme.example' });
   assert.ok(md.includes('F1 -- BOLA on orders'));
   assert.equal(/[^\x00-\x7F]/.test(md), false);
+});
+
+test('v2.3 toolkit: masked JS keyword hints and standalone probe checklists', () => {
+  const TK = require('../extension/toolkit.js');
+  assert.equal(TK.VERSION, '2.3.0');
+
+  const red = TK.redactHint('Authorization: Bearer abcdefghijklmnop token=sk_live_1234567890abcdef password="hunter2secret" AKIAABCDEFGHIJKLMNOP');
+  for (const leak of ['abcdefghijklmnop', 'sk_live_1234567890abcdef', 'hunter2secret', 'AKIAABCDEFGHIJKLMNOP']) {
+    assert.equal(red.includes(leak), false, 'hint leaked: ' + leak);
+  }
+
+  const inline = [
+    'const el = document.querySelector("#x");',
+    'el.innerHTML = location.hash;',
+    'localStorage.setItem("access_token", "dummy");',
+    'fetch("/api/v1/users/1");',
+    'window.addEventListener("message", function (e) { if (e.origin) render(e.data); });',
+    'if (isAdmin) { location.href = returnUrl; }',
+    'const cfg = { authDomain: "app.firebaseapp.com", projectId: "demo" };',
+  ].join('\n');
+  const report = TK.analyzeAudit({ url: 'https://app.acme.example/account', headers: {}, cookies: [], dom: { inlineScripts: [inline] } });
+  assert.equal(report.ok, true);
+  assert.ok(report.jsHintCount >= 7);
+  const cats = new Set(report.jsHints.map((h) => h.category));
+  for (const c of ['dom-sinks', 'storage-auth', 'network-endpoints', 'postmessage', 'routing-redirect', 'cloud-config', 'debug-internal']) {
+    assert.ok(cats.has(c), 'missing JS hint category: ' + c);
+  }
+  for (const h of report.jsHints) {
+    assert.ok(h.label && h.count >= 1 && typeof h.sample === 'string');
+    assert.ok(h.sample.length <= 170);
+  }
+  assert.equal(/[^\x00-\x7F]/.test(JSON.stringify(report.jsHints)), false);
+  assert.equal(TK.analyzeJsHints('').length, 0);
+
+  const PC = require('../extension/probe-checklists.js');
+  assert.equal(PC.VERSION, '2.3.0');
+  assert.ok(PC.list().length >= 16);
+  assert.equal(PC.find('bola').id, 'access-control');
+  assert.equal(PC.find('bac-idor-sensitive').id, 'access-control');
+  assert.equal(PC.find('no-such-class'), null);
+  const cls = PC.find('access-control');
+  assert.ok(cls.scenarios.length >= 4 && cls.before.length >= 2 && cls.stop.length >= 1);
+  const text = PC.format(cls);
+  assert.match(text, /== Broken Access Control/);
+  assert.match(text, /\[ \] AC-1\./);
+  assert.match(text, /Stop conditions:/);
+  assert.equal(/[^\x00-\x7F]/.test(text), false);
+  for (const c of PC.CLASSES) {
+    assert.ok(c.id && c.title && c.scenarios.length >= 3 && c.before.length >= 2 && c.stop.length >= 1, 'incomplete probe checklist: ' + c.id);
+    for (const s of c.scenarios) assert.ok(s.id && s.question && s.probe && s.benign && s.proof, 'incomplete scenario in ' + c.id);
+  }
 });
 
 test('v2.2 P0: OpenCode config disables built-in tools and keeps only the oub MCP server', () => {
@@ -503,11 +554,11 @@ test('Local bridge relays MCP jobs to a polling extension (no Chrome needed)', a
   const health = await (await fetch(bridge.url + '/health')).json();
   assert.equal(health.ok, true);
   assert.equal(health.name, 'oub-cookie-bridge');
-  assert.equal(health.version, '2.2.0');
+  assert.equal(health.version, '2.3.0');
 
   const status = await postJson(bridge.url + '/agent/status', {}, token);
   assert.equal(status.ok, true);
-  assert.equal(status.version, '2.2.0');
+  assert.equal(status.version, '2.3.0');
   assert.equal(typeof status.opencode.available, 'boolean');
   assert.equal(typeof status.extensionConnected, 'boolean');
   assert.equal(status.pendingJobs, 0);
@@ -613,7 +664,7 @@ test('MCP stdio server handshake, tools/list (66) and tools/call against the bri
   const init = await request({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } });
   assert.equal(init.result.protocolVersion, '2024-11-05');
   assert.equal(init.result.serverInfo.name, 'oub-cookie');
-  assert.equal(init.result.serverInfo.version, '2.2.0');
+  assert.equal(init.result.serverInfo.version, '2.3.0');
   assert.equal(init.result.capabilities.tools.listChanged, false);
 
   const list = await request({ jsonrpc: '2.0', id: 2, method: 'tools/list' });

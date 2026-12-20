@@ -6,7 +6,7 @@
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.OubToolkit = api;
 })(typeof globalThis !== 'undefined' ? globalThis : self, function () {
-  const VERSION = '2.2.0';
+  const VERSION = '2.3.0';
 
   // ---------------- base64 + vault crypto (PBKDF2-SHA256 + AES-256-GCM) ----------------
   function getSubtle() {
@@ -268,6 +268,104 @@
     const s = String(m || '');
     return s.slice(0, 6) + '***(' + s.length + ' chars)';
   }
+
+  // ---------------- JS keyword hints (lead-only, masked, never findings) ----------------
+  const JS_HINT_RULES = [
+    ['dom-sinks', 'innerHTML / outerHTML assignment', /\.(?:innerHTML|outerHTML)\s*=/gi],
+    ['dom-sinks', 'insertAdjacentHTML', /insertAdjacentHTML\s*\(/gi],
+    ['dom-sinks', 'document.write', /document\.write(?:ln)?\s*\(/gi],
+    ['dom-sinks', 'eval / Function call', /\b(?:eval|Function)\s*\(/gi],
+    ['dom-sinks', 'setTimeout/setInterval string body', /set(?:Timeout|Interval)\s*\(\s*['"]/gi],
+    ['dom-sinks', 'dangerouslySetInnerHTML', /dangerouslySetInnerHTML/gi],
+    ['dom-sinks', 'iframe srcdoc', /\.srcdoc\s*=/gi],
+    ['postmessage', 'postMessage call', /postMessage\s*\(/gi],
+    ['postmessage', 'message event listener', /addEventListener\s*\(\s*['"]message['"]/gi],
+    ['postmessage', 'onmessage handler', /\.onmessage\s*=/gi],
+    ['postmessage', 'origin check/use', /\.origin\b/gi],
+    ['storage-auth', 'localStorage', /localStorage/gi],
+    ['storage-auth', 'sessionStorage', /sessionStorage/gi],
+    ['storage-auth', 'document.cookie', /document\.cookie/gi],
+    ['storage-auth', 'indexedDB', /indexedDB/gi],
+    ['storage-auth', 'authorization header use', /['"]?authorization['"]?\s*[:=]/gi],
+    ['storage-auth', 'Bearer literal', /Bearer\s+[A-Za-z0-9._-]{8,}/gi],
+    ['storage-auth', 'token field names', /\b(?:access_token|refresh_token|id_token|auth_token|client_secret)\b/gi],
+    ['storage-auth', 'atob/btoa', /\b(?:atob|btoa)\s*\(/gi],
+    ['network-endpoints', 'fetch call', /\bfetch\s*\(/gi],
+    ['network-endpoints', 'XMLHttpRequest', /XMLHttpRequest/gi],
+    ['network-endpoints', 'axios', /\baxios\b/gi],
+    ['network-endpoints', 'WebSocket', /new\s+WebSocket\s*\(/gi],
+    ['network-endpoints', 'API path literal', /['"`](?:\/api\/|\/v[0-9]+\/|\/graphql|\/rest\/)/gi],
+    ['network-endpoints', 'ws/wss URL', /wss?:\/\//gi],
+    ['routing-redirect', 'location.assign/replace', /location\.(?:assign|replace)\s*\(/gi],
+    ['routing-redirect', 'location.href assignment', /(?:window\.)?location(?:\.href)?\s*=/gi],
+    ['routing-redirect', 'window.open', /window\.open\s*\(/gi],
+    ['routing-redirect', 'redirect/return parameter', /\b(?:returnUrl|returnTo|redirect_uri|redirectUrl|destination|callbackUrl)\b/gi],
+    ['cloud-config', 'Firebase config', /\b(?:firebase|authDomain|projectId|databaseURL)\b/gi],
+    ['cloud-config', 'Supabase', /\bsupabase\b/gi],
+    ['cloud-config', 'S3-style bucket host', /\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com/gi],
+    ['cloud-config', 'cloud storage host', /storage\.googleapis\.com|blob\.core\.windows\.net|cloudfront\.net/gi],
+    ['cloud-config', 'analytics SDK', /\b(?:sentry|datadog|segment|amplitude|mixpanel|posthog|launchdarkly|gtag)\b/gi],
+    ['debug-internal', 'debugger', /\bdebugger\b/gi],
+    ['debug-internal', 'dev/test flag', /\b(?:__DEV__|devOnly|testOnly|testMode|demoMode)\b/gi],
+    ['debug-internal', 'role/admin flag', /\b(?:isAdmin|is_admin|isStaff|is_staff|superuser)\b/gi],
+    ['debug-internal', 'impersonation/switchUser', /\b(?:impersonat\w*|switchUser|loginas|sudo)\b/gi],
+    ['debug-internal', 'internal/staging/preview label', /\b(?:internal|staging|preprod|preview|canary|sandbox)\b/gi],
+    ['debug-internal', 'feature flag', /\b(?:featureFlag|feature_flag|enabled_features?)\b/gi],
+    ['source-maps', 'sourceMappingURL', /sourceMappingURL/gi],
+    ['source-maps', 'sourcesContent', /sourcesContent/gi],
+    ['source-maps', 'webpack:// source path', /webpack:\/\//gi],
+    ['framework-hints', '__NEXT_DATA__', /__NEXT_DATA__/gi],
+    ['framework-hints', '__NUXT__ / nuxt', /__NUXT__|\bnuxt\b/gi],
+    ['framework-hints', 'Angular', /ng-version|\bangular\b/gi],
+    ['framework-hints', 'React', /data-reactroot|react-dom/gi],
+    ['framework-hints', 'Vue / Svelte', /\b(?:vue|svelte)\b/gi],
+    ['framework-hints', 'jQuery', /\bjquery\b|\$\(/gi],
+    ['framework-hints', 'GraphQL / tRPC', /\b(?:graphql|apollo|trpc)\b/gi],
+    ['framework-hints', 'webpack runtime', /__webpack_require__|webpackJsonp/gi],
+    ['interesting-params', 'object id parameter', /\b(?:userId|user_id|accountId|account_id|tenantId|tenant_id|orgId|org_id|orderId|order_id|invoiceId|invoice_id)\b/gi],
+    ['interesting-params', 'role/admin parameter', /\b(?:role|roles|isAdmin|is_admin|permission|privilege)\b/gi],
+    ['interesting-params', 'debug/preview/impersonate parameter', /\b(?:debug|preview|testMode|impersonate|asUser|sudo)\b/gi],
+  ];
+  function redactHint(text) {
+    let s = String(text == null ? '' : text);
+    s = s.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g, '***PRIVATE-KEY***');
+    s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '***JWT***');
+    s = s.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '***AWS-KEY***');
+    s = s.replace(/\bAIza[0-9A-Za-z_-]{30,}\b/g, '***GOOGLE-KEY***');
+    s = s.replace(/\bsk_live_[0-9a-zA-Z]{16,}\b/g, '***STRIPE-KEY***');
+    s = s.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, '***GITHUB-TOKEN***');
+    s = s.replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '***SLACK-TOKEN***');
+    s = s.replace(/\bBearer\s+[A-Za-z0-9._-]{8,}/gi, 'Bearer ***');
+    s = s.replace(/((?:password|passwd|pwd|api[_-]?key|apikey|secret|client[_-]?secret|token|authorization|cookie)\s*[:=]\s*['"]?)([^'"\s,;}]{4,})/gi, '$1***');
+    s = s.replace(/\b[0-9a-f]{32,}\b/gi, '***HEX***');
+    return s.replace(/[^\x20-\x7E]/g, '?');
+  }
+  function analyzeJsHints(text) {
+    const s = String(text || '');
+    if (!s) return [];
+    const out = [];
+    for (const rule of JS_HINT_RULES) {
+      const category = rule[0];
+      const label = rule[1];
+      const re = rule[2];
+      re.lastIndex = 0;
+      let m;
+      let count = 0;
+      let sample = '';
+      while ((m = re.exec(s)) !== null) {
+        count++;
+        if (!sample) {
+          const start = Math.max(0, m.index - 55);
+          const end = Math.min(s.length, m.index + m[0].length + 55);
+          sample = redactHint((start > 0 ? '...' : '') + s.slice(start, end) + (end < s.length ? '...' : '')).replace(/\s+/g, ' ').trim().slice(0, 170);
+        }
+        if (count >= 200) break;
+        if (re.lastIndex === m.index) re.lastIndex++;
+      }
+      if (count) out.push({ category, label, count, sample });
+    }
+    return out;
+  }
   function originOf(url) {
     try { return new URL(url).origin; } catch { return ''; }
   }
@@ -423,11 +521,13 @@
       if (m) add('js-secret-' + id, sev, 'Potential ' + id + ' in inline script', 'A string matching ' + id + ' pattern was found in inline page JavaScript.', maskSecret(m[0]));
     }
     const endpoints = extractEndpoints(url, d);
+    const jsHints = analyzeJsHints(inlineText);
     const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
     for (const f of findings) counts[f.severity] = (counts[f.severity] || 0) + 1;
     return {
       ok: true, url, host: parsed.hostname.toLowerCase(), https: isHttps,
       findings, counts, endpoints, endpointCount: endpoints.length,
+      jsHints, jsHintCount: jsHints.length,
       cspPresent: !!csp, domSummary: {
         scripts: Array.isArray(d.scripts) ? d.scripts.length : 0,
         inlineScripts: Array.isArray(d.inlineScripts) ? d.inlineScripts.length : 0,
@@ -606,6 +706,8 @@
     parseCurl,
     buildCurl,
     analyzeAudit,
+    analyzeJsHints,
+    redactHint,
     extractEndpoints,
     idBearing,
     buildHar,
