@@ -7,6 +7,10 @@ auto-config.json
 *.db
 *.sqlite
 *.log
+bridge/runtime.json
+bridge/runs/
+bridge/data/
+docs/ichat-tools-reference.json
 
 # dependencies & OS files
 node_modules/

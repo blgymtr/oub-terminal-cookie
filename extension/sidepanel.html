@@ -230,7 +230,7 @@
   <header>
     <img class="logo" src="icons/icon48.png" alt="oub" />
     <div>
-      <div class="brand">oub Cookie <span class="ver">v2.0</span></div>
+      <div class="brand">oub Cookie <span class="ver">v2.1</span></div>
     </div>
     <div class="hdr-right">
       <span id="scopePill" class="pill out">OUT-OF-SCOPE</span>
@@ -353,6 +353,55 @@
           <div class="ctrls">
             <button class="btn primary" id="btn-save-ai" type="button">Save AI Settings</button>
           </div>
+        </div>
+
+        <div class="card" id="agentQuestionCard" style="display:none; border-color:#f59e0b;">
+          <div class="card-hdr">
+            <span class="card-title">Agent Needs Your Input</span>
+          </div>
+          <div id="agentQuestionText" style="white-space:pre-wrap; word-break:break-word;"></div>
+          <input id="agentAnswerInput" placeholder="Type your reply and press Send Reply" autocomplete="off" />
+          <div class="ctrls">
+            <button class="btn primary" id="btn-agent-answer" type="button">Send Reply</button>
+            <button class="btn" id="btn-agent-dismiss" type="button">Dismiss</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Agent Engine: OpenCode + 66 MCP Tools (Local Bridge)</span>
+          </div>
+          <div class="muted">Start the local bridge with "node bridge/server.js" and paste the Bridge URL + Token it prints below. The agent drives your real signed-in Chrome session; every MCP tool is fail-closed behind Scope Guard, PROTECTED_HOSTS and secret redaction.</div>
+          <label class="muted" for="agentEngine">Engine for the Ask box</label>
+          <select id="agentEngine">
+            <option value="direct">Direct BYO-AI (OpenAI-compatible, tools above)</option>
+            <option value="opencode">OpenCode CLI Agent (66 MCP tools via local bridge)</option>
+          </select>
+          <label class="muted" for="agentBridgeUrl">Local Bridge URL (loopback only)</label>
+          <input id="agentBridgeUrl" placeholder="http://127.0.0.1:7332" autocomplete="off" />
+          <label class="muted" for="agentBridgeToken">Local Bridge Token (printed by bridge/server.js; leave blank to keep)</label>
+          <input id="agentBridgeToken" type="password" placeholder="paste bridge token" autocomplete="off" />
+          <label class="muted" for="agentOcProvider">OpenCode Provider ID</label>
+          <input id="agentOcProvider" placeholder="opencode" autocomplete="off" />
+          <label class="muted" for="agentOcModel">OpenCode Model ID</label>
+          <input id="agentOcModel" placeholder="opencode/deepseek-v4.1-flash-free" autocomplete="off" />
+          <label class="muted" for="agentOcVariant">OpenCode Variant (optional)</label>
+          <input id="agentOcVariant" placeholder="optional" autocomplete="off" />
+          <label class="muted" for="agentOcKey">OpenCode / Provider API Key (optional; stored locally)</label>
+          <input id="agentOcKey" type="password" placeholder="leave blank for free opencode models" autocomplete="off" />
+          <label class="muted" for="agentOcBaseUrl">Provider Base URL (optional custom endpoint)</label>
+          <input id="agentOcBaseUrl" placeholder="https://..." autocomplete="off" />
+          <label class="muted" for="agentOcSession">OpenCode Session Key (keeps conversation per key)</label>
+          <input id="agentOcSession" placeholder="default" autocomplete="off" />
+          <label class="chk-row">
+            <input id="agentAllowMutating" type="checkbox" />
+            <span>Allow mutating HTTP (POST/PUT/PATCH/DELETE) from agent tools (off by default)</span>
+          </label>
+          <div class="ctrls">
+            <button class="btn primary" id="btn-save-agent" type="button">Save Agent Settings</button>
+            <button class="btn danger" id="btn-agent-abort" type="button">Abort Running Run</button>
+          </div>
+          <div class="muted" id="agentBridgeStatus">Bridge: not configured</div>
         </div>
       </div>
     </section>

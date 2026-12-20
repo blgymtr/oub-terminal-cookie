@@ -207,6 +207,30 @@
   }
 
   let aiLoadedOnce = false;
+  let agentLoadedOnce = false;
+  let questionShown = '';
+
+  function renderQuestion(q) {
+    const card = $('agentQuestionCard');
+    if (!q || !q.question) {
+      if (questionShown) {
+        questionShown = '';
+        card.style.display = 'none';
+        $('agentQuestionText').textContent = '';
+        card.dataset.qid = '';
+      }
+      return;
+    }
+    if (questionShown !== q.id) {
+      questionShown = q.id;
+      card.dataset.qid = q.id;
+      const txt = String(q.question || '') + (q.kind ? '\n\n[' + String(q.kind) + ']' : '');
+      $('agentQuestionText').textContent = txt;
+      card.style.display = 'flex';
+      setStatus('Agent is waiting for your reply (AI tab)');
+    }
+  }
+
   async function refreshStatus() {
     const r = await send({ type: 'oub-status' });
     if (!r || !r.ok) return;
@@ -231,6 +255,28 @@
       $('aiAllowJs').checked = !!r.ai.allowAiJs;
       $('aiPersona').value = r.ai.persona || '';
       if (r.ai.hasKey) $('aiKey').placeholder = '(saved locally -- leave blank to keep existing key)';
+    }
+    if (r.agent) {
+      if (!agentLoadedOnce) {
+        agentLoadedOnce = true;
+        $('agentEngine').value = r.agent.engine === 'opencode' ? 'opencode' : 'direct';
+        $('agentBridgeUrl').value = r.agent.bridgeUrl || 'http://127.0.0.1:7332';
+        $('agentAllowMutating').checked = !!r.agent.allowMutatingHttp;
+        const oc = r.agent.opencode || {};
+        $('agentOcProvider').value = oc.provider || 'opencode';
+        $('agentOcModel').value = oc.model || 'opencode/deepseek-v4.1-flash-free';
+        $('agentOcVariant').value = oc.variant || '';
+        $('agentOcBaseUrl').value = oc.baseUrl || '';
+        $('agentOcSession').value = oc.sessionKey || 'default';
+        if (r.agent.bridgeConfigured) $('agentBridgeToken').placeholder = '(saved locally -- leave blank to keep existing token)';
+        if (oc.hasKey) $('agentOcKey').placeholder = '(saved locally -- leave blank to keep existing key)';
+      }
+      let bstat = r.agent.bridgeConfigured
+        ? (r.agent.bridgeOnline ? 'Bridge: online at ' + r.agent.bridgeUrl : 'Bridge: configured but offline -- run "node bridge/server.js"')
+        : 'Bridge: not configured -- paste URL + token printed by bridge/server.js';
+      if (r.agent.bridgeError) bstat += ' (' + r.agent.bridgeError + ')';
+      $('agentBridgeStatus').textContent = bstat;
+      renderQuestion(r.agent.question || null);
     }
   }
 
@@ -405,6 +451,66 @@
     else setStatus((r && r.error) || 'Invalid AI settings');
   });
 
+  // Agent engine (OpenCode + local MCP bridge) controls
+  $('btn-save-agent').addEventListener('click', async () => {
+    const tokenVal = $('agentBridgeToken').value.trim();
+    const keyVal = $('agentOcKey').value.trim();
+    const payload = {
+      type: 'oub-save-agent',
+      engine: $('agentEngine').value === 'opencode' ? 'opencode' : 'direct',
+      bridgeUrl: $('agentBridgeUrl').value.trim(),
+      allowMutatingHttp: $('agentAllowMutating').checked,
+      opencode: {
+        provider: $('agentOcProvider').value.trim(),
+        model: $('agentOcModel').value.trim(),
+        variant: $('agentOcVariant').value.trim(),
+        baseUrl: $('agentOcBaseUrl').value.trim(),
+        sessionKey: $('agentOcSession').value.trim(),
+      },
+    };
+    if (tokenVal) payload.bridgeToken = tokenVal;
+    if (keyVal) payload.opencode.apiKey = keyVal;
+    const r = await send(payload);
+    if (r && r.ok) {
+      $('agentBridgeToken').value = '';
+      $('agentOcKey').value = '';
+      if (tokenVal) $('agentBridgeToken').placeholder = '(saved locally -- leave blank to keep existing token)';
+      if (keyVal) $('agentOcKey').placeholder = '(saved locally -- leave blank to keep existing key)';
+      setStatus('Agent settings saved (engine=' + payload.engine + ')');
+      refreshStatus();
+    } else setStatus((r && r.error) || 'Invalid agent settings');
+  });
+
+  $('btn-agent-abort').addEventListener('click', async () => {
+    const r = await send({ type: 'oub-agent-abort' });
+    setStatus(r && r.ok ? 'Abort sent to bridge' : (r && r.error) || 'Abort failed (bridge offline?)');
+  });
+
+  async function sendAgentAnswer() {
+    const card = $('agentQuestionCard');
+    const answer = $('agentAnswerInput').value.trim();
+    if (!answer) return;
+    const r = await send({ type: 'oub-agent-answer', id: card.dataset.qid, answer });
+    if (r && r.ok) {
+      $('agentAnswerInput').value = '';
+      $('agentQuestionText').textContent = '';
+      card.style.display = 'none';
+      card.dataset.qid = '';
+      questionShown = '';
+      setStatus('Reply delivered to agent');
+    } else setStatus((r && r.error) || 'Reply failed');
+  }
+  $('btn-agent-answer').addEventListener('click', sendAgentAnswer);
+  $('agentAnswerInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); sendAgentAnswer(); } });
+  $('btn-agent-dismiss').addEventListener('click', async () => {
+    await send({ type: 'oub-agent-answer', clear: true });
+    $('agentAnswerInput').value = '';
+    $('agentQuestionText').textContent = '';
+    questionShown = '';
+    $('agentQuestionCard').style.display = 'none';
+    setStatus('Question dismissed');
+  });
+
   // Bottom prompt composer
   async function submitPrompt() {
     const box = $('prompt');
@@ -423,6 +529,10 @@
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg && msg.type === 'oub-activity-update' && msg.entry) {
       addFeedRow(msg.entry.text, msg.entry.ok, msg.entry.at);
+      if (msg.entry.kind === 'ask') setStatus(msg.entry.text);
+    }
+    if (msg && msg.type === 'oub-agent-question') {
+      renderQuestion(msg.question || null);
     }
   });
   send({ type: 'oub-activity' }).then((r) => {

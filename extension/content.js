@@ -169,6 +169,278 @@
   }
   function hideHud() { const hud = document.getElementById('__oub_hud'); if (hud) hud.style.opacity = '0'; }
 
+  // ---- Agent (MCP) page operations: integer ids, accessibility names, rects, robust targets. ----
+  let __aidSeq = 0;
+  const __aidMap = new WeakMap();
+  function aidOf(el) {
+    let id = __aidMap.get(el);
+    if (!id) { id = ++__aidSeq; __aidMap.set(el, id); el.setAttribute('data-oub-aid', String(id)); }
+    return id;
+  }
+  function aidEl(id) {
+    if (id === undefined || id === null || id === '') return null;
+    const n = String(id).replace(/["\\]/g, '');
+    try { return document.querySelector('[data-oub-aid="' + n + '"]'); } catch { return null; }
+  }
+  function isVis(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    if (r.bottom < -200 || r.top > (window.innerHeight || 0) + 2000) return false;
+    let s;
+    try { s = getComputedStyle(el); } catch { return true; }
+    return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+  }
+  const AGENT_SEL = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="combobox"],[role="textbox"],[onclick],[contenteditable="true"]';
+  function agentRole(el) {
+    const explicit = (el.getAttribute('role') || '').trim().toLowerCase();
+    if (explicit) return explicit;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'a') return 'link';
+    if (tag === 'button' || tag === 'summary') return 'button';
+    if (tag === 'select') return 'combobox';
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'input') {
+      const t = (el.getAttribute('type') || 'text').toLowerCase();
+      if (['button', 'submit', 'reset', 'image'].includes(t)) return 'button';
+      if (t === 'checkbox' || t === 'radio') return t;
+      return 'textbox';
+    }
+    if (el.isContentEditable) return 'textbox';
+    return 'generic';
+  }
+  function agentName(el) {
+    const raw = el.getAttribute('aria-label')
+      || (el.labels && el.labels[0] && el.labels[0].innerText)
+      || el.innerText
+      || el.value
+      || el.getAttribute('placeholder')
+      || el.getAttribute('title')
+      || el.getAttribute('alt')
+      || el.getAttribute('name')
+      || '';
+    return String(raw).replace(/\s+/g, ' ').trim().slice(0, 120);
+  }
+  function agentCandidates() {
+    let els = [];
+    try { els = [...document.querySelectorAll(AGENT_SEL)].filter(isVis); } catch { els = []; }
+    return els;
+  }
+  function agentSnapshot(limit) {
+    const max = Math.min(Math.max(Number(limit) || 120, 1), 200);
+    const els = agentCandidates().slice(0, max);
+    const items = els.map((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        id: aidOf(el),
+        role: agentRole(el),
+        tag: el.tagName.toLowerCase(),
+        type: (el.getAttribute('type') || '').slice(0, 20),
+        name: agentName(el),
+        href: el.tagName === 'A' ? String(el.getAttribute('href') || '').slice(0, 200) : undefined,
+        disabled: !!el.disabled,
+        checked: (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) ? !!el.checked : undefined,
+        rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
+      };
+    });
+    return { ok: true, url: location.href, title: document.title, count: items.length, items };
+  }
+  function agentResolve(msg) {
+    if (msg.id !== undefined && msg.id !== null && msg.id !== '') {
+      const el = aidEl(msg.id);
+      if (el) return el;
+    }
+    if (msg.selector) {
+      try { const el = document.querySelector(String(msg.selector)); if (el) return el; } catch { /* ignore */ }
+    }
+    const text = String(msg.text || '').trim().toLowerCase();
+    if (text) {
+      const els = agentCandidates();
+      let partial = null;
+      for (const el of els) {
+        const nm = agentName(el).toLowerCase();
+        if (nm === text) return el;
+        if (!partial && nm.includes(text)) partial = el;
+      }
+      if (partial) return partial;
+      for (const el of els) {
+        if (String(el.value || '').trim().toLowerCase() === text) return el;
+      }
+    }
+    return null;
+  }
+  function agentContext() {
+    const textOf = (node) => String((node && node.innerText) || '').replace(/\s+/g, ' ').trim();
+    let primary = null;
+    for (const sel of ['main', 'article', '[role="main"]', '#content', '#main', '.content']) {
+      try { const el = document.querySelector(sel); if (el && textOf(el).length > 60) { primary = el; break; } } catch { /* ignore */ }
+    }
+    if (!primary) primary = document.body || document.documentElement;
+    const text = textOf(primary).slice(0, 12000);
+    const headings = [];
+    try {
+      for (const h of [...document.querySelectorAll('h1,h2,h3')].slice(0, 30)) {
+        const t = textOf(h).slice(0, 140);
+        if (t) headings.push(t);
+      }
+    } catch { /* ignore */ }
+    const drafts = [];
+    try {
+      for (const el of [...document.querySelectorAll('textarea,input')].slice(0, 200)) {
+        const t = (el.getAttribute('type') || 'text').toLowerCase();
+        if (['password', 'hidden', 'file', 'checkbox', 'radio', 'submit', 'button'].includes(t)) continue;
+        if (!isVis(el)) continue;
+        const v = String(el.value || '');
+        if (!v.trim()) continue;
+        drafts.push({ tag: el.tagName.toLowerCase(), name: (el.getAttribute('name') || el.id || '').slice(0, 60), chars: v.length, text: v.slice(0, 600) });
+      }
+    } catch { /* ignore */ }
+    const low = (location.href + ' ' + document.title + ' ' + text.slice(0, 1200)).toLowerCase();
+    let pageType = 'other';
+    if (/sign in|log in|login|signin|sign-in/.test(low) && document.querySelector('input[type="password"]')) pageType = 'login';
+    else if (/sign up|register|create account|signup/.test(low)) pageType = 'signup';
+    else if (/checkout|payment|billing/.test(low)) pageType = 'checkout';
+    else if (/settings|preferences|account settings/.test(low)) pageType = 'settings';
+    else if (/dashboard|overview|admin/.test(low)) pageType = 'dashboard';
+    else if (/article|blog|news|post/.test(low)) pageType = 'article';
+    else if (document.querySelector('form')) pageType = 'form';
+    return { ok: true, url: location.href, title: document.title, pageType, readQuality: text.length > 300 ? 'high' : 'low', headings, text, drafts };
+  }
+  function agentStorage() {
+    const grab = (store) => {
+      const out = {};
+      try {
+        if (!store) return out;
+        for (let i = 0; i < Math.min(store.length, 100); i++) {
+          const k = store.key(i);
+          if (!k) continue;
+          out[k] = String(store.getItem(k) || '').slice(0, 6000);
+        }
+      } catch { /* ignore */ }
+      return out;
+    };
+    return { ok: true, url: location.href, local: grab(window.localStorage), session: grab(window.sessionStorage) };
+  }
+  function agentScroll(msg) {
+    const dir = String(msg.direction || 'down').toLowerCase();
+    const amt = Number(msg.amount) || 500;
+    const el = (msg.id !== undefined || msg.selector) ? agentResolve(msg) : null;
+    if (el) { try { el.scrollIntoView({ block: 'center' }); } catch { /* ignore */ } return { ok: true, op: 'scroll', scrolledIntoView: true }; }
+    if (dir === 'top') window.scrollTo(0, 0);
+    else if (dir === 'bottom') window.scrollTo(0, document.body.scrollHeight);
+    else if (dir === 'up') window.scrollBy(0, -amt);
+    else window.scrollBy(0, amt);
+    return { ok: true, op: 'scroll', y: Math.round(window.scrollY) };
+  }
+  function agentDrag(msg) {
+    const src = agentResolve({ id: msg.fromId, text: msg.fromText, selector: msg.fromSelector });
+    const dst = agentResolve({ id: msg.toId, text: msg.toText, selector: msg.toSelector });
+    let x1 = Number(msg.fromX), y1 = Number(msg.fromY), x2 = Number(msg.toX), y2 = Number(msg.toY);
+    let target = src;
+    if (src) { const r = src.getBoundingClientRect(); if (!Number.isFinite(x1)) x1 = r.left + r.width / 2; if (!Number.isFinite(y1)) y1 = r.top + r.height / 2; }
+    if (dst) { const r = dst.getBoundingClientRect(); if (!Number.isFinite(x2)) x2 = r.left + r.width / 2; if (!Number.isFinite(y2)) y2 = r.top + r.height / 2; }
+    if (dst) target = dst;
+    if (![x1, y1, x2, y2].every(Number.isFinite)) return { ok: false, error: 'drag needs source and target elements or coordinates' };
+    const fire = (node, type, x, y) => { if (node) node.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 })); };
+    fire(src || document.elementFromPoint(x1, y1), 'mousedown', x1, y1);
+    const steps = 6;
+    for (let i = 1; i <= steps; i++) {
+      const mx = x1 + ((x2 - x1) * i) / steps;
+      const my = y1 + ((y2 - y1) * i) / steps;
+      fire(document.elementFromPoint(mx, my) || target, 'mousemove', mx, my);
+    }
+    fire(target, 'mouseup', x2, y2);
+    return { ok: true, op: 'drag', from: [Math.round(x1), Math.round(y1)], to: [Math.round(x2), Math.round(y2)] };
+  }
+  function agentAct(msg) {
+    const op = String(msg.op || '');
+    if (op === 'context') return agentContext();
+    if (op === 'summary') return buildRead();
+    if (op === 'snapshot') return agentSnapshot(msg.limit);
+    if (op === 'storage') return agentStorage();
+    if (op === 'script_urls') {
+      const scripts = [...document.scripts].map((s) => ({ src: s.src || '', inline: !s.src, bytes: (s.textContent || '').length })).filter((x) => x.src || x.bytes);
+      return { ok: true, url: location.href, scripts: scripts.slice(0, 80) };
+    }
+    if (op === 'scroll') return agentScroll(msg);
+    if (op === 'drag') return agentDrag(msg);
+    if (op === 'focus') { const el = agentResolve(msg); if (!el) return { ok: false, error: 'element not found' }; try { el.focus(); } catch { /* ignore */ } return { ok: true, op: 'focus' }; }
+    const el = agentResolve(msg);
+    try {
+      if (op === 'text') {
+        if (msg.id === undefined && !msg.selector && !msg.text) return { ok: true, text: String((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 4000) };
+        if (!el) return { ok: false, error: 'element not found' };
+        return { ok: true, op: 'text', text: String(el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 4000) };
+      }
+      if (op === 'click') {
+        if (!el) return { ok: false, error: 'element not found' };
+        const lbl = elementLabel(el);
+        if (DESTRUCTIVE_CLICK_RE.test(lbl)) return { ok: false, error: 'Refused destructive/financial click ("' + lbl.slice(0, 60) + '") -- requires explicit human action' };
+        try { el.scrollIntoView({ block: 'center' }); } catch { /* ignore */ }
+        el.click();
+        const ui = agentSnapshot(120);
+        return { ok: true, op: 'click', label: lbl.slice(0, 120), ui };
+      }
+      if (op === 'type') {
+        if (!el) return { ok: false, error: 'element not found' };
+        try { el.focus(); } catch { /* ignore */ }
+        if (el.isContentEditable) {
+          const val = String(msg.text == null ? '' : msg.text);
+          if (msg.replace !== false) el.textContent = val; else el.textContent = String(el.textContent || '') + val;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          return { ok: true, op: 'type', tag: 'contenteditable' };
+        }
+        const nextVal = msg.replace === false ? String(el.value || '') + String(msg.text == null ? '' : msg.text) : String(msg.text == null ? '' : msg.text);
+        setInputValue(el, nextVal);
+        return { ok: true, op: 'type', tag: el.tagName.toLowerCase(), type: el.type || '', chars: nextVal.length };
+      }
+      if (op === 'select') {
+        if (!el) return { ok: false, error: 'element not found' };
+        el.value = String(msg.value == null ? '' : msg.value);
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: true, op: 'select', value: el.value };
+      }
+      if (op === 'hover') {
+        if (!el) return { ok: false, error: 'element not found' };
+        try { el.scrollIntoView({ block: 'center' }); } catch { /* ignore */ }
+        const r = el.getBoundingClientRect();
+        const x = r.left + r.width / 2; const y = r.top + r.height / 2;
+        for (const type of ['mouseover', 'mouseenter', 'mousemove']) {
+          try { el.dispatchEvent(new MouseEvent(type, { bubbles: type !== 'mouseenter', clientX: x, clientY: y })); } catch { /* ignore */ }
+        }
+        return { ok: true, op: 'hover', label: agentName(el).slice(0, 80) };
+      }
+      if (op === 'right_click') {
+        if (!el) return { ok: false, error: 'element not found' };
+        const r = el.getBoundingClientRect();
+        el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
+        return { ok: true, op: 'right_click', label: agentName(el).slice(0, 80) };
+      }
+      if (op === 'wait_for') {
+        const selector = msg.selector ? String(msg.selector) : '';
+        const text = msg.text ? String(msg.text) : '';
+        const timeoutMs = Math.min(Math.max(Number(msg.timeoutMs) || 8000, 200), 30000);
+        return new Promise((resolve) => {
+          const started = Date.now();
+          const found = () => {
+            try { if (selector && document.querySelector(selector)) return true; } catch { /* ignore */ }
+            if (text && String((document.body && document.body.innerText) || '').includes(text)) return true;
+            return false;
+          };
+          const tick = () => {
+            if (found()) { resolve({ ok: true, op: 'wait_for', found: true, waitedMs: Date.now() - started }); return; }
+            if (Date.now() - started >= timeoutMs) { resolve({ ok: false, op: 'wait_for', error: 'timeout waiting for ' + (selector || text), waitedMs: Date.now() - started }); return; }
+            setTimeout(tick, 150);
+          };
+          tick();
+        });
+      }
+      return { ok: false, error: 'unknown agent op ' + op };
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+  }
+
   // Read the mail tab: pull OTP codes and verification links from the current page (no network).
   function extractMail() {
     const text = ((document.body && document.body.innerText) || '') + '\n' + (document.documentElement ? document.documentElement.innerHTML.slice(0, 200000) : '');
@@ -186,6 +458,13 @@
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false;
+    if (msg.type === 'oub-agent') {
+      let r;
+      try { r = agentAct(msg); } catch (e) { r = { ok: false, error: String((e && e.message) || e) }; }
+      if (r && typeof r.then === 'function') { r.then((x) => sendResponse(x), (e) => sendResponse({ ok: false, error: String(e) })); return true; }
+      sendResponse(r);
+      return false;
+    }
     if (msg.type === 'oub-mail') { sendResponse(extractMail()); return false; }
     if (msg.type === 'oub-hud') { if (msg.show === false) hideHud(); else showHud(msg.text || 'active', msg.ms); sendResponse({ ok: true }); return false; }
     if (msg.type === 'oub-snapshot') { sendResponse(buildSnapshot()); return false; }

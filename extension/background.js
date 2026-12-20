@@ -3,8 +3,10 @@
 // Zero telemetry, zero external servers except the user's own optional BYO-AI provider.
 // All active and passive actions pass fail-closed Scope Guard + PROTECTED_HOSTS + STOP + Rate Fuse.
 importScripts('guards.js');
+importScripts('agent-tools.js');
 
 const G = self.OubGuards;
+const AGENT_TOOLS = self.OubAgentTools;
 
 const DEFAULT_CFG = {
   paused: false,
@@ -20,6 +22,20 @@ const DEFAULT_CFG = {
     allowAiJs: false,
     persona: 'You are an authorized security researcher testing only the explicitly scoped target. Prioritize high-impact issues (IDOR/BOLA, authz bypass, XSS, CSRF, business logic). Never suggest DoS, spam, or out-of-scope testing.',
   },
+  agent: {
+    engine: 'direct',
+    bridgeUrl: 'http://127.0.0.1:7332',
+    bridgeToken: '',
+    allowMutatingHttp: false,
+    opencode: {
+      provider: 'opencode',
+      model: 'opencode/deepseek-v4.1-flash-free',
+      variant: '',
+      apiKey: '',
+      baseUrl: '',
+      sessionKey: 'default',
+    },
+  },
   hub: {
     enabled: false,
     url: 'http://127.0.0.1:7777',
@@ -32,6 +48,14 @@ const __cdpTimers = new Map();
 const __activity = [];
 const __aiHistory = []; // in-memory only (cleared on reload / Clear)
 const jarHostTokens = { normal: {}, incognito: {} };
+
+// ---- Local MCP bridge state (loopback only, token-guarded) ----
+const __bridgeStatus = { online: false, lastPoll: 0, lastError: '' };
+const __netCapture = new Map(); // tabId -> { active, entries, byId }
+const __askQueue = [];
+let __agentQuestion = null;
+let __agentPollRunning = false;
+let __agentExec = null;
 
 // Open full-height Side Panel directly on toolbar icon click.
 function openPanelOnActionClick() {
@@ -49,6 +73,13 @@ if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
     const t = __cdpTimers.get(tabId);
     if (t) { clearTimeout(t); __cdpTimers.delete(tabId); }
+    __netCapture.delete(tabId);
+  });
+}
+if (chrome.alarms && chrome.alarms.create) {
+  try { chrome.alarms.create('oub-bridge-keepalive', { periodInMinutes: 0.5 }); } catch { /* ignore */ }
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === 'oub-bridge-keepalive') agentEnsurePoll();
   });
 }
 
@@ -59,6 +90,10 @@ async function getCfg() {
     ...data,
     vault: { A: null, B: null, C: null, ...(data.vault || {}) },
     ai: { ...DEFAULT_CFG.ai, ...(data.ai || {}) },
+    agent: {
+      ...DEFAULT_CFG.agent, ...(data.agent || {}),
+      opencode: { ...DEFAULT_CFG.agent.opencode, ...((data.agent && data.agent.opencode) || {}) },
+    },
     hub: { ...DEFAULT_CFG.hub, ...(data.hub || {}) },
     scopeHosts: Array.isArray(data.scopeHosts) ? data.scopeHosts : [],
     findings: Array.isArray(data.findings) ? data.findings : [],
@@ -138,6 +173,8 @@ async function cdpAttach(tabId) {
   if (prev) clearTimeout(prev);
   const timer = setTimeout(() => {
     __cdpTimers.delete(tabId);
+    const cap = __netCapture.get(tabId);
+    if (cap && cap.active) { cdpAttach(tabId).catch(() => {}); return; }
     chrome.debugger.detach({ tabId }).catch(() => {});
   }, 20_000);
   __cdpTimers.set(tabId, timer);
@@ -172,6 +209,344 @@ async function cdpTrustedClick(tabId, x, y) {
 async function cdpTypeText(tabId, text) {
   await cdpSend(tabId, 'Input.insertText', { text: String(text == null ? '' : text) });
   return { ok: true };
+}
+
+// Trusted keyboard key via CDP (real key events, modifier bitmask: Alt=1 Ctrl=2 Meta=4 Shift=8).
+const CDP_KEYS = {
+  Enter: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
+  Escape: { key: 'Escape', code: 'Escape', vk: 27 },
+  Tab: { key: 'Tab', code: 'Tab', vk: 9 },
+  Backspace: { key: 'Backspace', code: 'Backspace', vk: 8 },
+  Delete: { key: 'Delete', code: 'Delete', vk: 46 },
+  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
+  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
+  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
+  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
+  Home: { key: 'Home', code: 'Home', vk: 36 },
+  End: { key: 'End', code: 'End', vk: 35 },
+  PageUp: { key: 'PageUp', code: 'PageUp', vk: 33 },
+  PageDown: { key: 'PageDown', code: 'PageDown', vk: 34 },
+  Space: { key: ' ', code: 'Space', vk: 32, text: ' ' },
+};
+
+async function cdpKey(tabId, rawKey, mods) {
+  const m = mods || {};
+  const modifiers = (m.alt ? 1 : 0) | (m.ctrl ? 2 : 0) | (m.meta ? 4 : 0) | (m.shift ? 8 : 0);
+  const k = String(rawKey || '');
+  let def = CDP_KEYS[k];
+  if (!def && k.length === 1) {
+    const up = k.toUpperCase();
+    const isLetter = /[A-Z]/.test(up);
+    const isDigit = /[0-9]/.test(k);
+    def = {
+      key: (m.shift && !isLetter) ? k : (m.shift && isLetter ? up : k),
+      code: isLetter ? 'Key' + up : (isDigit ? 'Digit' + k : ''),
+      vk: up.charCodeAt(0),
+      text: (modifiers & 6) ? undefined : k, // no text for ctrl/meta combos
+    };
+  }
+  if (!def) { def = { key: k, code: '', vk: 0, text: undefined }; }
+  const base = { key: def.key, code: def.code || undefined, windowsVirtualKeyCode: def.vk || undefined, nativeVirtualKeyCode: def.vk || undefined, modifiers };
+  await cdpSend(tabId, 'Input.dispatchKeyEvent', { type: def.text ? 'keyDown' : 'rawKeyDown', ...base, ...(def.text ? { text: def.text } : {}) });
+  await cdpSend(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+  return { ok: true };
+}
+
+// ---- Passive CDP network capture (Network domain) ----
+function netEntryRaw(tabId) {
+  let cap = __netCapture.get(tabId);
+  if (!cap) { cap = { active: false, entries: [], byId: new Map() }; __netCapture.set(tabId, cap); }
+  return cap;
+}
+
+if (chrome.debugger && chrome.debugger.onEvent) {
+  chrome.debugger.onEvent.addListener((source, method, params) => {
+    try {
+      if (!source || source.tabId === undefined) return;
+      const cap = __netCapture.get(source.tabId);
+      if (!cap || !cap.active) return;
+      if (method === 'Network.requestWillBeSent') {
+        const req = params.request || {};
+        const url = String(req.url || '');
+        if (!/^https?:\/\//i.test(url)) return;
+        const entry = {
+          id: params.requestId, ts: Date.now(), method: String(req.method || 'GET'), url: url.slice(0, 2000),
+          type: String(params.type || ''), status: 0, mime: '', reqHeaders: req.headers || {}, resHeaders: null, finished: false,
+        };
+        cap.entries.push(entry);
+        cap.byId.set(params.requestId, entry);
+        if (cap.entries.length > 800) {
+          const old = cap.entries.shift();
+          if (old) cap.byId.delete(old.id);
+        }
+      } else if (method === 'Network.responseReceived') {
+        const e = cap.byId.get(params.requestId);
+        const resp = params.response || {};
+        if (e) {
+          e.status = Number(resp.status) || 0;
+          e.mime = String(resp.mimeType || '').slice(0, 80);
+          e.type = e.type || String(params.type || '');
+          e.resHeaders = resp.headers || {};
+        }
+      } else if (method === 'Network.loadingFinished') {
+        const e = cap.byId.get(params.requestId);
+        if (e) { e.finished = true; e.encodedLen = params.encodedDataLength || 0; }
+      }
+    } catch { /* ignore */ }
+  });
+}
+
+function netRedactHeaders(h) {
+  if (!h || typeof h !== 'object') return {};
+  const out = {};
+  for (const [k, v] of Object.entries(h)) {
+    if (/^(set-cookie|cookie|authorization|x-api-key|x-auth-token|x-csrf-token|proxy-authorization)$/i.test(k)) out[k] = '***REDACTED***';
+    else out[k] = G.redactSecrets(String(v), 200);
+  }
+  return out;
+}
+
+async function netStart(tabId) {
+  const cap = netEntryRaw(tabId);
+  cap.active = true;
+  cap.entries = [];
+  cap.byId = new Map();
+  await cdpSend(tabId, 'Network.enable', { maxTotalBufferSize: 5_000_000, maxResourceBufferSize: 1_000_000 });
+  return { ok: true, recording: true, note: 'Network capture started for the active tab.' };
+}
+
+async function netStop(tabId) {
+  const cap = netEntryRaw(tabId);
+  cap.active = false;
+  try { await chrome.debugger.sendCommand({ tabId }, 'Network.disable'); } catch { /* ignore */ }
+  const t = __cdpTimers.get(tabId);
+  if (t) { clearTimeout(t); __cdpTimers.delete(tabId); }
+  try { await chrome.debugger.detach({ tabId }); } catch { /* ignore */ }
+  return { ok: true, recording: false, captured: cap.entries.length };
+}
+
+async function netGet(tabId, args) {
+  const cap = __netCapture.get(tabId);
+  if (!cap) return { ok: true, recording: false, entries: [] };
+  const a = args || {};
+  const limit = Math.min(Math.max(Number(a.limit) || 40, 1), 200);
+  let list = cap.entries.slice();
+  if (a.urlContains) list = list.filter((e) => e.url.includes(String(a.urlContains)));
+  if (a.method) list = list.filter((e) => e.method.toUpperCase() === String(a.method).toUpperCase());
+  if (a.status) list = list.filter((e) => Number(e.status) === Number(a.status));
+  if (a.type) list = list.filter((e) => String(e.type || '').toLowerCase() === String(a.type).toLowerCase());
+  list = list.slice(-limit);
+  const bodyBudget = Math.min(Math.max(Number(a.bodyChars) || 0, 0), 4000);
+  const entries = [];
+  for (const e of list) {
+    const row = { ts: e.ts, method: e.method, url: e.url, status: e.status, type: e.type, mime: e.mime, finished: !!e.finished };
+    if (a.headers) { row.reqHeaders = netRedactHeaders(e.reqHeaders); row.resHeaders = netRedactHeaders(e.resHeaders); }
+    if (bodyBudget > 0 && e.finished && cap.active) {
+      try {
+        const b = await chrome.debugger.sendCommand({ tabId }, 'Network.getResponseBody', { requestId: e.id });
+        if (b && typeof b.body === 'string') row.bodySnippet = G.redactSecrets(b.body, bodyBudget);
+      } catch { /* body gone */ }
+    }
+    entries.push(row);
+  }
+  if (a.clear) { cap.entries = []; cap.byId = new Map(); }
+  return { ok: true, recording: !!cap.active, count: entries.length, entries };
+}
+
+// ---- Local bridge client + extension poll loop ----
+function sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+async function bridgeFetchWithCfg(cfg, pathName, payload, timeoutMs) {
+  const rawBase = String((cfg && cfg.agent && cfg.agent.bridgeUrl) || '').trim().replace(/\/+$/, '');
+  const token = String((cfg && cfg.agent && cfg.agent.bridgeToken) || '').trim();
+  if (!G.isSafeLocalHubUrl(rawBase)) throw new Error('Bridge URL must be http://127.0.0.1:<port>');
+  if (!token) throw new Error('Bridge token not configured (AI tab > Local MCP Bridge)');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs || 30000);
+  try {
+    const res = await fetch(rawBase + pathName, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-oub-token': token },
+      body: JSON.stringify(payload || {}),
+      signal: ctrl.signal,
+    });
+    if (res.status === 401) throw new Error('Bridge rejected token (401) -- re-copy the token printed by bridge/server.js');
+    const data = await res.json().catch(() => null);
+    if (!data) throw new Error('Bridge returned no JSON (HTTP ' + res.status + ')');
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function bridgePost(pathName, payload, timeoutMs) {
+  const cfg = await getCfg();
+  return bridgeFetchWithCfg(cfg, pathName, payload, timeoutMs || 120000);
+}
+
+function askUserFn(question, kind) {
+  return new Promise((resolve) => {
+    const id = 'q' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const rec = { id, resolve, done: false };
+    __askQueue.push(rec);
+    __agentQuestion = { id, question: String(question || ''), kind: String(kind || ''), at: Date.now() };
+    try { chrome.storage.local.set({ oubAgentQuestion: __agentQuestion }); } catch { /* ignore */ }
+    try { chrome.runtime.sendMessage({ type: 'oub-agent-question', question: __agentQuestion }); } catch { /* panel closed */ }
+    setTimeout(() => {
+      if (rec.done) return;
+      rec.done = true;
+      const i = __askQueue.indexOf(rec);
+      if (i >= 0) __askQueue.splice(i, 1);
+      if (__agentQuestion && __agentQuestion.id === id) {
+        __agentQuestion = null;
+        try { chrome.storage.local.set({ oubAgentQuestion: null }); } catch { /* ignore */ }
+      }
+      resolve({ ok: false, error: 'No reply from user within 120s' });
+    }, 120000);
+  });
+}
+
+function answerAgentQuestion(id, answer) {
+  const rec = (id && __askQueue.find((r) => r.id === id)) || __askQueue.find((r) => !r.done);
+  if (!rec) return { ok: false, error: 'no pending question' };
+  rec.done = true;
+  const i = __askQueue.indexOf(rec);
+  if (i >= 0) __askQueue.splice(i, 1);
+  if (__agentQuestion && __agentQuestion.id === rec.id) __agentQuestion = null;
+  try { chrome.storage.local.set({ oubAgentQuestion: null }); } catch { /* ignore */ }
+  const text = String(answer == null ? '' : answer).trim().slice(0, 2000);
+  rec.resolve({ ok: true, answer: text });
+  logActivity('ask', 'User replied: ' + text.slice(0, 160), true);
+  return { ok: true };
+}
+
+function getAgentExec() {
+  if (__agentExec) return __agentExec;
+  __agentExec = AGENT_TOOLS.createExecutor({
+    chrome, G,
+    getCfg,
+    getActiveTab,
+    driveAction,
+    cdpEvaluate,
+    cdpSend,
+    cdpTrustedClick,
+    cdpKey,
+    storeIdForTab,
+    getScopedCookies,
+    logActivity,
+    bridgePost,
+    askUser: askUserFn,
+    netStart,
+    netStop,
+    netGet,
+  });
+  return __agentExec;
+}
+
+async function runAgentJob(job) {
+  const cfg = await getCfg();
+  if (cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume in oub Cookie first' };
+  const toolName = String((job && job.tool) || '');
+  let result;
+  try {
+    result = await getAgentExec().exec(toolName, (job && job.args) || {});
+  } catch (e) {
+    result = { ok: false, error: G.redactSecrets(String((e && e.message) || e), 400) };
+  }
+  const failed = !!(result && result.ok === false);
+  logActivity('agent', toolName + (failed ? ' failed: ' + String(result.error || '').slice(0, 180) : ' ok'), !failed);
+  return result;
+}
+
+async function agentPollLoop() {
+  let backoff = 1500;
+  while (true) {
+    const cfg = await getCfg();
+    const token = String(cfg.agent.bridgeToken || '').trim();
+    const rawBase = String(cfg.agent.bridgeUrl || '').trim().replace(/\/+$/, '');
+    if (!token || !G.isSafeLocalHubUrl(rawBase)) {
+      __bridgeStatus.online = false;
+      __bridgeStatus.lastError = token ? 'Bridge URL must be http://127.0.0.1:<port>' : 'Bridge token not configured';
+      break;
+    }
+    let res;
+    try {
+      res = await bridgeFetchWithCfg(cfg, '/ext/poll', {
+        waitMs: 20000,
+        scopeHosts: cfg.scopeHosts,
+        paused: !!cfg.paused,
+        info: { engine: cfg.agent.engine },
+      }, 28000);
+    } catch (e) {
+      __bridgeStatus.online = false;
+      __bridgeStatus.lastError = String((e && e.message) || e).slice(0, 160);
+      await sleepMs(backoff);
+      backoff = Math.min(Math.round(backoff * 1.5), 8000);
+      continue;
+    }
+    backoff = 1500;
+    __bridgeStatus.online = true;
+    __bridgeStatus.lastPoll = Date.now();
+    __bridgeStatus.lastError = '';
+    const events = Array.isArray(res.events) ? res.events : [];
+    for (const ev of events) logActivity('agent', String((ev && ev.text) || 'event').slice(0, 240), ev.ok !== false);
+    const jobs = Array.isArray(res.jobs) ? res.jobs : [];
+    for (const job of jobs) {
+      (async () => {
+        const result = await runAgentJob(job);
+        try {
+          const freshCfg = await getCfg();
+          await bridgeFetchWithCfg(freshCfg, '/ext/result', { id: job.id, result }, 15000);
+        } catch { /* job will time out on bridge side */ }
+      })();
+    }
+  }
+}
+
+function agentEnsurePoll() {
+  if (__agentPollRunning) return;
+  __agentPollRunning = true;
+  agentPollLoop()
+    .catch(() => {})
+    .finally(() => { __agentPollRunning = false; });
+}
+
+async function runOpenCodeTurn(cfg, text) {
+  const rawBase = String(cfg.agent.bridgeUrl || '').trim().replace(/\/+$/, '');
+  if (!cfg.agent.bridgeToken || !G.isSafeLocalHubUrl(rawBase)) {
+    return { ok: false, error: 'OpenCode engine needs the local bridge: run "node bridge/server.js" and paste URL + token in AI tab > Local MCP Bridge' };
+  }
+  const tab = await getActiveTab();
+  const payload = {
+    prompt: text,
+    page: { url: (tab && tab.url) || '', title: (tab && tab.title) || '' },
+    scopeHosts: cfg.scopeHosts,
+    persona: cfg.ai.persona,
+    opencode: {
+      provider: cfg.agent.opencode.provider,
+      model: cfg.agent.opencode.model,
+      variant: cfg.agent.opencode.variant,
+      apiKey: cfg.agent.opencode.apiKey,
+      baseUrl: cfg.agent.opencode.baseUrl,
+      sessionKey: cfg.agent.opencode.sessionKey || 'default',
+    },
+  };
+  logActivity('agent', 'OpenCode run: ' + text.slice(0, 120), true);
+  let r;
+  try {
+    r = await bridgeFetchWithCfg(cfg, '/agent/run', payload, 900000);
+  } catch (e) {
+    const msg = G.redactSecrets(String((e && e.message) || e), 300);
+    logActivity('agent', 'OpenCode failed: ' + msg, false);
+    return { ok: false, error: msg };
+  }
+  if (!r || r.ok === false) {
+    const msg = String((r && r.error) || 'OpenCode run failed').slice(0, 500);
+    logActivity('agent', 'OpenCode failed: ' + msg, false);
+    return { ok: false, error: msg };
+  }
+  logActivity('agent', 'OpenCode done (' + String(r.reply || '').length + ' chars)', true);
+  return { ok: true, reply: r.reply, sessionId: r.sessionId || null };
 }
 
 // ---- JWT decode & security analysis (local only, no verification secret needed) ----
@@ -714,6 +1089,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           allowAiJs: !!cfg.ai.allowAiJs,
           persona: cfg.ai.persona,
         },
+        agent: {
+          engine: cfg.agent.engine,
+          bridgeUrl: cfg.agent.bridgeUrl,
+          bridgeConfigured: Boolean(cfg.agent.bridgeToken) && G.isSafeLocalHubUrl(String(cfg.agent.bridgeUrl || '').replace(/\/+$/, '')),
+          bridgeOnline: !!__bridgeStatus.online,
+          bridgeError: __bridgeStatus.lastError || '',
+          allowMutatingHttp: !!cfg.agent.allowMutatingHttp,
+          opencode: {
+            provider: cfg.agent.opencode.provider,
+            model: cfg.agent.opencode.model,
+            variant: cfg.agent.opencode.variant,
+            hasKey: Boolean(cfg.agent.opencode.apiKey),
+            baseUrl: cfg.agent.opencode.baseUrl,
+            sessionKey: cfg.agent.opencode.sessionKey,
+          },
+          question: __agentQuestion,
+        },
       };
     });
   }
@@ -779,8 +1171,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return wrap(async () => {
       __aiHistory.length = 0;
       __activity.length = 0;
-      await chrome.storage.local.set({ vault: { A: null, B: null, C: null }, findings: [] });
-      logActivity('vault', 'Wiped all local vault slots and findings', true);
+      for (const r of __askQueue.splice(0, __askQueue.length)) {
+        if (!r.done) { r.done = true; try { r.resolve({ ok: false, error: 'Wiped by user (Wipe All)' }); } catch { /* ignore */ } }
+      }
+      __agentQuestion = null;
+      await chrome.storage.local.set({ vault: { A: null, B: null, C: null }, findings: [], oubAgentQuestion: null });
+      await chrome.storage.local.remove('oubAgentState');
+      logActivity('vault', 'Wiped all local vault slots, findings and agent state', true);
       return { ok: true };
     });
   }
@@ -815,6 +1212,75 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     });
   }
 
+  if (msg.type === 'oub-save-agent') {
+    return wrap(async () => {
+      const cfg = await getCfg();
+      const bridgeUrl = String(msg.bridgeUrl !== undefined ? msg.bridgeUrl : cfg.agent.bridgeUrl).trim().replace(/\/+$/, '');
+      if (!G.isSafeLocalHubUrl(bridgeUrl)) return { ok: false, error: 'Bridge URL must be http://127.0.0.1:<port> (e.g. http://127.0.0.1:7332)' };
+      const engine = msg.engine === 'opencode' ? 'opencode' : 'direct';
+      const ocIn = { ...cfg.agent.opencode, ...(msg.opencode && typeof msg.opencode === 'object' ? msg.opencode : {}) };
+      const provider = String(ocIn.provider || 'opencode').trim().toLowerCase();
+      if (!/^[a-z0-9_-]{1,32}$/.test(provider)) return { ok: false, error: 'Invalid OpenCode provider id' };
+      const model = String(ocIn.model || '').trim().slice(0, 140) || 'opencode/deepseek-v4.1-flash-free';
+      if (!/^[A-Za-z0-9._:\/-]{1,140}$/.test(model)) return { ok: false, error: 'Invalid OpenCode model id' };
+      const variant = String(ocIn.variant || '').trim().slice(0, 24);
+      if (variant && !/^[A-Za-z0-9_-]+$/.test(variant)) return { ok: false, error: 'Invalid OpenCode variant' };
+      let baseUrl = String(ocIn.baseUrl || '').trim();
+      if (baseUrl) {
+        const v = G.validateAiBaseUrl(baseUrl);
+        if (!v.ok) return { ok: false, error: 'OpenCode base URL: ' + v.error };
+        baseUrl = v.url;
+      }
+      const nextToken = (msg.bridgeToken !== undefined && String(msg.bridgeToken).trim() !== '')
+        ? String(msg.bridgeToken).trim().slice(0, 200)
+        : cfg.agent.bridgeToken;
+      const nextKey = (msg.opencode && typeof msg.opencode === 'object' && msg.opencode.apiKey && String(msg.opencode.apiKey).trim() !== '')
+        ? String(msg.opencode.apiKey).trim().slice(0, 400)
+        : cfg.agent.opencode.apiKey;
+      const nextAgent = {
+        engine,
+        bridgeUrl,
+        bridgeToken: nextToken,
+        allowMutatingHttp: !!msg.allowMutatingHttp,
+        opencode: {
+          provider, model, variant, baseUrl,
+          apiKey: nextKey,
+          sessionKey: String(ocIn.sessionKey || 'default').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40) || 'default',
+        },
+      };
+      await chrome.storage.local.set({ agent: nextAgent });
+      logActivity('agent', `Saved agent settings (engine=${engine}, model=${model}, bridge=${nextToken ? 'configured' : 'no token'})`, true);
+      agentEnsurePoll();
+      return { ok: true };
+    });
+  }
+
+  if (msg.type === 'oub-agent-answer') {
+    return wrap(async () => {
+      if (msg.clear) {
+        for (const r of __askQueue.splice(0, __askQueue.length)) {
+          if (!r.done) { r.done = true; try { r.resolve({ ok: false, error: 'Question dismissed by user' }); } catch { /* ignore */ } }
+        }
+        __agentQuestion = null;
+        try { await chrome.storage.local.set({ oubAgentQuestion: null }); } catch { /* ignore */ }
+        return { ok: true, dismissed: true };
+      }
+      return answerAgentQuestion(msg.id, msg.answer);
+    });
+  }
+
+  if (msg.type === 'oub-agent-abort') {
+    return wrap(async () => {
+      const cfg = await getCfg();
+      try {
+        const r = await bridgeFetchWithCfg(cfg, '/agent/abort', {}, 8000);
+        return r || { ok: true };
+      } catch (e) {
+        return { ok: false, error: G.redactSecrets(String((e && e.message) || e), 200) };
+      }
+    });
+  }
+
   if (msg.type === 'oub-local-drive') return wrap(() => driveAction(msg, 'manual'));
 
   if (msg.type === 'oub-prompt') {
@@ -834,6 +1300,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         else if (op === 'js') p.code = arg;
         return driveAction(p, 'manual');
       }
+      const freshCfg = await getCfg();
+      if (freshCfg.agent.engine === 'opencode') return runOpenCodeTurn(freshCfg, text);
       return runAiChat(text);
     });
   }
@@ -864,3 +1332,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   return false;
 });
+
+// Start the loopback bridge poller on service-worker load (exits immediately until a token is saved).
+agentEnsurePoll();

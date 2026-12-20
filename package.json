@@ -1,8 +1,8 @@
 {
   "name": "oub-terminal-cookie",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
-  "description": "oub Cookie -- Standalone local-first security Side Panel for Chrome with fail-closed Scope Guard, A/B/C session vault, JWT & Cookie auditor, and BYO-AI.",
+  "description": "oub Cookie -- Standalone local-first security Side Panel for Chrome with fail-closed Scope Guard, A/B/C session vault, JWT & Cookie auditor, BYO-AI, and OpenCode + 66 MCP tools via a local loopback bridge.",
   "scripts": {
     "test": "node --test"
   },
