@@ -1,0 +1,878 @@
+#!/usr/bin/env node
+// Zero-dependency stdio MCP server for oub-browser-link ("OUB Browser MCP").
+// Speaks JSON-RPC 2.0 over stdio (NDJSON and Content-Length framed) to OpenCode, Claude Code,
+// Codex, or Cursor, and talks exclusively over loopback 127.0.0.1 to the local OUB Hub
+// (or starts a built-in loopback bridge in --standalone mode).
+//
+// Security guarantees:
+// - Loopback 127.0.0.1 only (never listens on 0.0.0.0 or calls non-loopback hub URLs)
+// - 4 permission tiers: read-only | ask | balanced | auto (live-switchable from Side Panel, bounded by CLI ceiling)
+// - Content withholding by default (--allow-content + Side Panel toggle required for raw response bodies)
+// - 128 KiB per-result text budget (prevents LLM context blowup)
+// - instance_id pinning (fails closed if Hub restarts/changes instance)
+// - Never prints tokens, cookies, or secrets to stdout/stderr
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { acceptUpgrade, rejectUpgrade } from './ws.js';
+import { ExtBridge, MCP_MODES } from './extbridge.js';
+import { safeEqual, requestUrl } from './security.js';
+import { redactText } from './redact.js';
+
+export const MCP_VERSION = '2.0.0';
+export const MAX_RESULT_BYTES = 128 * 1024;
+const PERM_RANK = Object.freeze({ 'read-only': 0, ask: 1, balanced: 2, auto: 3 });
+
+export const TOOL_DEFS = Object.freeze([
+  {
+    name: 'browser_status',
+    side: 'read',
+    description: 'Inspect active target, scope hosts, connected A/B extensions, WebSocket latency, browser lock, live permission mode, Burp state, and hub instanceId.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'browser_observe',
+    side: 'read',
+    description: 'Compound Skyvern-style page observation in one call: returns URL, title, viewport, headings, compact interactive elements (o1..oN with [x,y,w,h] rects), recent network requests with JS lineage, recent console messages, and optional JPEG/Set-of-Marks screenshot.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        slot: { type: 'string', enum: ['A', 'B'], description: 'Target browser slot: A (normal) or B (incognito).' },
+        tabId: { type: 'integer', description: 'Optional explicit tab id from browser_tabs.' },
+        limit: { type: 'integer', minimum: 1, maximum: 250, description: 'Max interactive elements (default 120).' },
+        viewportOnly: { type: 'boolean', description: 'Only return elements currently inside the viewport.' },
+        filter: { type: 'string', description: 'Case-insensitive substring filter over element text/name/role.' },
+        includeScreenshot: { type: 'boolean', description: 'Attach a compact JPEG viewport image.' },
+        annotate: { type: 'boolean', description: 'When includeScreenshot=true, draw Set-of-Marks (o1..oN) boxes before capture.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_screenshot',
+    side: 'read',
+    description: 'Capture the visible viewport as an MCP image (JPEG by default for speed, or PNG). Set annotate=true for Skyvern Set-of-Marks numbered element overlays.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+        format: { type: 'string', enum: ['jpeg', 'png'] },
+        quality: { type: 'integer', minimum: 40, maximum: 95 },
+        annotate: { type: 'boolean', description: 'Draw numbered o1..oN boxes on interactive elements during capture.' },
+        limit: { type: 'integer', minimum: 1, maximum: 120 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_act',
+    side: 'write',
+    description: 'Perform one scoped page action (click, fill, type, select, press, hover, scroll, drag, focus, clear, check, uncheck, rightclick, navigate, back, forward, reload, trusted-click, trusted-type, text, hud). Target elements by id (o1), semantic label, CSS selector, or x/y pixel coordinates.',
+    inputSchema: {
+      type: 'object',
+      required: ['op'],
+      properties: {
+        op: { type: 'string', enum: ['click', 'fill', 'type', 'select', 'press', 'hover', 'scroll', 'drag', 'focus', 'clear', 'check', 'uncheck', 'rightclick', 'navigate', 'back', 'forward', 'reload', 'trusted-click', 'trusted-type', 'text', 'hud'] },
+        id: { type: 'string', description: 'Stable element id from browser_observe (e.g. o12).' },
+        label: { type: 'string', description: 'Semantic label/placeholder/aria-label match (Skyvern-style).' },
+        selector: { type: 'string', description: 'Optional CSS selector fallback.' },
+        value: { type: 'string', description: 'Text to type/fill or option value to select.' },
+        key: { type: 'string', description: 'Key name for press (e.g. Enter, Escape, Tab).' },
+        url: { type: 'string', description: 'Absolute in-scope http(s) URL for navigate.' },
+        x: { type: 'number', description: 'Viewport X coordinate for trusted-click.' },
+        y: { type: 'number', description: 'Viewport Y coordinate for trusted-click.' },
+        deltaY: { type: 'number', description: 'Vertical scroll pixels (default 500).' },
+        to: { type: 'string', description: 'Target element id for drag.' },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_batch',
+    side: 'write',
+    description: 'Execute 1..15 scoped steps (fill, click, select, press, hover, scroll, check, uncheck, wait, navigate) in one fast round-trip without extra LLM turns. Enforces Scope Guard and destructive-click protection on every step and stops on first failure.',
+    inputSchema: {
+      type: 'object',
+      required: ['steps'],
+      properties: {
+        steps: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 15,
+          items: {
+            type: 'object',
+            required: ['op'],
+            properties: {
+              op: { type: 'string', enum: ['click', 'fill', 'type', 'select', 'press', 'hover', 'scroll', 'focus', 'clear', 'check', 'uncheck', 'wait', 'navigate'] },
+              id: { type: 'string' },
+              label: { type: 'string' },
+              selector: { type: 'string' },
+              value: { type: 'string' },
+              key: { type: 'string' },
+              url: { type: 'string' },
+              deltaY: { type: 'number' },
+              text: { type: 'string' },
+              goneSelector: { type: 'string' },
+              urlContains: { type: 'string' },
+              idleMs: { type: 'integer' },
+              timeoutMs: { type: 'integer' },
+            },
+            additionalProperties: false,
+          },
+        },
+        settleMs: { type: 'integer', minimum: 0, maximum: 1000, description: 'Delay between steps in ms (default 120).' },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_wait',
+    side: 'read',
+    description: 'Wait inside the tab until a CSS selector appears, a spinner disappears (goneSelector), text appears, URL contains a substring, or DOM mutations settle (idleMs). Max 15000ms.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string' },
+        goneSelector: { type: 'string' },
+        text: { type: 'string' },
+        urlContains: { type: 'string' },
+        idleMs: { type: 'integer', minimum: 50, maximum: 5000 },
+        timeoutMs: { type: 'integer', minimum: 100, maximum: 15000 },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_eval',
+    side: 'high-write',
+    description: 'Evaluate JavaScript in the active in-scope tab via CDP Runtime.evaluate (bypasses page CSP). Requires balanced (with confirmation) or auto permission.',
+    inputSchema: {
+      type: 'object',
+      required: ['code'],
+      properties: {
+        code: { type: 'string', description: 'JavaScript expression to evaluate in page context.' },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_tabs',
+    side: 'mixed',
+    description: 'List open tabs across Normal (A) and Incognito (B) windows, select an in-scope tab, open a new in-scope tab, or close an in-scope tab.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['list', 'new', 'select', 'close'] },
+        url: { type: 'string', description: 'Required for action=new (must be in scope).' },
+        tabId: { type: 'integer', description: 'Required for action=select or close.' },
+        slot: { type: 'string', enum: ['A', 'B'], description: 'Window slot for action=new.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_network',
+    side: 'read',
+    description: 'Query the live in-scope fetch/XHR ring buffer with filters and pagination. Raw response bodies are withheld unless --allow-content and Side Panel allowContent are both enabled.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        host: { type: 'string' },
+        method: { type: 'string' },
+        pathContains: { type: 'string' },
+        status: { type: 'integer' },
+        graphqlOnly: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: 80 },
+        offset: { type: 'integer', minimum: 0 },
+        allTabs: { type: 'boolean' },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_lineage',
+    side: 'read',
+    description: 'REB-lite request lineage: inspect which JavaScript source file, function, and line triggered each in-scope API/GraphQL request.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        host: { type: 'string' },
+        method: { type: 'string' },
+        pathContains: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 60 },
+        allTabs: { type: 'boolean' },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_console',
+    side: 'read',
+    description: 'Read live in-scope console logs, warnings, errors, and uncaught JS exceptions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        level: { type: 'string', enum: ['error', 'warn', 'log', 'exception'] },
+        limit: { type: 'integer', minimum: 1, maximum: 80 },
+        allTabs: { type: 'boolean' },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_sources',
+    side: 'read',
+    description: 'REB-lite source inventory: list loaded JavaScript and WebAssembly resources on the active in-scope tab with transfer sizes and inline script counts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'session_vault',
+    side: 'mixed',
+    description: 'Inspect or operate the local Account A/B/C multi-account session vault (status, save, switch, logout) without ever exposing raw cookies or tokens.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['status', 'save', 'switch', 'logout'] },
+        account: { type: 'string', description: 'Account slot name (e.g. A, B, C).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'security_intel',
+    side: 'read',
+    description: 'Read passive client-side security intelligence for the active target: DOM-XSS sinks, postMessage findings, cookie/WCD audit, BOLA candidates, traffic schemas, and optional JWT metadata.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 60 },
+        includeJwt: { type: 'boolean', description: 'Also inspect JWT header/claim metadata (never raw signatures) on the active tab.' },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_mail_otp',
+    side: 'read',
+    description: 'Extract verification OTP codes and activation/reset links from an open non-protected test mail tab. Protected personal mail hosts are fail-closed blocked.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'integer', description: 'Optional explicit mail tab id from browser_tabs.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'burp_inspect',
+    side: 'read',
+    description: 'Inspect redacted in-scope Burp Suite proxy history entries collected by the local hub to correlate browser flows with server traffic.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        host: { type: 'string' },
+        method: { type: 'string' },
+        pathContains: { type: 'string' },
+        status: { type: 'integer' },
+        limit: { type: 'integer', minimum: 1, maximum: 80 },
+      },
+      additionalProperties: false,
+    },
+  },
+]);
+
+export function isLoopbackHubUrl(raw) {
+  return /^http:\/\/(?:127\.0\.0\.1|localhost):(?:[1-9]\d{3,4})$/i.test(String(raw || '').replace(/\/+$/, ''));
+}
+
+export function readHubInfo(runDir) {
+  const dir = runDir || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'run');
+  const p = path.join(dir, 'hub.json');
+  try {
+    const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (j && typeof j.token === 'string' && j.token.length >= 16 && Number.isInteger(j.port)) {
+      return { hubUrl: `http://127.0.0.1:${j.port}`, token: j.token, port: j.port };
+    }
+  } catch { /* missing or unreadable */ }
+  return null;
+}
+
+export function capJsonPayload(obj, maxBytes = MAX_RESULT_BYTES) {
+  const raw = JSON.stringify(obj);
+  if (Buffer.byteLength(raw, 'utf8') <= maxBytes) return raw;
+  const slim = {
+    ok: Boolean(obj && obj.ok),
+    truncated: true,
+    maxBytes,
+    originalBytes: Buffer.byteLength(raw, 'utf8'),
+    hint: 'Result exceeded 128 KiB MCP budget; narrow filter or lower limit.',
+  };
+  if (obj && typeof obj === 'object') {
+    for (const k of ['op', 'url', 'title', 'activeTarget', 'instanceId', 'total', 'count', 'nextOffset', 'error', 'code']) {
+      if (obj[k] !== undefined) slim[k] = obj[k];
+    }
+    if (Array.isArray(obj.items)) slim.items = obj.items.slice(0, 35);
+    if (Array.isArray(obj.entries)) slim.entries = obj.entries.slice(0, 20);
+    if (Array.isArray(obj.sources)) slim.sources = obj.sources.slice(0, 40);
+    if (Array.isArray(obj.tabs)) slim.tabs = obj.tabs.slice(0, 25);
+  }
+  const s2 = JSON.stringify(slim);
+  return Buffer.byteLength(s2, 'utf8') <= maxBytes ? s2 : JSON.stringify({ ok: slim.ok, truncated: true, maxBytes, hint: slim.hint });
+}
+
+function parseDataUrl(dataUrl) {
+  const m = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
+  if (!m) return null;
+  return { mimeType: m[1], data: m[2] };
+}
+
+export function createMcpEngine({
+  hubUrl = '',
+  token = '',
+  runDir = '',
+  permission = 'auto',
+  allowContent = false,
+  fetchImpl = globalThis.fetch,
+  standaloneBridge = null,
+} = {}) {
+  const cliPermission = MCP_MODES.includes(permission) ? permission : 'auto';
+  const cliRank = PERM_RANK[cliPermission];
+  let pinnedInstanceId = null;
+
+  function resolveConn() {
+    if (standaloneBridge) return standaloneBridge.conn();
+    const envUrl = process.env.OUB_HUB_URL || hubUrl;
+    const envTok = process.env.QMUX_TOKEN || token;
+    if (envUrl && envTok) return { hubUrl: envUrl.replace(/\/+$/, ''), token: envTok };
+    const info = readHubInfo(runDir);
+    if (info) return { hubUrl: (envUrl || info.hubUrl).replace(/\/+$/, ''), token: envTok || info.token };
+    return null;
+  }
+
+  async function callHub(body) {
+    const conn = resolveConn();
+    if (!conn || !conn.token) {
+      return { ok: false, code: 'HUB_UNREACHABLE', error: 'OUB Hub not running or run/hub.json not found. Start oub-terminal or pass --standalone.' };
+    }
+    if (!isLoopbackHubUrl(conn.hubUrl)) {
+      return { ok: false, code: 'NON_LOOPBACK_REFUSED', error: 'Refused non-loopback hub URL (127.0.0.1/localhost only).' };
+    }
+    const payload = { ...body, allowContent: Boolean(allowContent) };
+    if (pinnedInstanceId && body.op !== 'status') payload.instanceId = pinnedInstanceId;
+    try {
+      const res = await fetchImpl(`${conn.hubUrl}/api/mcp/browser`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Qmux-Token': conn.token },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (json && typeof json.instanceId === 'string' && !pinnedInstanceId && json.ok) {
+        pinnedInstanceId = json.instanceId;
+      }
+      if (json && json.code === 'INSTANCE_MISMATCH') {
+        return { ...json, hint: 'Hub restarted. Call browser_status or reconnect MCP to reconfirm active target.' };
+      }
+      return json;
+    } catch (e) {
+      return { ok: false, code: 'HUB_UNREACHABLE', error: redactText(String((e && e.message) || e)).slice(0, 200) };
+    }
+  }
+
+  function listedTools() {
+    return TOOL_DEFS.filter((t) => {
+      if (t.side === 'read' || t.side === 'mixed') return true;
+      if (t.side === 'write') return cliRank >= PERM_RANK.ask;
+      if (t.side === 'high-write') return cliRank >= PERM_RANK.ask;
+      return false;
+    }).map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+  }
+
+  function toolResultJson(obj, isError = false) {
+    return {
+      isError: Boolean(isError),
+      content: [{ type: 'text', text: capJsonPayload(obj) }],
+    };
+  }
+
+  async function callTool(name, rawArgs) {
+    const def = TOOL_DEFS.find((t) => t.name === name);
+    if (!def) {
+      return toolResultJson({ ok: false, code: 'UNKNOWN_TOOL', error: `unknown tool: ${name}` }, true);
+    }
+    const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+
+    // Check CLI permission ceiling before making any hub/browser request.
+    const isWriteTool = def.side === 'write' || def.side === 'high-write'
+      || (name === 'browser_tabs' && (args.action === 'new' || args.action === 'close'))
+      || (name === 'session_vault' && args.action !== 'status');
+    if (isWriteTool && cliRank < PERM_RANK.ask) {
+      return toolResultJson({
+        ok: false,
+        code: 'PERMISSION_DENIED',
+        error: `Tool "${name}" is disabled under --permission ${cliPermission}. Restart MCP with --permission ask, balanced, or auto.`,
+      }, true);
+    }
+
+    if (name === 'browser_status') {
+      const r = await callHub({ op: 'status' });
+      if (r && r.ok && typeof r.instanceId === 'string') pinnedInstanceId = r.instanceId;
+      return toolResultJson({ ...r, cliPermission, cliAllowContent: Boolean(allowContent) }, !r || !r.ok);
+    }
+
+    if (name === 'browser_observe') {
+      const r = await callHub({
+        op: 'drive',
+        params: {
+          op: 'observe',
+          slot: args.slot,
+          tabId: args.tabId,
+          limit: args.limit,
+          viewportOnly: Boolean(args.viewportOnly),
+          filter: args.filter || '',
+          includeScreenshot: Boolean(args.includeScreenshot),
+          annotate: Boolean(args.annotate),
+        },
+      });
+      if (!r || !r.ok) return toolResultJson(r || { ok: false, error: 'observe failed' }, true);
+      const img = r.screenshot ? parseDataUrl(r.screenshot) : null;
+      const meta = { ...r };
+      delete meta.screenshot;
+      const content = [{ type: 'text', text: capJsonPayload(meta) }];
+      if (img) content.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+      return { isError: false, content };
+    }
+
+    if (name === 'browser_screenshot') {
+      const r = await callHub({
+        op: 'drive',
+        params: {
+          op: 'screenshot',
+          slot: args.slot,
+          tabId: args.tabId,
+          format: args.format || 'jpeg',
+          quality: args.quality || 82,
+          annotate: Boolean(args.annotate),
+          limit: args.limit,
+        },
+      });
+      if (!r || !r.ok) return toolResultJson(r || { ok: false, error: 'screenshot failed' }, true);
+      const img = parseDataUrl(r.dataUrl);
+      if (!img) return toolResultJson({ ok: false, error: 'invalid screenshot data returned by extension' }, true);
+      return {
+        isError: false,
+        content: [
+          { type: 'image', data: img.data, mimeType: img.mimeType },
+          { type: 'text', text: capJsonPayload({ ok: true, format: r.format, annotated: Boolean(r.annotated), marks: r.marks | 0, bytes: img.data.length }) },
+        ],
+      };
+    }
+
+    if (name === 'browser_act') {
+      const r = await callHub({ op: 'drive', params: { ...args, op: String(args.op || '') } });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'browser_batch') {
+      const r = await callHub({
+        op: 'drive',
+        params: { op: 'batch', steps: args.steps, settleMs: args.settleMs, slot: args.slot, tabId: args.tabId },
+      });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'browser_wait') {
+      const r = await callHub({
+        op: 'drive',
+        params: {
+          op: 'wait',
+          selector: args.selector,
+          goneSelector: args.goneSelector,
+          text: args.text,
+          urlContains: args.urlContains,
+          idleMs: args.idleMs,
+          timeoutMs: args.timeoutMs,
+          slot: args.slot,
+          tabId: args.tabId,
+        },
+      });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'browser_eval') {
+      const r = await callHub({
+        op: 'drive',
+        params: { op: 'js', code: args.code, slot: args.slot, tabId: args.tabId },
+      });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'browser_tabs') {
+      const map = { list: 'tabs-list', new: 'tab-new', select: 'tab-select', close: 'tab-close' };
+      const op = map[String(args.action || 'list')];
+      if (!op) return toolResultJson({ ok: false, error: 'invalid browser_tabs action' }, true);
+      const r = await callHub({ op: 'drive', params: { op, url: args.url, tabId: args.tabId, slot: args.slot } });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'browser_network') {
+      const r = await callHub({ op: 'drive', params: { op: 'network', ...args } });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'browser_lineage') {
+      const r = await callHub({ op: 'drive', params: { op: 'lineage', ...args } });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'browser_console') {
+      const r = await callHub({ op: 'drive', params: { op: 'console', ...args } });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'browser_sources') {
+      const r = await callHub({ op: 'drive', params: { op: 'sources', slot: args.slot, tabId: args.tabId } });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'session_vault') {
+      const r = await callHub({ op: 'session', action: args.action || 'status', account: args.account });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'security_intel') {
+      const intel = await callHub({ op: 'intel', limit: args.limit || 30 });
+      if (args.includeJwt) {
+        const jwt = await callHub({ op: 'drive', params: { op: 'jwt', slot: args.slot, tabId: args.tabId } });
+        return toolResultJson({ ...intel, jwt: jwt && jwt.ok ? jwt : { ok: false, error: jwt && jwt.error } }, !intel || !intel.ok);
+      }
+      return toolResultJson(intel, !intel || !intel.ok);
+    }
+
+    if (name === 'browser_mail_otp') {
+      const r = await callHub({ op: 'drive', params: { op: 'mail', tabId: args.tabId } });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'burp_inspect') {
+      const r = await callHub({
+        op: 'burp',
+        host: args.host,
+        method: args.method,
+        pathContains: args.pathContains,
+        status: args.status,
+        limit: args.limit || 30,
+      });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    return toolResultJson({ ok: false, code: 'UNKNOWN_TOOL', error: `unhandled tool: ${name}` }, true);
+  }
+
+  async function handleRpc(msg) {
+    if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+    }
+    const hasId = Object.hasOwn(msg, 'id');
+    const method = String(msg.method || '');
+    if (method === 'notifications/initialized' || method === 'notifications/cancelled') return null;
+    if (method === 'initialize') {
+      return {
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: (msg.params && msg.params.protocolVersion) || '2024-11-05',
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: 'oub-browser-mcp', version: MCP_VERSION },
+        },
+      };
+    }
+    if (method === 'ping') return { jsonrpc: '2.0', id: msg.id, result: {} };
+    if (method === 'tools/list') {
+      return { jsonrpc: '2.0', id: msg.id, result: { tools: listedTools() } };
+    }
+    if (method === 'tools/call') {
+      const tName = msg.params && typeof msg.params.name === 'string' ? msg.params.name : '';
+      const tArgs = msg.params && msg.params.arguments ? msg.params.arguments : {};
+      const result = await callTool(tName, tArgs);
+      return hasId ? { jsonrpc: '2.0', id: msg.id, result } : null;
+    }
+    if (!hasId) return null;
+    return { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${method}` } };
+  }
+
+  return {
+    handleRpc,
+    callTool,
+    listedTools,
+    getPinnedInstanceId: () => pinnedInstanceId,
+    resetPinnedInstanceId: () => { pinnedInstanceId = null; },
+  };
+}
+
+// Standalone local bridge (for oub-terminal-cookie users running without the full OUB Hub).
+export async function startStandaloneBridge({ port = 7788, scopeHosts = [], mode = 'balanced' } = {}) {
+  const token = crypto.randomBytes(24).toString('base64url');
+  const instanceId = `standalone-${crypto.randomBytes(6).toString('hex')}`;
+  const extBridge = new ExtBridge();
+  extBridge.setMcpPolicy({ mode, allowContent: false });
+  const hosts = Array.isArray(scopeHosts) ? scopeHosts.map((h) => String(h).trim().toLowerCase()).filter(Boolean) : [];
+  const server = http.createServer((req, res) => {
+    const answer = (code, obj) => {
+      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(obj));
+    };
+    const peer = req.socket.remoteAddress;
+    if (peer !== '127.0.0.1' && peer !== '::1' && peer !== '::ffff:127.0.0.1') { answer(403, { ok: false, error: 'loopback only' }); return; }
+    if (!safeEqual(String(req.headers['x-qmux-token'] || ''), token)) { answer(401, { ok: false, error: 'unauthorized' }); return; }
+    const u = requestUrl(req.url);
+    if (!u || req.method !== 'POST') { answer(404, { ok: false, error: 'not found' }); return; }
+    const chunks = [];
+    let sz = 0;
+    req.on('data', (c) => { sz += c.length; if (sz <= (4 << 20)) chunks.push(c); });
+    req.on('end', async () => {
+      let body = {};
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { answer(400, { ok: false, error: 'invalid json' }); return; }
+      if (u.pathname === '/api/ext/heartbeat') {
+        const e = extBridge.heartbeat(body);
+        if (!e) { answer(400, { ok: false, error: 'bad id' }); return; }
+        answer(200, {
+          ok: true, instanceId, paused: e.paused, activeTarget: 'standalone',
+          scopeHosts: hosts, vault: { A: null, B: null }, authPlan: null,
+          dbTargets: [], history: [], cookieFindings: [],
+          burp: { configured: false, up: false, count: 0 },
+          mcpPolicy: extBridge.getMcpPolicy(),
+          pendingAction: extBridge.claimPendingAction(e.id, e.account),
+        });
+        return;
+      }
+      if (u.pathname === '/api/ext/action-result') {
+        extBridge.completeAction(body.id, body.result);
+        answer(200, { ok: true });
+        return;
+      }
+      if (u.pathname === '/api/ext/mcp-policy') {
+        answer(200, { ok: true, instanceId, mcpPolicy: extBridge.setMcpPolicy(body) });
+        return;
+      }
+      if (u.pathname === '/api/mcp/browser') {
+        const op = String(body.op || 'status');
+        if (op === 'status') {
+          answer(200, { ok: true, instanceId, activeTarget: 'standalone', scopeHosts: hosts, browserLock: false, mcpPolicy: extBridge.getMcpPolicy(), extensions: extBridge.list(), burp: { configured: false, up: false, count: 0 }, vault: { A: null, B: null } });
+          return;
+        }
+        if (op === 'drive') {
+          const p = body.params || {};
+          const r = await extBridge.enqueueAction('drive', p, 25_000, { account: p.slot || null });
+          answer(r && r.ok ? 200 : 400, { instanceId, mcpPolicy: extBridge.getMcpPolicy(), ...r });
+          return;
+        }
+        answer(400, { ok: false, error: `standalone bridge does not support op: ${op}` });
+        return;
+      }
+      answer(404, { ok: false, error: 'unknown route' });
+    });
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    const peer = socket.remoteAddress;
+    if (peer !== '127.0.0.1' && peer !== '::1' && peer !== '::ffff:127.0.0.1') { rejectUpgrade(socket, 403); return; }
+    const u = requestUrl(req.url);
+    if (!u || u.pathname !== '/ext-ws') { rejectUpgrade(socket, 404); return; }
+    const ws = acceptUpgrade(req, socket, head, { maxMessage: 4 << 20 });
+    if (!ws) return;
+    let authed = false;
+    let extId = null;
+    const t = setTimeout(() => { if (!authed && !ws.closed) ws.close(1008, 'timeout'); }, 3000);
+    t.unref?.();
+    ws.on('text', (txt) => {
+      let msg;
+      try { msg = JSON.parse(txt); } catch { return; }
+      if (!authed) {
+        if (msg.t !== 'ext-auth' || !safeEqual(String(msg.token || ''), token)) { clearTimeout(t); ws.close(1008, 'unauthorized'); return; }
+        const ent = extBridge.heartbeat(msg);
+        if (!ent) { clearTimeout(t); ws.close(1008, 'bad id'); return; }
+        clearTimeout(t); authed = true; extId = ent.id;
+        extBridge.attachSocket(extId, ws);
+        ws.sendJSON({ t: 'ext-hello', ok: true, instanceId, activeTarget: 'standalone', scopeHosts: hosts, mcpPolicy: extBridge.getMcpPolicy(), paused: false });
+        return;
+      }
+      if (msg.t === 'ext-action-result') { extBridge.completeAction(msg.id, msg.result); return; }
+      if (msg.t === 'ext-ping') { ws.sendJSON({ t: 'ext-pong', ts: msg.ts, instanceId, activeTarget: 'standalone', mcpPolicy: extBridge.getMcpPolicy() }); return; }
+      if (msg.t === 'ext-policy') { extBridge.setMcpPolicy(msg); return; }
+    });
+    ws.on('close', () => { clearTimeout(t); if (extId) extBridge.detachSocket(extId, ws); });
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+  });
+  const boundPort = server.address().port;
+  return {
+    port: boundPort,
+    instanceId,
+    conn: () => ({ hubUrl: `http://127.0.0.1:${boundPort}`, token }),
+    close: () => new Promise((r) => server.close(() => r())),
+  };
+}
+
+export function printClientConfig(client, scriptPath) {
+  const sp = scriptPath || fileURLToPath(import.meta.url);
+  const c = String(client || 'opencode').toLowerCase();
+  if (c === 'opencode') {
+    return JSON.stringify({
+      mcp: {
+        servers: {
+          'oub-browser': {
+            type: 'local',
+            command: ['node', sp, '--permission', 'auto'],
+          },
+        },
+      },
+    }, null, 2);
+  }
+  return JSON.stringify({
+    mcpServers: {
+      'oub-browser': {
+        command: 'node',
+        args: [sp, '--permission', 'auto'],
+      },
+    },
+  }, null, 2);
+}
+
+function attachStdio(engine) {
+  let buf = Buffer.alloc(0);
+  const writeMsg = (obj, framed) => {
+    const json = JSON.stringify(obj);
+    if (framed) {
+      const len = Buffer.byteLength(json, 'utf8');
+      process.stdout.write(`Content-Length: ${len}\r\n\r\n${json}`);
+    } else {
+      process.stdout.write(`${json}\n`);
+    }
+  };
+  let useContentLength = false;
+
+  const processBuffer = () => {
+    while (buf.length > 0) {
+      // Auto-detect Content-Length framing vs newline-delimited JSON.
+      const headPreview = buf.subarray(0, Math.min(buf.length, 32)).toString('ascii');
+      if (/^Content-Length:/i.test(headPreview)) {
+        useContentLength = true;
+        const sep = buf.indexOf('\r\n\r\n');
+        if (sep === -1) return;
+        const hdr = buf.subarray(0, sep).toString('ascii');
+        const m = /Content-Length:\s*(\d+)/i.exec(hdr);
+        if (!m) { buf = buf.subarray(sep + 4); continue; }
+        const len = Number(m[1]);
+        if (buf.length < sep + 4 + len) return;
+        const body = buf.subarray(sep + 4, sep + 4 + len).toString('utf8');
+        buf = buf.subarray(sep + 4 + len);
+        dispatchLine(body, true);
+      } else {
+        const nl = buf.indexOf(0x0a);
+        if (nl === -1) return;
+        const line = buf.subarray(0, nl).toString('utf8').trim();
+        buf = buf.subarray(nl + 1);
+        if (line) dispatchLine(line, useContentLength);
+      }
+    }
+  };
+
+  const dispatchLine = (line, framed) => {
+    let parsed;
+    try { parsed = JSON.parse(line); } catch {
+      writeMsg({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, framed);
+      return;
+    }
+    engine.handleRpc(parsed)
+      .then((reply) => { if (reply) writeMsg(reply, framed); })
+      .catch((err) => {
+        if (parsed && Object.hasOwn(parsed, 'id')) {
+          writeMsg({ jsonrpc: '2.0', id: parsed.id, error: { code: -32603, message: redactText(String((err && err.message) || err)).slice(0, 200) } }, framed);
+        }
+      });
+  };
+
+  process.stdin.on('data', (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    if (buf.length > (8 << 20)) {
+      buf = Buffer.alloc(0);
+      return;
+    }
+    processBuffer();
+  });
+  process.stdin.resume();
+}
+
+function parseCliArgs(argv) {
+  const out = { permission: 'auto', allowContent: false, hubUrl: '', runDir: '', standalone: false, port: 7788, scope: [], printConfig: '' };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--permission' && argv[i + 1]) out.permission = argv[++i];
+    else if (a === '--allow-content') out.allowContent = true;
+    else if (a === '--hub-url' && argv[i + 1]) out.hubUrl = argv[++i];
+    else if (a === '--run-dir' && argv[i + 1]) out.runDir = argv[++i];
+    else if (a === '--standalone') out.standalone = true;
+    else if (a === '--port' && argv[i + 1]) out.port = Number(argv[++i]) || 7788;
+    else if (a === '--scope' && argv[i + 1]) out.scope = String(argv[++i]).split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--print-config') out.printConfig = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : 'opencode';
+  }
+  return out;
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  const opts = parseCliArgs(process.argv.slice(2));
+  if (opts.printConfig) {
+    process.stdout.write(printClientConfig(opts.printConfig) + '\n');
+    process.exit(0);
+  }
+  (async () => {
+    let standaloneBridge = null;
+    if (opts.standalone) {
+      standaloneBridge = await startStandaloneBridge({ port: opts.port, scopeHosts: opts.scope, mode: opts.permission });
+      process.stderr.write(`[oub-browser-mcp] standalone bridge on 127.0.0.1:${standaloneBridge.port} (instance=${standaloneBridge.instanceId})\n`);
+    }
+    const engine = createMcpEngine({
+      hubUrl: opts.hubUrl,
+      runDir: opts.runDir,
+      permission: opts.permission,
+      allowContent: opts.allowContent,
+      standaloneBridge,
+    });
+    attachStdio(engine);
+  })().catch((e) => {
+    process.stderr.write(`[oub-browser-mcp] startup failed: ${String((e && e.message) || e)}\n`);
+    process.exit(1);
+  });
+}

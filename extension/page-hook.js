@@ -126,28 +126,50 @@
       return null;
     }
   }
-  function emitTraffic(method, rawUrl, reqBody, status, respKeys, respBody) {
+  function captureLineage() {
+    try {
+      const raw = String((new Error()).stack || '');
+      const lines = raw.split('\n').slice(1);
+      const out = [];
+      for (const ln of lines) {
+        const t = ln.trim();
+        if (!t || t.includes('page-hook.js') || t.includes('chrome-extension://') || t.includes('captureLineage')) continue;
+        out.push(t.slice(0, 140));
+        if (out.length >= 5) break;
+      }
+      return out;
+    } catch { return []; }
+  }
+
+  function emitTraffic(method, rawUrl, reqBody, status, respKeys, respBody, lineage, durationMs) {
     try {
       const u = new URL(String(rawUrl || ''), location.href);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
       const meta = summarizeJsonBody(reqBody) || { bodyKeys: [], graphqlOp: '', graphqlKind: '', varKeys: [] };
       const qKeys = [...new Set([...u.searchParams.keys()])].slice(0, 15);
       const dedup = `${method.toUpperCase()}|${u.hostname}|${u.pathname}|${meta.graphqlOp}|${meta.bodyKeys.join(',')}|${status}`;
-      if (seenTraffic.has(dedup) || seenTraffic.size > 400) return;
-      seenTraffic.add(dedup);
-      emit('traffic', {
+      const frames = Array.isArray(lineage) ? lineage.slice(0, 5) : [];
+      const dur = Number.isFinite(durationMs) && durationMs >= 0 ? Math.round(durationMs) : 0;
+      const payload = {
         method: String(method || 'GET').toUpperCase(),
         host: u.hostname,
         path: u.pathname,
         queryKeys: qKeys,
         status: Number(status) || 0,
+        durationMs: dur,
         graphqlOp: meta.graphqlOp,
         graphqlKind: meta.graphqlKind,
         bodyKeys: meta.bodyKeys,
         varKeys: meta.varKeys,
         respKeys: Array.isArray(respKeys) ? respKeys.slice(0, 20) : [],
+        lineage: frames,
         respBody: typeof respBody === 'string' ? respBody.replace(/\s+/g, ' ').slice(0, 1500) : '',
-      });
+      };
+      // Always stream to local tab ring buffer (for browser_network / browser_lineage).
+      try { window.postMessage({ __OUB_NET_LIVE__: true, payload }, '*'); } catch { /* ignore */ }
+      if (seenTraffic.has(dedup) || seenTraffic.size > 400) return;
+      seenTraffic.add(dedup);
+      emit('traffic', payload);
     } catch { /* ignore */ }
   }
   const UUID_SEG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -221,7 +243,7 @@
   }
 
   // 1. Passive fetch & XHR endpoint discovery + in-memory host-mapped auth header cache
-  // Tracks Authorization per target API host (e.g. linktr.ee -> graph.linktr.ee) so rotating
+  // Tracks Authorization per target API host (e.g. app.target.example -> api.target.example) so rotating
   // or cross-domain Bearer tokens stay fresh automatically without ever logging raw values.
   const lastAuth = { authorization: '', extraHeaders: {}, hostTokens: {} };
   let authNotifyWindowStart = 0;
@@ -292,10 +314,13 @@
         if (url) checkCsrfHint(method, url, flatHdrs);
         const hadAuthHdr = Object.keys(flatHdrs).some((k) => k.toLowerCase() === 'authorization');
         const bodyStr = init && typeof init.body === 'string' ? init.body : '';
+        const lineage = captureLineage();
+        const t0 = performance.now();
         const p = origFetch.apply(this, arguments);
         if (url && p && typeof p.then === 'function') {
           p.then((resp) => {
             try {
+              const dur = performance.now() - t0;
               const st = resp ? resp.status : 0;
               const ct = resp && resp.headers ? (resp.headers.get('content-type') || '') : '';
               if (resp && resp.headers) {
@@ -308,15 +333,15 @@
                     const j = JSON.parse(txt.slice(0, 32768));
                     if (j && typeof j === 'object' && !Array.isArray(j)) rKeys = Object.keys(j).slice(0, 20);
                   } catch { /* ignore */ }
-                  emitTraffic(method, url, bodyStr, st, rKeys, txt);
-                }).catch(() => emitTraffic(method, url, bodyStr, st, []));
+                  emitTraffic(method, url, bodyStr, st, rKeys, txt, lineage, dur);
+                }).catch(() => emitTraffic(method, url, bodyStr, st, [], '', lineage, dur));
               } else if ((ct.includes('text/html') || ct.includes('text/plain')) && typeof resp.clone === 'function') {
                 resp.clone().text().then((txt) => {
                   checkCookieReflection(url, txt, 'fetch');
-                  emitTraffic(method, url, bodyStr, st, []);
-                }).catch(() => emitTraffic(method, url, bodyStr, st, []));
+                  emitTraffic(method, url, bodyStr, st, [], '', lineage, dur);
+                }).catch(() => emitTraffic(method, url, bodyStr, st, [], '', lineage, dur));
               } else {
-                emitTraffic(method, url, bodyStr, st, []);
+                emitTraffic(method, url, bodyStr, st, [], '', lineage, dur);
               }
             } catch { /* ignore */ }
           }).catch(() => {});
@@ -329,7 +354,7 @@
   const origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url) {
     try {
-      this.__oubMeta = { method: method || 'GET', url: String(url || ''), headers: {} };
+      this.__oubMeta = { method: method || 'GET', url: String(url || ''), headers: {}, lineage: captureLineage(), t0: 0 };
       if (url) recordEndpoint(method || 'GET', url, 'xhr');
     } catch { /* ignore */ }
     return origOpen.apply(this, arguments);
@@ -341,10 +366,12 @@
         const m = this.__oubMeta;
         const bodyStr = typeof body === 'string' ? body : '';
         if (m && m.url) {
+          m.t0 = performance.now();
           checkCsrfHint(m.method, m.url, m.headers || {});
           const hadAuth = Object.keys(m.headers || {}).some((k) => k.toLowerCase() === 'authorization');
           this.addEventListener('loadend', () => {
             try {
+              const dur = m.t0 ? (performance.now() - m.t0) : 0;
               const hdrMap = Object.create(null);
               const rawHdrs = typeof this.getAllResponseHeaders === 'function' ? (this.getAllResponseHeaders() || '') : '';
               for (const line of rawHdrs.split(/\r?\n/)) {
@@ -363,7 +390,7 @@
               } else if (canReadText && (ct.includes('text/html') || ct.includes('text/plain')) && typeof this.responseText === 'string') {
                 checkCookieReflection(m.url, this.responseText, 'xhr');
               }
-              emitTraffic(m.method, m.url, bodyStr, this.status, rKeys, canReadText ? this.responseText : '');
+              emitTraffic(m.method, m.url, bodyStr, this.status, rKeys, canReadText ? this.responseText : '', m.lineage || [], dur);
             } catch { /* ignore */ }
           }, { once: true });
         }
@@ -486,5 +513,42 @@
         checkCookieReflection(location.href, document.body.innerHTML, 'dom');
       }
     } catch { /* ignore */ }
+  });
+
+  // 5. Passive console / uncaught error ring stream (zero page alteration)
+  let consoleBurstStart = 0;
+  let consoleBurstCount = 0;
+  function emitConsole(level, args, source = '') {
+    try {
+      const now = Date.now();
+      if (now - consoleBurstStart > 5000) { consoleBurstStart = now; consoleBurstCount = 0; }
+      if (consoleBurstCount >= 40) return;
+      consoleBurstCount++;
+      const parts = [];
+      for (const a of args) {
+        if (typeof a === 'string') parts.push(a);
+        else if (a instanceof Error) parts.push(a.message || String(a));
+        else { try { parts.push(JSON.stringify(a)); } catch { parts.push(String(a)); } }
+      }
+      const text = parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 320);
+      if (!text) return;
+      window.postMessage({ __OUB_CONSOLE__: true, level, text, source: String(source || location.pathname).slice(0, 120), host: location.hostname, ts: now }, '*');
+    } catch { /* ignore */ }
+  }
+  for (const lvl of ['error', 'warn', 'log']) {
+    const orig = console && console[lvl];
+    if (typeof orig === 'function') {
+      console[lvl] = function () {
+        emitConsole(lvl, arguments);
+        return orig.apply(this, arguments);
+      };
+    }
+  }
+  window.addEventListener('error', (ev) => {
+    emitConsole('exception', [ev && ev.message ? ev.message : 'window error'], ev && ev.filename ? `${ev.filename}:${ev.lineno || 0}` : location.pathname);
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    const r = ev && ev.reason;
+    emitConsole('exception', ['unhandledrejection:', r instanceof Error ? r.message : String(r || '')]);
   });
 })();

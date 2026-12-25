@@ -22,16 +22,27 @@ const DEFAULT_CFG = {
   },
   hub: {
     enabled: false,
-    url: 'http://127.0.0.1:7777',
+    url: 'http://127.0.0.1:7788',
     token: '',
+    mode: 'balanced',
+    allowContent: false,
   },
 };
 
-const rateFuse = G.createRateFuse({ windowMs: 10_000, maxWrites: 20, maxNavs: 6 });
+const rateFuse = G.createRateFuse({ windowMs: 10_000, maxWrites: 25, maxNavs: 8 });
 const __cdpTimers = new Map();
 const __activity = [];
 const __aiHistory = []; // in-memory only (cleared on reload / Clear)
+const __netRing = [];   // live in-scope network + JS lineage ring (max 140)
+const __consoleRing = []; // live in-scope console/error ring (max 120)
+const __pendingConfirms = new Map();
 const jarHostTokens = { normal: {}, incognito: {} };
+let __mcpWs = null;
+let __mcpWsReady = false;
+let __mcpWsLatency = null;
+let __mcpWsPing = null;
+let __mcpWsReconnect = null;
+const __extId = 'cookie-' + Math.random().toString(36).slice(2, 10);
 
 // Open full-height Side Panel directly on toolbar icon click.
 function openPanelOnActionClick() {
@@ -506,7 +517,200 @@ async function editActiveCookie(p) {
   return { ok: true, updated: name };
 }
 
-// ---- Fail-closed Active Browser Drive (for manual controls & BYO-AI) ----
+function broadcastUi(msg) {
+  try { chrome.runtime.sendMessage(msg); } catch { /* side panel closed */ }
+}
+
+function requestConfirm(op, summary, host) {
+  const id = 'cfm-' + Math.random().toString(36).slice(2, 10);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      __pendingConfirms.delete(id);
+      broadcastUi({ type: 'oub-confirm-cleared', id });
+      resolve(false);
+    }, 45_000);
+    const rec = { id, op: String(op || ''), summary: G.redactSecrets(String(summary || ''), 160), host: String(host || '').slice(0, 80), at: Date.now(), resolve, timer };
+    __pendingConfirms.set(id, rec);
+    broadcastUi({ type: 'oub-confirm-request', confirm: { id: rec.id, op: rec.op, summary: rec.summary, host: rec.host, at: rec.at } });
+  });
+}
+
+function resolveConfirm(id, allow) {
+  const rec = __pendingConfirms.get(String(id || ''));
+  if (!rec) return false;
+  clearTimeout(rec.timer);
+  __pendingConfirms.delete(rec.id);
+  broadcastUi({ type: 'oub-confirm-cleared', id: rec.id });
+  rec.resolve(Boolean(allow));
+  return true;
+}
+
+async function resolveTargetTab(p) {
+  const q = p && typeof p === 'object' ? p : {};
+  if (q.tabId !== undefined && Number.isInteger(Number(q.tabId)) && Number(q.tabId) > 0) {
+    try {
+      const t = await chrome.tabs.get(Number(q.tabId));
+      if (t && t.url && /^https?:\/\//i.test(t.url)) return t;
+    } catch { return null; }
+  }
+  const slot = typeof q.slot === 'string' ? q.slot.trim().toUpperCase() : '';
+  if (slot === 'A' || slot === 'B') {
+    const wantIncog = slot === 'B';
+    try {
+      const all = await chrome.tabs.query({});
+      const list = all.filter((t) => t && t.url && /^https?:\/\//i.test(t.url) && Boolean(t.incognito) === wantIncog);
+      if (list.length) return list.find((t) => t.active) || list[0];
+    } catch { /* fallback */ }
+  }
+  return await getActiveTab();
+}
+
+async function captureShot(tab, opts = {}) {
+  const fmt = opts.format === 'png' ? 'png' : 'jpeg';
+  const quality = fmt === 'jpeg' ? Math.max(40, Math.min(95, Number(opts.quality) || 82)) : undefined;
+  let som = null;
+  if (opts.annotate) {
+    try { som = await chrome.tabs.sendMessage(tab.id, { type: 'oub-som-show', limit: opts.limit || 90 }); } catch { som = null; }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  try {
+    const capOpts = fmt === 'jpeg' ? { format: 'jpeg', quality } : { format: 'png' };
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, capOpts);
+    return {
+      ok: true,
+      op: 'screenshot',
+      format: fmt,
+      mimeType: fmt === 'jpeg' ? 'image/jpeg' : 'image/png',
+      annotated: Boolean(opts.annotate),
+      marks: som && Array.isArray(som.items) ? som.items.length : 0,
+      dataUrl: String(dataUrl || ''),
+    };
+  } finally {
+    if (opts.annotate) {
+      try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-som-hide' }); } catch { /* ignore */ }
+    }
+  }
+}
+
+function queryNet(p, tabId) {
+  const hostF = typeof p.host === 'string' ? p.host.trim().toLowerCase() : '';
+  const methodF = typeof p.method === 'string' ? p.method.trim().toUpperCase() : '';
+  const pathF = typeof p.pathContains === 'string' ? p.pathContains.trim().toLowerCase() : '';
+  const statusF = Number.isInteger(Number(p.status)) && Number(p.status) > 0 ? Number(p.status) : null;
+  const limit = Math.max(1, Math.min(80, Number(p.limit) || 30));
+  const offset = Math.max(0, Number(p.offset) || 0);
+  const allowContent = Boolean(p.allowContent);
+  const rows = [];
+  for (let i = __netRing.length - 1; i >= 0; i--) {
+    const e = __netRing[i];
+    if (tabId && e.tabId && e.tabId !== tabId && !p.allTabs) continue;
+    if (hostF && e.host !== hostF && !e.host.endsWith('.' + hostF)) continue;
+    if (methodF && e.method !== methodF) continue;
+    if (pathF && !String(e.path || '').toLowerCase().includes(pathF)) continue;
+    if (statusF !== null && e.status !== statusF) continue;
+    if (p.graphqlOnly && !e.graphqlOp) continue;
+    rows.push(allowContent ? e : { ...e, respBody: e.respBody ? { omitted: 'content', bytes: e.respBody.length } : undefined });
+  }
+  const page = rows.slice(offset, offset + limit);
+  return { ok: true, total: rows.length, offset, limit, nextOffset: offset + page.length < rows.length ? offset + page.length : null, allowContent, entries: page };
+}
+
+function queryConsole(p, tabId) {
+  const levelF = typeof p.level === 'string' ? p.level.trim().toLowerCase() : '';
+  const limit = Math.max(1, Math.min(80, Number(p.limit) || 30));
+  const out = [];
+  for (let i = __consoleRing.length - 1; i >= 0 && out.length < limit; i--) {
+    const e = __consoleRing[i];
+    if (tabId && e.tabId && e.tabId !== tabId && !p.allTabs) continue;
+    if (levelF && e.level !== levelF) continue;
+    out.push(e);
+  }
+  return { ok: true, count: out.length, entries: out };
+}
+
+// ---- Live loopback /ext-ws MCP bridge client (standalone 127.0.0.1:7788 or OUB Hub 127.0.0.1:7777) ----
+function disconnectMcpWs() {
+  if (__mcpWsReconnect) { clearTimeout(__mcpWsReconnect); __mcpWsReconnect = null; }
+  if (__mcpWsPing) { clearInterval(__mcpWsPing); __mcpWsPing = null; }
+  if (__mcpWs) { try { __mcpWs.close(); } catch { /* ignore */ } __mcpWs = null; }
+  __mcpWsReady = false;
+  __mcpWsLatency = null;
+  broadcastUi({ type: 'oub-mcp-state', ws: false, latencyMs: null });
+}
+
+async function connectMcpWs() {
+  const cfg = await getCfg();
+  if (!cfg.hub || !cfg.hub.enabled || !cfg.hub.token) { disconnectMcpWs(); return; }
+  const base = String(cfg.hub.url || '').trim().replace(/\/+$/, '');
+  if (!G.isSafeLocalHubUrl(base)) { disconnectMcpWs(); return; }
+  if (__mcpWs && (__mcpWs.readyState === WebSocket.OPEN || __mcpWs.readyState === WebSocket.CONNECTING)) return;
+  let ws;
+  try { ws = new WebSocket(base.replace(/^http:/i, 'ws:') + '/ext-ws'); } catch { return; }
+  __mcpWs = ws;
+  ws.addEventListener('open', async () => {
+    const c = await getCfg();
+    const tb = await getActiveTab();
+    let host = '';
+    if (tb && tb.url && /^https?:\/\//i.test(tb.url)) { try { host = new URL(tb.url).hostname; } catch { /* ignore */ } }
+    ws.send(JSON.stringify({ t: 'ext-auth', token: c.hub.token, id: __extId, account: c.activeAccount || 'A', host, paused: Boolean(c.paused) }));
+  });
+  ws.addEventListener('message', async (ev) => {
+    let msg;
+    try { msg = JSON.parse(String(ev.data || '')); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.t === 'ext-hello' || msg.t === 'ext-state') {
+      __mcpWsReady = true;
+      if (msg.mcpPolicy && msg.mcpPolicy.mode) {
+        const c = await getCfg();
+        await chrome.storage.local.set({ hub: { ...c.hub, mode: msg.mcpPolicy.mode, allowContent: Boolean(msg.mcpPolicy.allowContent) } });
+      }
+      broadcastUi({ type: 'oub-mcp-state', ws: true, latencyMs: __mcpWsLatency });
+      if (!__mcpWsPing) {
+        __mcpWsPing = setInterval(() => {
+          if (__mcpWs && __mcpWs.readyState === WebSocket.OPEN) {
+            try { __mcpWs.send(JSON.stringify({ t: 'ext-ping', ts: Date.now() })); } catch { /* ignore */ }
+          }
+        }, 18_000);
+      }
+      return;
+    }
+    if (msg.t === 'ext-pong') {
+      if (typeof msg.ts === 'number') __mcpWsLatency = Math.max(0, Date.now() - msg.ts);
+      broadcastUi({ type: 'oub-mcp-state', ws: true, latencyMs: __mcpWsLatency });
+      return;
+    }
+    if (msg.t === 'ext-policy' && msg.mcpPolicy) {
+      const c = await getCfg();
+      await chrome.storage.local.set({ hub: { ...c.hub, mode: msg.mcpPolicy.mode || c.hub.mode, allowContent: Boolean(msg.mcpPolicy.allowContent) } });
+      broadcastUi({ type: 'oub-mcp-state', ws: __mcpWsReady, latencyMs: __mcpWsLatency, mode: msg.mcpPolicy.mode, allowContent: Boolean(msg.mcpPolicy.allowContent) });
+      return;
+    }
+    if (msg.t === 'ext-action' && msg.id && msg.action) {
+      const t0 = Date.now();
+      let res = { ok: false, error: 'unknown action' };
+      try {
+        if (msg.action === 'drive') res = await driveAction(msg.params || {}, 'mcp');
+        else if (msg.action === 'save') res = await saveSlot(msg.params && msg.params.account);
+        else if (msg.action === 'switch') res = await switchSlot(msg.params && msg.params.account);
+        else if (msg.action === 'logout') res = await logoutActiveTab();
+      } catch (e) { res = { ok: false, error: G.redactSecrets(String((e && e.message) || e), 240) }; }
+      try { ws.send(JSON.stringify({ t: 'ext-action-result', id: msg.id, result: res, elapsedMs: Date.now() - t0 })); } catch { /* ignore */ }
+    }
+  });
+  const onDrop = () => {
+    if (__mcpWs === ws) { __mcpWs = null; __mcpWsReady = false; }
+    if (__mcpWsPing) { clearInterval(__mcpWsPing); __mcpWsPing = null; }
+    broadcastUi({ type: 'oub-mcp-state', ws: false, latencyMs: null });
+    if (!__mcpWsReconnect) {
+      __mcpWsReconnect = setTimeout(() => { __mcpWsReconnect = null; connectMcpWs().catch(() => {}); }, 3000);
+    }
+  };
+  ws.addEventListener('close', onDrop);
+  ws.addEventListener('error', () => { try { ws.close(); } catch { /* ignore */ } });
+}
+connectMcpWs().catch(() => {});
+
+// ---- Fail-closed Active Browser Drive (for manual controls, MCP, & BYO-AI) ----
 async function driveAction(p, source = 'manual') {
   const cfg = await getCfg();
   if (cfg.paused) {
@@ -514,15 +718,25 @@ async function driveAction(p, source = 'manual') {
     logActivity(source, err, false);
     return { ok: false, error: err };
   }
-  const tab = await getActiveTab();
-  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'No active http(s) tab' };
-  const u = new URL(tab.url);
-  const op = String((p && p.op) || 'snapshot');
+  const q = p && typeof p === 'object' ? p : {};
+  const op = String(q.op || 'snapshot').trim().toLowerCase();
 
   if (source === 'ai' && op === 'js' && !cfg.ai.allowAiJs) {
     const err = 'AI run_js is disabled by default (enable in AI settings if needed)';
     logActivity('ai', err, false);
     return { ok: false, error: err };
+  }
+
+  const READ_SET = new Set(['observe', 'snapshot', 'read', 'screenshot', 'text', 'hud', 'mail', 'tabs-list', 'network', 'lineage', 'console', 'sources', 'jwt', 'wait', 'scroll']);
+  const HIGH_RISK = new Set(['js', 'trusted-click', 'trusted-type']);
+  const mode = (cfg.hub && cfg.hub.mode) || 'balanced';
+  if (source === 'mcp' && !READ_SET.has(op)) {
+    if (mode === 'read-only') return { ok: false, code: 'PERMISSION_DENIED', error: 'MCP mode is read-only' };
+    const needConfirm = Boolean(q.requireConfirm) || mode === 'ask' || (mode === 'balanced' && HIGH_RISK.has(op));
+    if (needConfirm) {
+      const ok = await requestConfirm(op, `${op}${q.id ? ' ' + q.id : ''}${q.url ? ' ' + q.url : ''}`, '');
+      if (!ok) return { ok: false, error: 'Operator denied confirmation for ' + op };
+    }
   }
 
   const fuseErr = rateFuse.check(op);
@@ -531,8 +745,47 @@ async function driveAction(p, source = 'manual') {
     return { ok: false, error: fuseErr };
   }
 
+  if (op === 'tabs-list') {
+    const all = await chrome.tabs.query({});
+    const tabs = all.filter((t) => t && t.url && /^https?:\/\//i.test(t.url)).map((t) => {
+      let host = '';
+      try { host = new URL(t.url).hostname; } catch { host = ''; }
+      return { id: t.id, slot: t.incognito ? 'B' : 'A', active: Boolean(t.active), title: String(t.title || '').slice(0, 120), url: String(t.url).slice(0, 400), host, inScope: G.isHostInScope(host, cfg.scopeHosts), protected: G.isProtectedHost(host) };
+    });
+    return { ok: true, op, count: tabs.length, tabs };
+  }
+  if (op === 'tab-new') {
+    const nav = G.validateNavUrl(q.url);
+    if (!nav.ok) return { ok: false, error: nav.error };
+    if (!G.isHostInScope(nav.host, cfg.scopeHosts)) return { ok: false, error: G.scopeGuardError(nav.host, cfg.scopeHosts) };
+    const created = await chrome.tabs.create({ url: nav.url, active: q.active !== false });
+    return { ok: true, op, tabId: created.id, url: nav.url };
+  }
+  if (op === 'tab-select') {
+    const tid = Number(q.tabId);
+    const t = Number.isInteger(tid) ? await chrome.tabs.get(tid).catch(() => null) : null;
+    if (!t || !t.url || !/^https?:\/\//i.test(t.url)) return { ok: false, error: 'tab not found' };
+    const h = new URL(t.url).hostname;
+    if (!G.isHostInScope(h, cfg.scopeHosts)) return { ok: false, error: G.scopeGuardError(h, cfg.scopeHosts) };
+    await chrome.tabs.update(tid, { active: true });
+    return { ok: true, op, tabId: tid, url: t.url };
+  }
+  if (op === 'tab-close') {
+    const tid = Number(q.tabId);
+    const t = Number.isInteger(tid) ? await chrome.tabs.get(tid).catch(() => null) : null;
+    if (!t || !t.url || !/^https?:\/\//i.test(t.url)) return { ok: false, error: 'tab not found' };
+    const h = new URL(t.url).hostname;
+    if (!G.isHostInScope(h, cfg.scopeHosts)) return { ok: false, error: G.scopeGuardError(h, cfg.scopeHosts) };
+    await chrome.tabs.remove(tid);
+    return { ok: true, op, closedTabId: tid };
+  }
+
+  const tab = await resolveTargetTab(q);
+  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'No active http(s) tab' };
+  const u = new URL(tab.url);
+
   if (op === 'navigate') {
-    const nav = G.validateNavUrl(p.url);
+    const nav = G.validateNavUrl(q.url);
     if (!nav.ok) { logActivity(source, nav.error, false); return { ok: false, error: nav.error }; }
     if (!G.isHostInScope(nav.host, cfg.scopeHosts)) {
       const err = G.scopeGuardError(nav.host, cfg.scopeHosts);
@@ -540,10 +793,10 @@ async function driveAction(p, source = 'manual') {
       return { ok: false, error: err };
     }
     try {
-      const r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-act', op: 'navigate', url: nav.url });
+      await chrome.tabs.update(tab.id, { url: nav.url });
       logActivity(source, `navigate ${nav.url}`, true);
-      return r || { ok: true, op: 'navigate' };
-    } catch { return { ok: false, error: 'Could not reach content script' }; }
+      return { ok: true, op: 'navigate', tabId: tab.id, url: nav.url };
+    } catch { return { ok: false, error: 'Could not navigate tab' }; }
   }
 
   if (!G.isHostInScope(u.hostname, cfg.scopeHosts)) {
@@ -554,17 +807,60 @@ async function driveAction(p, source = 'manual') {
 
   let r;
   try {
-    if (op === 'snapshot' || op === 'read') r = await chrome.tabs.sendMessage(tab.id, { type: op === 'read' ? 'oub-read' : 'oub-snapshot' });
-    else if (op === 'screenshot') r = { ok: true, op: 'screenshot', dataUrl: await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }) };
-    else if (op === 'js') r = await cdpEvaluate(tab.id, String(p.code || ''));
-    else if (op === 'trusted-click') r = await cdpTrustedClick(tab.id, Number(p.x) || 0, Number(p.y) || 0);
-    else if (op === 'trusted-type') r = await cdpTypeText(tab.id, p.value);
-    else if (op === 'hud') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-hud', show: p.show !== false, text: p.text || 'active', ms: p.ms });
-    else r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-act', op, id: p.id || '', selector: p.selector || '', value: p.value, key: p.key, deltaY: p.deltaY, to: p.to || '' });
+    if (op === 'observe') {
+      const snap = await chrome.tabs.sendMessage(tab.id, { type: 'oub-snapshot', limit: q.limit || 120, viewportOnly: Boolean(q.viewportOnly), filter: q.filter || '' });
+      const rd = await chrome.tabs.sendMessage(tab.id, { type: 'oub-read' }).catch(() => null);
+      const net = queryNet({ limit: 8, allowContent: Boolean(q.allowContent && cfg.hub.allowContent) }, tab.id);
+      const con = queryConsole({ limit: 6 }, tab.id);
+      r = {
+        ok: true, op: 'observe', tabId: tab.id, slot: tab.incognito ? 'B' : 'A',
+        url: (snap && snap.url) || tab.url, title: (snap && snap.title) || tab.title || '',
+        viewport: snap && snap.viewport ? snap.viewport : null,
+        headings: rd && Array.isArray(rd.headings) ? rd.headings.slice(0, 12) : [],
+        textSummary: rd && typeof rd.text === 'string' ? rd.text.slice(0, 800) : '',
+        elementCount: snap ? (snap.count | 0) : 0, items: (snap && snap.items) || [],
+        recentNetwork: net.entries, recentConsole: con.entries,
+      };
+      if (q.includeScreenshot) {
+        const shot = await captureShot(tab, { format: 'jpeg', quality: 78, annotate: Boolean(q.annotate) });
+        if (shot && shot.ok) { r.screenshot = shot.dataUrl; r.screenshotMime = shot.mimeType; r.annotated = shot.annotated; }
+      }
+    }
+    else if (op === 'snapshot') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-snapshot', limit: q.limit || 140, viewportOnly: Boolean(q.viewportOnly), filter: q.filter || '' });
+    else if (op === 'read') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-read' });
+    else if (op === 'screenshot') r = await captureShot(tab, { format: q.format, quality: q.quality, annotate: Boolean(q.annotate), limit: q.limit });
+    else if (op === 'sources') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-sources' });
+    else if (op === 'wait') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-wait', selector: q.selector, goneSelector: q.goneSelector, text: q.text, urlContains: q.urlContains, idleMs: q.idleMs, timeoutMs: q.timeoutMs });
+    else if (op === 'network') r = queryNet({ ...q, allowContent: Boolean(q.allowContent && cfg.hub.allowContent) }, tab.id);
+    else if (op === 'lineage') {
+      const nr = queryNet({ ...q, limit: q.limit || 25 }, tab.id);
+      r = { ok: true, op: 'lineage', total: nr.total, entries: nr.entries.map((e) => ({ ts: e.ts, method: e.method, host: e.host, path: e.path, status: e.status, graphqlOp: e.graphqlOp || '', durationMs: e.durationMs || 0, lineage: e.lineage || [] })) };
+    }
+    else if (op === 'console') r = queryConsole(q, tab.id);
+    else if (op === 'jwt') r = await inspectActiveJwts();
+    else if (op === 'mail') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-mail' });
+    else if (op === 'batch') {
+      const steps = Array.isArray(q.steps) ? q.steps : [];
+      if (!steps.length || steps.length > 15) return { ok: false, error: 'batch requires 1..15 steps' };
+      for (const st of steps) {
+        const sop = String((st && st.op) || '').toLowerCase();
+        if (sop === 'js' || sop === 'trusted-click' || sop === 'trusted-type') return { ok: false, error: `${sop} not allowed inside batch` };
+        if (sop === 'navigate') {
+          const nv = G.validateNavUrl(st.url);
+          if (!nv.ok || !G.isHostInScope(nv.host, cfg.scopeHosts)) return { ok: false, error: nv.ok ? G.scopeGuardError(nv.host, cfg.scopeHosts) : nv.error };
+        }
+      }
+      r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-batch', steps, settleMs: q.settleMs });
+    }
+    else if (op === 'js') r = await cdpEvaluate(tab.id, String(q.code || ''));
+    else if (op === 'trusted-click') r = await cdpTrustedClick(tab.id, Number(q.x) || 0, Number(q.y) || 0);
+    else if (op === 'trusted-type') r = await cdpTypeText(tab.id, q.value);
+    else if (op === 'hud') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-hud', show: q.show !== false, text: q.text || 'active', ms: q.ms });
+    else r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-act', op, id: q.id || '', selector: q.selector || '', label: q.label || '', value: q.value, key: q.key, deltaY: q.deltaY, to: q.to || '' });
   } catch (e) {
     r = { ok: false, error: String((e && e.message) || e) };
   }
-  logActivity(source, `${op}${p.id ? ' ' + p.id : ''}${r && !r.ok ? ' -- ' + r.error : ''}`, !!(r && r.ok));
+  logActivity(source, `${op}${q.id ? ' ' + q.id : ''}${r && !r.ok ? ' -- ' + r.error : ''}`, !!(r && r.ok));
   return r || { ok: false, error: 'No response from tab' };
 }
 
@@ -706,6 +1002,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         scopeHosts: cfg.scopeHosts,
         vault: vaultSummary,
         findingsCount: cfg.findings.length,
+        mcp: {
+          enabled: Boolean(cfg.hub && cfg.hub.enabled),
+          url: (cfg.hub && cfg.hub.url) || 'http://127.0.0.1:7788',
+          hasToken: Boolean(cfg.hub && cfg.hub.token),
+          mode: (cfg.hub && cfg.hub.mode) || 'balanced',
+          allowContent: Boolean(cfg.hub && cfg.hub.allowContent),
+          ws: __mcpWsReady,
+          latencyMs: __mcpWsLatency,
+        },
+        network: __netRing.slice(-50).reverse().map((e) => ({ ...e, respBody: undefined })),
+        console: __consoleRing.slice(-50).reverse(),
+        pendingConfirms: [...__pendingConfirms.values()].map((c) => ({ id: c.id, op: c.op, summary: c.summary, host: c.host, at: c.at })),
         ai: {
           preset: cfg.ai.preset,
           baseUrl: cfg.ai.baseUrl,
@@ -715,6 +1023,92 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           persona: cfg.ai.persona,
         },
       };
+    });
+  }
+
+  if (msg.type === 'oub-save-mcp') {
+    return wrap(async () => {
+      const cfg = await getCfg();
+      const url = String(msg.url || cfg.hub.url || 'http://127.0.0.1:7788').trim().replace(/\/+$/, '');
+      if (msg.enabled && !G.isSafeLocalHubUrl(url)) return { ok: false, error: 'MCP bridge URL must be loopback http://127.0.0.1:<port>' };
+      const mode = ['read-only', 'ask', 'balanced', 'auto'].includes(msg.mode) ? msg.mode : (cfg.hub.mode || 'balanced');
+      const nextHub = {
+        enabled: msg.enabled !== undefined ? Boolean(msg.enabled) : Boolean(cfg.hub.enabled),
+        url,
+        token: msg.token !== undefined && msg.token !== '' ? String(msg.token).trim() : (cfg.hub.token || ''),
+        mode,
+        allowContent: msg.allowContent !== undefined ? Boolean(msg.allowContent) : Boolean(cfg.hub.allowContent),
+      };
+      await chrome.storage.local.set({ hub: nextHub });
+      if (__mcpWs && __mcpWs.readyState === WebSocket.OPEN) {
+        try { __mcpWs.send(JSON.stringify({ t: 'ext-policy', mode: nextHub.mode, allowContent: nextHub.allowContent })); } catch { /* ignore */ }
+      }
+      if (nextHub.enabled && nextHub.token) connectMcpWs().catch(() => {});
+      else disconnectMcpWs();
+      return { ok: true, mode: nextHub.mode, allowContent: nextHub.allowContent, ws: __mcpWsReady };
+    });
+  }
+
+  if (msg.type === 'oub-confirm-reply') {
+    sendResponse({ ok: resolveConfirm(msg.id, Boolean(msg.allow)) });
+    return false;
+  }
+
+  if (msg.type === 'oub-net-live') {
+    return wrap(async () => {
+      const cfg = await getCfg();
+      const p = msg.payload || {};
+      const host = String(p.host || msg.host || '').toLowerCase();
+      if (!host || !G.isHostInScope(host, cfg.scopeHosts)) return { ok: false };
+      const entry = {
+        ts: Date.now(),
+        tabId: sender && sender.tab ? sender.tab.id : 0,
+        method: String(p.method || 'GET').slice(0, 12),
+        host: host.slice(0, 100),
+        path: String(p.path || '/').slice(0, 240),
+        status: Number(p.status) || 0,
+        durationMs: Number(p.durationMs) || 0,
+        graphqlOp: String(p.graphqlOp || '').slice(0, 80),
+        bodyKeys: Array.isArray(p.bodyKeys) ? p.bodyKeys.slice(0, 20) : [],
+        respKeys: Array.isArray(p.respKeys) ? p.respKeys.slice(0, 20) : [],
+        lineage: Array.isArray(p.lineage) ? p.lineage.slice(0, 5) : [],
+        respBody: typeof p.respBody === 'string' ? p.respBody.slice(0, 1500) : '',
+      };
+      __netRing.push(entry);
+      if (__netRing.length > 140) __netRing.shift();
+      broadcastUi({ type: 'oub-net-update', entry: { ...entry, respBody: undefined } });
+      return { ok: true };
+    });
+  }
+
+  if (msg.type === 'oub-console-live') {
+    return wrap(async () => {
+      const cfg = await getCfg();
+      const host = String(msg.host || '').toLowerCase();
+      if (!host || !G.isHostInScope(host, cfg.scopeHosts)) return { ok: false };
+      const entry = {
+        ts: Number(msg.ts) || Date.now(),
+        tabId: sender && sender.tab ? sender.tab.id : 0,
+        host: host.slice(0, 100),
+        level: String(msg.level || 'log').slice(0, 16),
+        text: G.redactSecrets(String(msg.text || ''), 320),
+        source: String(msg.source || '').slice(0, 120),
+      };
+      __consoleRing.push(entry);
+      if (__consoleRing.length > 120) __consoleRing.shift();
+      broadcastUi({ type: 'oub-console-update', entry });
+      return { ok: true };
+    });
+  }
+
+  if (msg.type === 'oub-auth-rotated') {
+    return wrap(async () => {
+      const cfg = await getCfg();
+      const host = String(msg.apiHost || msg.pageHost || '').toLowerCase();
+      if (!host || !G.isHostInScope(host, cfg.scopeHosts)) return { ok: false };
+      const jarKey = sender && sender.tab && sender.tab.incognito ? 'incognito' : 'normal';
+      jarHostTokens[jarKey][host] = String(msg.authorization || '').slice(0, 8192);
+      return { ok: true };
     });
   }
 
@@ -822,16 +1216,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const text = String(msg.text || '').trim().slice(0, 3000);
       if (!text) return { ok: false, error: 'empty' };
       // Direct slash or drive commands run locally without spending AI tokens.
-      const m = text.match(/^\/?(snapshot|read|shot|screenshot|click|type|goto|navigate|js|text|hud)\b\s*([\s\S]*)$/i);
+      const m = text.match(/^\/?(observe|snapshot|read|shot|screenshot|som|click|type|fill|goto|navigate|js|text|hud|wait|sources|network|lineage|console)\b\s*([\s\S]*)$/i);
       if (m) {
-        const opMap = { shot: 'screenshot', screenshot: 'screenshot', goto: 'navigate' };
-        const op = opMap[m[1].toLowerCase()] || m[1].toLowerCase();
+        const opMap = { shot: 'screenshot', screenshot: 'screenshot', som: 'screenshot', goto: 'navigate' };
+        const raw = m[1].toLowerCase();
+        const op = opMap[raw] || raw;
         const arg = String(m[2] || '').trim();
         const p = { op };
+        if (raw === 'som') p.annotate = true;
         if (op === 'click' || op === 'text') p.id = arg;
-        else if (op === 'type') { const parts = arg.split(/\s+/); p.id = parts.shift() || ''; p.value = parts.join(' '); }
+        else if (op === 'type' || op === 'fill') { const parts = arg.split(/\s+/); p.id = parts.shift() || ''; p.value = parts.join(' '); }
         else if (op === 'navigate') p.url = arg;
         else if (op === 'js') p.code = arg;
+        else if (op === 'wait') p.text = arg;
         return driveAction(p, 'manual');
       }
       return runAiChat(text);
@@ -848,14 +1245,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.kind === 'auth-header' && msg.value) {
         const jarKey = sender && sender.tab && sender.tab.incognito ? 'incognito' : 'normal';
         jarHostTokens[jarKey][host] = String(msg.value);
-      } else if (msg.kind === 'cookie-finding' || msg.kind === 'sink') {
+      } else if (msg.kind === 'cookie-finding' || msg.kind === 'sink' || msg.kind === 'cookie-sink' || msg.kind === 'cookie-reflect' || msg.kind === 'cache-auth' || msg.kind === 'csrf-hint') {
+        const pay = msg.payload || msg;
+        const sev = msg.kind === 'cookie-sink' || msg.kind === 'cookie-reflect' || msg.kind === 'cache-auth' ? 'high' : (msg.severity || 'medium');
         await recordFinding(cfg, {
-          severity: msg.severity || 'medium',
+          severity: sev,
           kind: msg.subkind || msg.kind,
           host,
-          path: msg.path || '/',
-          cookieName: msg.cookieName || '',
-          detail: msg.detail || msg.snippet || 'Passive observation',
+          path: pay.path || '/',
+          cookieName: pay.cookieName || '',
+          detail: pay.detail || pay.sink || pay.snippet || pay.cacheStatus || 'Passive observation',
         });
       }
       return { ok: true };

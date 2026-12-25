@@ -117,4 +117,36 @@ test('Static audit: zero auto-config.json, zero PII, pure ASCII, zero innerHTML/
       execFileSync(process.execPath, ['--check', full], { stdio: 'pipe' });
     }
   }
+
+  // Zero-gradient Comic-Ink discipline on CSS and static showcase
+  const spCss = fs.readFileSync(path.join(EXT_DIR, 'sidepanel.css'), 'utf8');
+  assert.equal(/[^\x00-\x7F]/.test(spCss), false, 'non-ASCII in sidepanel.css');
+  assert.equal(/(?:linear|radial|conic)-gradient\s*\(/i.test(spCss), false, 'sidepanel.css must stay gradient-free');
+  const idxHtml = fs.readFileSync(path.join(__dirname, '..', 'docs', 'index.html'), 'utf8');
+  assert.equal(/[^\x00-\x7F]/.test(idxHtml), false, 'non-ASCII in docs/index.html');
+  assert.equal(/(?:linear|radial|conic)-gradient\s*\(/i.test(idxHtml), false, 'docs/index.html must stay gradient-free');
+});
+
+test('Standalone MCP server enforces read-only ceiling, 128 KiB cap, and starts loopback bridge cleanly', async () => {
+  const mcpMod = await import('../mcp/browser-mcp.js');
+  assert.equal(mcpMod.TOOL_DEFS.length, 16);
+  const ro = mcpMod.createMcpEngine({ hubUrl: 'http://127.0.0.1:7788', token: 'test-token-1234567890abcdef', permission: 'read-only' });
+  const denied = await ro.callTool('browser_act', { op: 'click', id: 'o1' });
+  assert.equal(denied.isError, true);
+  assert.equal(JSON.parse(denied.content[0].text).code, 'PERMISSION_DENIED');
+
+  const huge = { ok: true, entries: Array.from({ length: 1200 }, (_, i) => ({ path: '/api/' + i + '/' + 'x'.repeat(180) })) };
+  const capped = mcpMod.capJsonPayload(huge, mcpMod.MAX_RESULT_BYTES);
+  assert.ok(Buffer.byteLength(capped, 'utf8') <= mcpMod.MAX_RESULT_BYTES);
+  assert.equal(JSON.parse(capped).truncated, true);
+
+  const bridge = await mcpMod.startStandaloneBridge({ port: 0, scopeHosts: ['app.acme.example'], mode: 'balanced' });
+  try {
+    const eng = mcpMod.createMcpEngine({ standaloneBridge: bridge, permission: 'auto' });
+    const st = await eng.callTool('browser_status', {});
+    assert.equal(st.isError, false);
+    assert.equal(JSON.parse(st.content[0].text).activeTarget, 'standalone');
+  } finally {
+    await bridge.close();
+  }
 });

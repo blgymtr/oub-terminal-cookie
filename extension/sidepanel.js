@@ -72,10 +72,103 @@
       return;
     }
     if (typeof data.dataUrl === 'string' && data.dataUrl.indexOf('data:image') === 0) {
-      out.textContent = 'Screenshot captured (' + data.dataUrl.length + ' bytes)';
+      const img = $('shotPreview');
+      if (img) { img.src = data.dataUrl; img.classList.add('show'); }
+      out.textContent = 'Screenshot captured (' + data.dataUrl.length + ' chars)' + (data.annotated ? ' | SoM ' + (data.marks | 0) + ' marks' : '');
       return;
     }
+    const img = $('shotPreview');
+    if (img) {
+      if (data && typeof data.screenshot === 'string' && data.screenshot.indexOf('data:image') === 0) {
+        img.src = data.screenshot;
+        img.classList.add('show');
+      } else {
+        img.classList.remove('show');
+      }
+    }
     out.textContent = JSON.stringify(data, null, 2).slice(0, 12000);
+  }
+
+  let inspSub = 'net';
+  let liveNet = [];
+  let liveCon = [];
+  let liveSrc = [];
+  let pendingConfirms = [];
+  let activeConfirmId = null;
+
+  function renderConfirms() {
+    const bar = $('confirmBar');
+    if (!bar) return;
+    const next = pendingConfirms.length ? pendingConfirms[0] : null;
+    if (!next) { activeConfirmId = null; bar.classList.remove('show'); return; }
+    activeConfirmId = next.id;
+    $('confirmText').textContent = '[MCP CONFIRM] ' + next.op + ': ' + next.summary;
+    bar.classList.add('show');
+  }
+
+  function renderInspect() {
+    const box = $('inspList');
+    if (!box) return;
+    clearNode(box);
+    const q = ($('inspFilter') ? $('inspFilter').value : '').trim().toLowerCase();
+    if (inspSub === 'net' || inspSub === 'lin') {
+      const rows = liveNet.filter((e) => !q || (e.method + ' ' + e.host + ' ' + e.path + ' ' + e.status + ' ' + (e.lineage || []).join(' ')).toLowerCase().includes(q));
+      if (!rows.length) { const m = document.createElement('div'); m.className = 'muted'; m.textContent = 'No in-scope requests recorded yet.'; box.appendChild(m); return; }
+      for (const e of rows.slice(0, 50)) {
+        const card = document.createElement('div');
+        card.className = 'acct-row';
+        const top = document.createElement('div');
+        top.className = 'acct-top';
+        top.appendChild(makeTag(e.method + ' ' + (e.status || '-'), e.status >= 400 ? 'bad' : 'ok'));
+        const pEl = document.createElement('span');
+        pEl.className = 'muted';
+        pEl.textContent = (e.graphqlOp ? '[GQL ' + e.graphqlOp + '] ' : '') + (e.path || '/');
+        top.appendChild(pEl);
+        card.appendChild(top);
+        const sub = document.createElement('div');
+        sub.className = 'muted';
+        sub.textContent = inspSub === 'lin'
+          ? ((e.lineage && e.lineage.length) ? e.lineage.join('\n') : '(no JS call frames)')
+          : (e.host + ' | req: ' + ((e.bodyKeys || []).join(',') || '-') + ' | resp: ' + ((e.respKeys || []).join(',') || '-'));
+        card.appendChild(sub);
+        box.appendChild(card);
+      }
+      return;
+    }
+    if (inspSub === 'con') {
+      const rows = liveCon.filter((e) => !q || (e.level + ' ' + e.text + ' ' + e.source).toLowerCase().includes(q));
+      if (!rows.length) { const m = document.createElement('div'); m.className = 'muted'; m.textContent = 'No console logs captured yet.'; box.appendChild(m); return; }
+      for (const e of rows.slice(0, 50)) {
+        const card = document.createElement('div');
+        card.className = 'acct-row';
+        const top = document.createElement('div');
+        top.className = 'acct-top';
+        top.appendChild(makeTag(e.level || 'log', e.level === 'error' || e.level === 'exception' ? 'bad' : (e.level === 'warn' ? 'warn' : '')));
+        const tEl = document.createElement('span');
+        tEl.textContent = e.text || '';
+        top.appendChild(tEl);
+        card.appendChild(top);
+        box.appendChild(card);
+      }
+      return;
+    }
+    if (inspSub === 'src') {
+      const rows = liveSrc.filter((s) => !q || (s.url + ' ' + s.kind).toLowerCase().includes(q));
+      if (!rows.length) { const m = document.createElement('div'); m.className = 'muted'; m.textContent = 'Click Sync to list loaded JS/Wasm resources.'; box.appendChild(m); return; }
+      for (const s of rows.slice(0, 80)) {
+        const card = document.createElement('div');
+        card.className = 'acct-row';
+        const top = document.createElement('div');
+        top.className = 'acct-top';
+        top.appendChild(makeTag(s.kind || 'js', s.kind === 'wasm' ? 'warn' : 'acc'));
+        const uEl = document.createElement('span');
+        uEl.className = 'muted';
+        uEl.textContent = s.url || '';
+        top.appendChild(uEl);
+        card.appendChild(top);
+        box.appendChild(card);
+      }
+    }
   }
 
   // Tab switching
@@ -86,6 +179,7 @@
       for (const p of document.querySelectorAll('.panel')) p.classList.toggle('active', p.id === 'tab-' + tab);
       if (tab === 'audit') refreshAudit();
       if (tab === 'vault') refreshStatus();
+      if (tab === 'inspect') { renderInspect(); if (inspSub === 'src' && !liveSrc.length) send({ type: 'oub-local-drive', op: 'sources' }).then((r) => { if (r && Array.isArray(r.sources)) { liveSrc = r.sources; renderInspect(); } }); }
     });
   }
 
@@ -223,6 +317,25 @@
     }
     renderScopeChips(r.scopeHosts || []);
     renderVault(r.vault || {}, r.activeAccount);
+    if (Array.isArray(r.network)) liveNet = r.network;
+    if (Array.isArray(r.console)) liveCon = r.console;
+    if (Array.isArray(r.pendingConfirms)) { pendingConfirms = r.pendingConfirms; renderConfirms(); }
+    if (r.mcp) {
+      const wp = $('wsPill');
+      if (wp) {
+        wp.textContent = r.mcp.ws ? (r.mcp.latencyMs != null ? 'WS ' + r.mcp.latencyMs + 'ms' : 'WS LIVE') : (r.mcp.enabled ? 'WS WAIT' : 'MCP OFF');
+        wp.className = 'pill' + (r.mcp.ws ? ' ws-on' : '');
+      }
+      for (const b of document.querySelectorAll('#mcpModeGrid .mode-btn')) {
+        b.classList.toggle('active', b.dataset.mode === (r.mcp.mode || 'balanced'));
+      }
+      if (!aiLoadedOnce) {
+        if ($('mcpEnabled')) $('mcpEnabled').checked = !!r.mcp.enabled;
+        if ($('mcpUrl')) $('mcpUrl').value = r.mcp.url || 'http://127.0.0.1:7788';
+        if ($('mcpAllowContent')) $('mcpAllowContent').checked = !!r.mcp.allowContent;
+        if ($('mcpToken') && r.mcp.hasToken) $('mcpToken').placeholder = '(token saved locally)';
+      }
+    }
     if (!aiLoadedOnce && r.ai) {
       aiLoadedOnce = true;
       $('aiPreset').value = r.ai.preset || 'ollama';
@@ -348,11 +461,67 @@
   }
 
   // Controls
-  $('btn-snapshot').addEventListener('click', async () => { showOutput(await send({ type: 'oub-local-drive', op: 'snapshot' })); });
+  $('btn-snapshot').addEventListener('click', async () => { showOutput(await send({ type: 'oub-local-drive', op: 'observe' })); });
+  if ($('btn-som')) $('btn-som').addEventListener('click', async () => { showOutput(await send({ type: 'oub-local-drive', op: 'screenshot', format: 'jpeg', quality: 82, annotate: true })); });
   $('btn-read').addEventListener('click', async () => { showOutput(await send({ type: 'oub-local-drive', op: 'read' })); });
-  $('btn-shot').addEventListener('click', async () => { showOutput(await send({ type: 'oub-local-drive', op: 'screenshot' })); });
+  $('btn-shot').addEventListener('click', async () => { showOutput(await send({ type: 'oub-local-drive', op: 'screenshot', format: 'jpeg', quality: 82 })); });
   $('btn-hud').addEventListener('click', async () => { showOutput(await send({ type: 'oub-local-drive', op: 'hud', show: true, text: 'active', ms: 3000 })); });
-  $('btn-clear-feed').addEventListener('click', () => { clearNode(feed); out.textContent = 'Ready.'; });
+  $('btn-clear-feed').addEventListener('click', () => { clearNode(feed); out.textContent = 'Ready.'; if ($('shotPreview')) $('shotPreview').classList.remove('show'); });
+
+  // HITL confirmation buttons
+  if ($('confirmYes')) $('confirmYes').addEventListener('click', async () => {
+    if (!activeConfirmId) return;
+    const id = activeConfirmId;
+    pendingConfirms = pendingConfirms.filter((c) => c.id !== id);
+    await send({ type: 'oub-confirm-reply', id, allow: true });
+    renderConfirms();
+  });
+  if ($('confirmNo')) $('confirmNo').addEventListener('click', async () => {
+    if (!activeConfirmId) return;
+    const id = activeConfirmId;
+    pendingConfirms = pendingConfirms.filter((c) => c.id !== id);
+    await send({ type: 'oub-confirm-reply', id, allow: false });
+    renderConfirms();
+  });
+
+  // Inspect sub-tabs
+  for (const s of document.querySelectorAll('#inspSegs .seg')) {
+    s.addEventListener('click', () => {
+      inspSub = s.dataset.sub;
+      for (const x of document.querySelectorAll('#inspSegs .seg')) x.classList.toggle('active', x === s);
+      if (inspSub === 'src') {
+        send({ type: 'oub-local-drive', op: 'sources' }).then((r) => { if (r && Array.isArray(r.sources)) liveSrc = r.sources; renderInspect(); });
+      } else renderInspect();
+    });
+  }
+  if ($('inspFilter')) $('inspFilter').addEventListener('input', renderInspect);
+  if ($('btn-insp-sync')) $('btn-insp-sync').addEventListener('click', async () => {
+    if (inspSub === 'src') { const r = await send({ type: 'oub-local-drive', op: 'sources' }); if (r && Array.isArray(r.sources)) liveSrc = r.sources; renderInspect(); }
+    else { await refreshStatus(); renderInspect(); }
+  });
+
+  // MCP live mode & bridge controls
+  for (const b of document.querySelectorAll('#mcpModeGrid .mode-btn')) {
+    b.addEventListener('click', async () => {
+      const r = await send({ type: 'oub-save-mcp', mode: b.dataset.mode });
+      if (r && r.ok) { setStatus('MCP mode -> ' + r.mode); refreshStatus(); }
+    });
+  }
+  if ($('btn-save-mcp')) $('btn-save-mcp').addEventListener('click', async () => {
+    const r = await send({
+      type: 'oub-save-mcp',
+      enabled: $('mcpEnabled').checked,
+      url: $('mcpUrl').value.trim(),
+      token: $('mcpToken').value.trim(),
+      allowContent: $('mcpAllowContent').checked,
+    });
+    if (r && r.ok) { $('mcpToken').value = ''; setStatus('MCP bridge updated'); refreshStatus(); }
+    else setStatus((r && r.error) || 'Invalid MCP settings');
+  });
+  if ($('btn-copy-mcp')) $('btn-copy-mcp').addEventListener('click', async () => {
+    const snippet = JSON.stringify({ mcp: { servers: { 'oub-browser': { type: 'local', command: ['node', '<path-to-cookie>/mcp/browser-mcp.js', '--standalone', '--permission', 'auto'] } } } }, null, 2);
+    try { await navigator.clipboard.writeText(snippet); setStatus('Copied OpenCode MCP config'); } catch { setStatus('Clipboard blocked'); }
+  });
 
   stopBtn.addEventListener('click', async () => {
     const next = !paused;
@@ -421,9 +590,13 @@
   $('prompt').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitPrompt(); } });
 
   chrome.runtime.onMessage.addListener((msg) => {
-    if (msg && msg.type === 'oub-activity-update' && msg.entry) {
-      addFeedRow(msg.entry.text, msg.entry.ok, msg.entry.at);
-    }
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'oub-activity-update' && msg.entry) addFeedRow(msg.entry.text, msg.entry.ok, msg.entry.at);
+    if (msg.type === 'oub-net-update' && msg.entry) { liveNet.unshift(msg.entry); if (liveNet.length > 80) liveNet.pop(); renderInspect(); }
+    if (msg.type === 'oub-console-update' && msg.entry) { liveCon.unshift(msg.entry); if (liveCon.length > 80) liveCon.pop(); renderInspect(); }
+    if (msg.type === 'oub-confirm-request' && msg.confirm) { pendingConfirms.push(msg.confirm); renderConfirms(); }
+    if (msg.type === 'oub-confirm-cleared' && msg.id) { pendingConfirms = pendingConfirms.filter((c) => c.id !== msg.id); renderConfirms(); }
+    if (msg.type === 'oub-mcp-state') refreshStatus();
   });
   send({ type: 'oub-activity' }).then((r) => {
     if (r && Array.isArray(r.entries)) for (const e of r.entries.slice(-50)) addFeedRow(e.text, e.ok, e.at);

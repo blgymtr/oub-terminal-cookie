@@ -1,79 +1,66 @@
-# oub Cookie
+<p align="center">
+  <img src="docs/assets/hero-cookie.jpg" alt="OUB Cookie MCP v2.1 -- Real-Browser Bug Bounty MCP and Comic-Ink Side Panel" width="100%" />
+</p>
 
-**Standalone, local-first security Side Panel for Chrome -- fail-closed Scope Guard, multi-account A/B/C session vault, JWT & Cookie auditor, passive DOM-XSS detector, and Bring-Your-Own-AI (BYO-AI).**
-
-Zero telemetry. Zero external servers. Zero npm runtime dependencies. Everything stays in your browser unless you explicitly connect your own AI provider.
+<h1 align="center">OUB Cookie MCP</h1>
 
 <p align="center">
-  <img src="docs/oub-cookie-promo.gif" alt="oub Cookie Product Demo" width="900" />
+  <strong>Real-browser Bug Bounty MCP for OpenCode, Claude Code, Codex &amp; Cursor -- paired with a zero-gradient Technical Comic-Ink Chrome Side Panel.</strong><br/>
+  Zero npm dependencies. Sub-15 ms WebSocket bridge. Fail-closed Scope Guard. Multi-account A/B/C Vault. BYO-AI.
 </p>
 
 <p align="center">
-  <a href="docs/oub-cookie-promo.mp4">Watch / Download 1080p HD MP4 (14s)</a>
+  <img alt="Version 2.1.0" src="https://img.shields.io/badge/version-2.1.0-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=facc15" />
+  <img alt="Dependencies: Zero" src="https://img.shields.io/badge/npm_deps-0-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=22c55e" />
+  <img alt="MCP Tools: 16" src="https://img.shields.io/badge/MCP_Tools-16-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=ff3b5c" />
+  <img alt="Zero Telemetry" src="https://img.shields.io/badge/telemetry-ZERO-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=f6f2e9" />
 </p>
 
 ---
 
-## Quick Start (60 Seconds)
+## Why OUB Cookie MCP Beats Generic Playwright MCP for Bug Bounty
 
-1. Clone this repository:
-   ```bash
-   git clone https://github.com/blgymtr/oub-terminal-cookie.git
-   ```
-2. Open Chrome and navigate to `chrome://extensions`.
-3. Enable **Developer mode** (top right).
-4. Click **Load unpacked** and select the `extension/` folder.
-5. Pin **oub Cookie** to your toolbar and click its icon -- the full-height **Side Panel** opens immediately.
-6. Go to **Vault > Authorized Scope Allowlist** and add an authorized target domain (for example `app.example.com` or `*.example.com`).
-7. *(Optional)* Go to the **AI** tab and connect **Ollama** (100% local, no key required), **OpenRouter**, **DeepSeek**, **OpenAI**, **Groq**, or any OpenAI-compatible HTTPS/localhost endpoint.
+Playwright launches a clean automation Chromium (`webdriver` signals) that hits WAF/SSO/2FA walls, has no scope boundary, and knows nothing about A/B sessions or client-side security sinks. **OUB Cookie v2.1** lives directly inside your real Chrome/Edge profile and talks over a persistent loopback WebSocket (`/ext-ws`) to a zero-dependency stdio MCP server.
 
----
-
-## What It Does
-
-| Tab | Capabilities |
+| Capability | OUB Cookie MCP v2.1 |
 | :--- | :--- |
-| **Hunt** | Full-height AI chat & live action feed + one-click `Snapshot` (stable `o1, o2...` element IDs), `Read`, `Shot`, on-page `HUD`, and local `/snapshot`, `/click o1`, `/type o1 text`, `/goto https://...` commands. |
-| **Vault** | Fail-closed Scope Allowlist (`+ Current Tab` or manual entry) + **Account A / B / C** local session vault (`Save`, `Switch`, `Logout Tab`, `Copy cURL`, one-click `Wipe All`) with automatic `XSS->ATO`, `SameSite=None`, `alg=none`, expiry, and cookie-tossing risk tags. |
-| **Audit** | **JWT Claims & Crypto Inspector** (`alg`, `exp`, `kid`/`jku` warnings), **Live Cookie Editor** (inline edit/delete for in-scope hosts only), and **Passive Security Findings** (DOM-XSS sinks, cookie reflection, Web Cache Deception hints). |
-| **AI (BYO-AI)** | Connect any OpenAI-compatible model or local Ollama (`http://127.0.0.1:11434/v1`). Custom system persona, safe tool loop (max 6 calls/turn), and `run_js` disabled by default. |
+| **Speed (`<15 ms`)** | Persistent loopback `/ext-ws` WebSocket bridge + 15-step `browser_batch` macros (cuts form/flow LLM turns by 4x-6x). |
+| **Skyvern-Style Grounding** | `browser_observe` returns stable element IDs (`o1..oN`) with `[x,y,w,h]` bounding boxes, recent network/console deltas, and optional **Set-of-Marks (`annotate: true`)** JPEG screenshots. |
+| **REB-Lite Forensics** | Live JS **Request Lineage** (`browser_lineage`: exact file/stack frame behind every `fetch`/`XHR` call), loaded JS/Wasm inventory (`browser_sources`), and `browser_console`. |
+| **4 Live Permission Modes** | Flip live between `read-only`, `ask`, `balanced`, and `auto` right inside the Side Panel without restarting OpenCode. |
+| **Bug Bounty Vault & Audit** | Local A/B/C multi-account session vault, JWT crypto/claim inspector, live scoped Cookie editor, passive DOM-XSS/cookie-reflection/WCD signals, and optional BYO-AI (Ollama / OpenRouter / DeepSeek / OpenAI). |
+| **Hard Fail-Closed Guardrails** | Strict `scopeHosts` allowlist + permanent `PROTECTED_HOSTS` (Gmail, banks, GitHub, bounty platforms, password managers), `DESTRUCTIVE_CLICK_RE`, 128 KiB MCP budget, content withholding (`{"omitted":"content"}`), and instant red `STOP`. |
+
+<p align="center">
+  <img src="docs/oub-cookie-promo.gif" alt="OUB Cookie Side Panel walkthrough" width="82%" />
+</p>
 
 ---
 
-## Security-First Architecture
+## Quick Start (Standalone -- Zero OUB Hub Required)
 
-`oub Cookie` is built for authorized security testing and enforces strict fail-closed boundaries in [extension/guards.js](extension/guards.js) (see [SECURITY.md](SECURITY.md) for the full threat model):
+1. **Load the Chrome/Edge extension:**
+   - Open `chrome://extensions`, enable **Developer Mode**, click **Load unpacked**, and select the `extension/` folder.
+   - Click the **OUB Cookie** toolbar icon to open the full-height Comic-Ink Side Panel.
+   - Add your authorized target host in **Vault -> Scope** (e.g. `*.acme.example`).
 
-- **Fail-Closed Scope Guard:** Empty allowlist = everything blocked. No cookies, storage, passive logs, or DOM actions run outside your explicit scope.
-- **Hardcoded `PROTECTED_HOSTS` Denylist:** Personal mail, banking/payments, password managers, code hosts, AI platforms, bug bounty platforms, `localhost`/`127.0.0.1`/`::1`, and RFC1918 private IPs can never be added to scope or touched.
-- **Broad Wildcard Refusal:** Rejects `*`, `*.com`, `*.co.uk`, `*.com.tr`, and single-label hosts.
-- **Zero Secret Leakage to AI:** `redactSecrets()` scrubs JWTs, `Bearer` tokens, `Cookie`/`Set-Cookie` headers, API keys, PEM keys, and JSON secrets before any prompt or tool output leaves to your configured AI endpoint. Raw cookies never enter AI prompts.
-- **Anti-Harm Protections (Even In-Scope):**
-  - Emergency red **STOP** button halts all actions immediately.
-  - **Rate Fuse:** Max 20 write actions / 10s and max 6 navigations / 10s.
-  - **Destructive / Financial Click Guard:** Blocks clicks on buttons labeled `Delete Account`, `Delete Workspace`, `Confirm Purchase`, `Pay Now`, `Wire Transfer`, `Purge All`, etc.
-  - **Protocol Pinning:** Navigation allows `http://` and `https://` only.
-  - **Tab-Scoped CDP Detach:** `chrome.debugger` auto-detaches after 20s idle or tab close.
-- **Safe DOM Rendering:** Zero `innerHTML`, zero `outerHTML`, zero `eval`.
+2. **Connect OpenCode or Claude Code via stdio MCP:**
 
----
+```bash
+# Print ready-to-paste OpenCode config (opencode.json)
+node mcp/browser-mcp.js --print-config opencode
 
-## Verification
+# Print ready-to-paste Claude Code / Cursor config (.mcp.json)
+node mcp/browser-mcp.js --print-config claude
 
-Run the zero-dependency security & static audit test suite (requires Node.js 18+):
+# Or start the standalone loopback MCP server directly
+node mcp/browser-mcp.js --standalone --port 7788 --permission auto
+```
+
+3. **Run local security & MCP verification:**
 
 ```bash
 npm test
 ```
 
-Checks `PROTECTED_HOSTS`, private IP blocking, fail-closed Scope Guard, AI endpoint validation, protocol pinning, secret redaction, destructive click blocking, sliding-window rate fuse, pure ASCII, zero PII, and JS syntax across every file in `extension/`.
-
----
-
-## Companion Project
-
-For full multi-agent terminal orchestration, Burp Suite MCP integration, SQLite session persistence, and Web3/Solana static audit workflows, pair with [oub-terminal](https://github.com/blgymtr/oub-terminal).
-
-## License
-
-MIT -- see [LICENSE](LICENSE). Use only on systems you own or have explicit written authorization to test.
+See [SECURITY.md](SECURITY.md) for threat model details and [docs/index.html](docs/index.html) for the static interactive comic showcase.

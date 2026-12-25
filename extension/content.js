@@ -25,6 +25,29 @@
           authorization: ev.data.authorization,
         });
       } catch { /* extension reloaded */ }
+      return;
+    }
+    if (ev.data.__OUB_NET_LIVE__ === true && ev.data.payload) {
+      try {
+        chrome.runtime.sendMessage({
+          type: 'oub-net-live',
+          host: location.hostname,
+          payload: ev.data.payload,
+        });
+      } catch { /* extension reloaded */ }
+      return;
+    }
+    if (ev.data.__OUB_CONSOLE__ === true) {
+      try {
+        chrome.runtime.sendMessage({
+          type: 'oub-console-live',
+          host: ev.data.host || location.hostname,
+          level: ev.data.level || 'log',
+          text: ev.data.text || '',
+          source: ev.data.source || '',
+          ts: ev.data.ts || Date.now(),
+        });
+      } catch { /* extension reloaded */ }
     }
   });
 
@@ -64,20 +87,169 @@
     try { s = getComputedStyle(el); } catch { return true; }
     return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
   }
-  function buildSnapshot() {
-    const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[onclick],[contenteditable="true"]';
+  function buildSnapshot(opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const limit = Math.max(1, Math.min(250, Number(o.limit) || 140));
+    const viewportOnly = Boolean(o.viewportOnly);
+    const filterQ = typeof o.filter === 'string' ? o.filter.trim().toLowerCase() : '';
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="switch"],[role="combobox"],[onclick],[contenteditable="true"]';
     let els = [];
-    try { els = [...document.querySelectorAll(sel)].filter(isVisible).slice(0, 200); } catch { els = []; }
-    const items = els.map((el) => ({
-      id: ensureId(el),
-      tag: el.tagName.toLowerCase(),
-      type: (el.getAttribute('type') || '').slice(0, 20),
-      name: (el.getAttribute('name') || el.id || '').slice(0, 60),
-      text: (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim().slice(0, 80),
-      href: el.tagName === 'A' ? (el.getAttribute('href') || '').slice(0, 200) : '',
-      disabled: !!el.disabled,
-    }));
-    return { ok: true, url: location.href, title: document.title, count: items.length, items };
+    try { els = [...document.querySelectorAll(sel)].filter(isVisible); } catch { els = []; }
+    const items = [];
+    for (const el of els) {
+      const r = el.getBoundingClientRect();
+      const inVp = r.bottom >= 0 && r.right >= 0 && r.top <= vh && r.left <= vw;
+      if (viewportOnly && !inVp) continue;
+      const text = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const name = (el.getAttribute('name') || el.id || '').slice(0, 60);
+      const role = (el.getAttribute('role') || '').slice(0, 24);
+      if (filterQ && !text.toLowerCase().includes(filterQ) && !name.toLowerCase().includes(filterQ) && !role.toLowerCase().includes(filterQ)) continue;
+      const item = {
+        id: ensureId(el),
+        tag: el.tagName.toLowerCase(),
+        type: (el.getAttribute('type') || '').slice(0, 20),
+        role,
+        name,
+        text,
+        href: el.tagName === 'A' ? (el.getAttribute('href') || '').slice(0, 200) : '',
+        disabled: !!el.disabled,
+        rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
+        inViewport: inVp,
+      };
+      if (el.tagName === 'INPUT' && (item.type === 'checkbox' || item.type === 'radio')) item.checked = !!el.checked;
+      items.push(item);
+      if (items.length >= limit) break;
+    }
+    return {
+      ok: true,
+      url: location.href,
+      title: document.title,
+      viewport: { width: vw, height: vh, scrollY: Math.round(window.scrollY || 0) },
+      count: items.length,
+      items,
+    };
+  }
+  function showSomOverlay(limit) {
+    hideSomOverlay();
+    const snap = buildSnapshot({ viewportOnly: true, limit: Math.min(120, Number(limit) || 90) });
+    const layer = document.createElement('div');
+    layer.id = '__oub_som_layer';
+    layer.setAttribute('aria-hidden', 'true');
+    layer.style.cssText = 'position:fixed;inset:0;z-index:2147483646;pointer-events:none;overflow:hidden;';
+    for (const it of snap.items) {
+      const [x, y, w, h] = it.rect || [0, 0, 0, 0];
+      if (w < 4 || h < 4) continue;
+      const box = document.createElement('div');
+      box.style.cssText = `position:fixed;left:${x}px;top:${y}px;width:${w}px;height:${h}px;border:1.5px solid #ff3b5c;box-sizing:border-box;`;
+      const tag = document.createElement('span');
+      tag.textContent = it.id;
+      tag.style.cssText = 'position:absolute;left:-1.5px;top:-15px;padding:0 3px;background:#facc15;color:#09090c;border:1.5px solid #09090c;box-shadow:1.5px 1.5px 0 #000;font:800 10px/13px ui-monospace,Consolas,monospace;white-space:nowrap;';
+      box.appendChild(tag);
+      layer.appendChild(box);
+    }
+    try { (document.documentElement || document.body).appendChild(layer); } catch { /* ignore */ }
+    return snap;
+  }
+  function hideSomOverlay() {
+    const prev = document.getElementById('__oub_som_layer');
+    if (prev && prev.parentNode) prev.parentNode.removeChild(prev);
+  }
+  function findElementByLabel(label) {
+    const q = String(label || '').trim().toLowerCase();
+    if (!q) return null;
+    const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[contenteditable="true"]';
+    let els = [];
+    try { els = [...document.querySelectorAll(sel)].filter(isVisible); } catch { els = []; }
+    let partial = null;
+    for (const el of els) {
+      const lbl = elementLabel(el).toLowerCase();
+      const ph = String(el.getAttribute('placeholder') || '').toLowerCase();
+      const nm = String(el.getAttribute('name') || el.id || '').toLowerCase();
+      if (lbl === q || ph === q || nm === q) return el;
+      if (!partial && (lbl.includes(q) || ph.includes(q) || nm.includes(q))) partial = el;
+    }
+    return partial;
+  }
+  function collectSources() {
+    const seen = new Set();
+    const out = [];
+    try {
+      for (const e of performance.getEntriesByType('resource') || []) {
+        const name = String(e.name || '');
+        if (!/^https?:\/\//i.test(name)) continue;
+        const it = String(e.initiatorType || '');
+        const isJsOrWasm = it === 'script' || /\.m?js(\?|$)/i.test(name) || /\.wasm(\?|$)/i.test(name);
+        if (!isJsOrWasm) continue;
+        if (seen.has(name)) continue;
+        seen.add(name);
+        out.push({
+          url: name.slice(0, 400),
+          kind: /\.wasm(\?|$)/i.test(name) ? 'wasm' : 'script',
+          transferSize: Number(e.transferSize) || 0,
+          encodedSize: Number(e.encodedBodySize) || 0,
+          durationMs: Math.round(Number(e.duration) || 0),
+        });
+        if (out.length >= 160) break;
+      }
+    } catch { /* ignore */ }
+    for (const sc of document.querySelectorAll('script[src]')) {
+      const src = sc.src || '';
+      if (!src || seen.has(src)) continue;
+      seen.add(src);
+      out.push({ url: src.slice(0, 400), kind: 'script', transferSize: 0, encodedSize: 0, durationMs: 0 });
+      if (out.length >= 160) break;
+    }
+    const inlineCount = document.querySelectorAll('script:not([src])').length;
+    return { ok: true, url: location.href, count: out.length, inlineScripts: inlineCount, sources: out };
+  }
+  async function waitForCondition(msg) {
+    const timeoutMs = Math.max(100, Math.min(15000, Number(msg.timeoutMs) || 5000));
+    const selector = typeof msg.selector === 'string' ? msg.selector.trim() : '';
+    const goneSelector = typeof msg.goneSelector === 'string' ? msg.goneSelector.trim() : '';
+    const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+    const urlContains = typeof msg.urlContains === 'string' ? msg.urlContains.trim() : '';
+    const idleMs = Number(msg.idleMs) > 0 ? Math.min(5000, Number(msg.idleMs)) : 0;
+    const t0 = Date.now();
+    if (idleMs > 0 && !selector && !goneSelector && !text && !urlContains) {
+      return await new Promise((resolve) => {
+        let lastMut = Date.now();
+        const obs = new MutationObserver(() => { lastMut = Date.now(); });
+        try { obs.observe(document.documentElement || document.body, { childList: true, subtree: true, attributes: true }); } catch { /* ignore */ }
+        const iv = setInterval(() => {
+          const now = Date.now();
+          if (now - lastMut >= idleMs) {
+            clearInterval(iv); obs.disconnect();
+            resolve({ ok: true, matched: 'dom_idle', waitedMs: now - t0, url: location.href, title: document.title });
+          } else if (now - t0 >= timeoutMs) {
+            clearInterval(iv); obs.disconnect();
+            resolve({ ok: false, timeout: true, error: `dom did not settle within ${timeoutMs}ms`, waitedMs: now - t0, url: location.href });
+          }
+        }, 80);
+      });
+    }
+    const check = () => {
+      if (selector) {
+        try { const n = document.querySelector(selector); if (!n || !isVisible(n)) return false; } catch { return false; }
+      }
+      if (goneSelector) {
+        try { const n = document.querySelector(goneSelector); if (n && isVisible(n)) return false; } catch { return false; }
+      }
+      if (text) {
+        const body = (document.body && document.body.innerText) || '';
+        if (!body.toLowerCase().includes(text.toLowerCase())) return false;
+      }
+      if (urlContains) {
+        if (!location.href.toLowerCase().includes(urlContains.toLowerCase())) return false;
+      }
+      return true;
+    };
+    while (Date.now() - t0 < timeoutMs) {
+      if (check()) return { ok: true, matched: selector || goneSelector || text || urlContains || 'ready', waitedMs: Date.now() - t0, url: location.href, title: document.title };
+      await new Promise((r) => setTimeout(r, 90));
+    }
+    return { ok: false, timeout: true, error: `wait condition not met within ${timeoutMs}ms`, waitedMs: Date.now() - t0, url: location.href };
   }
   function buildRead() {
     const text = (document.body && document.body.innerText || '').replace(/\s+/g, ' ').trim();
@@ -104,11 +276,12 @@
       .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 160);
   }
   function performAct(msg) {
-    const op = String(msg.op || '');
-    showHud(op + (msg.id ? ' ' + msg.id : ''));
+    const op = String(msg.op || '').toLowerCase();
+    showHud(op + (msg.id ? ' ' + msg.id : (msg.label ? ' "' + String(msg.label).slice(0, 20) + '"' : '')));
     let el = null;
     if (msg.selector) { try { el = document.querySelector(String(msg.selector)); } catch { el = null; } }
     if (!el && msg.id) el = elById(msg.id);
+    if (!el && msg.label) el = findElementByLabel(msg.label);
     try {
       if (op === 'click') {
         if (!el) return { ok: false, error: 'element not found' };
@@ -119,7 +292,7 @@
         el.scrollIntoView({ block: 'center' });
         el.click();
       }
-      else if (op === 'type') { if (!el) return { ok: false, error: 'element not found' }; setInputValue(el, String(msg.value == null ? '' : msg.value)); }
+      else if (op === 'type' || op === 'fill') { if (!el) return { ok: false, error: 'element not found' }; setInputValue(el, String(msg.value == null ? '' : msg.value)); }
       else if (op === 'select') { if (!el) return { ok: false, error: 'element not found' }; el.value = String(msg.value == null ? '' : msg.value); el.dispatchEvent(new Event('change', { bubbles: true })); }
       else if (op === 'press') { const node = el || document.activeElement || document.body; node.dispatchEvent(new KeyboardEvent('keydown', { key: String(msg.key || 'Enter'), bubbles: true })); node.dispatchEvent(new KeyboardEvent('keyup', { key: String(msg.key || 'Enter'), bubbles: true })); }
       else if (op === 'hover') { if (!el) return { ok: false, error: 'element not found' }; el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); }
@@ -127,6 +300,14 @@
       else if (op === 'rightclick') { if (!el) return { ok: false, error: 'element not found' }; el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); }
       else if (op === 'focus') { if (!el) return { ok: false, error: 'element not found' }; el.focus(); }
       else if (op === 'clear') { if (!el) return { ok: false, error: 'element not found' }; setInputValue(el, ''); }
+      else if (op === 'check' || op === 'uncheck') {
+        if (!el) return { ok: false, error: 'element not found' };
+        const want = op === 'check';
+        if (Boolean(el.checked) !== want) el.click();
+      }
+      else if (op === 'back') { history.back(); }
+      else if (op === 'forward') { history.forward(); }
+      else if (op === 'reload') { location.reload(); }
       else if (op === 'text') { if (!el) return { ok: false, error: 'element not found' }; return { ok: true, op, text: (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 2000) }; }
       else if (op === 'drag') {
         const to = elById(msg.to) || (msg.toSelector ? (() => { try { return document.querySelector(String(msg.toSelector)); } catch { return null; } })() : null);
@@ -144,7 +325,29 @@
       }
       else return { ok: false, error: 'unknown op ' + op };
     } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
-    return { ok: true, op, ui: buildSnapshot() };
+    return { ok: true, op, ui: msg.skipSnapshot ? undefined : buildSnapshot({ limit: 80 }) };
+  }
+  async function runBatch(steps, settleMs) {
+    const list = Array.isArray(steps) ? steps.slice(0, 15) : [];
+    const delay = Math.max(0, Math.min(1000, Number(settleMs) || 120));
+    const results = [];
+    for (let i = 0; i < list.length; i++) {
+      const st = list[i];
+      if (!st || typeof st !== 'object') {
+        results.push({ index: i, ok: false, error: 'invalid step object' });
+        return { ok: false, failedIndex: i, completed: i, total: list.length, results, ui: buildSnapshot({ limit: 100 }) };
+      }
+      const op = String(st.op || '').toLowerCase();
+      let res;
+      if (op === 'wait') res = await waitForCondition(st);
+      else res = performAct({ ...st, skipSnapshot: true });
+      results.push({ index: i, op, ok: Boolean(res && res.ok), error: res && !res.ok ? res.error : undefined });
+      if (!res || !res.ok) {
+        return { ok: false, failedIndex: i, completed: i, total: list.length, error: (res && res.error) || 'step failed', results, ui: buildSnapshot({ limit: 100 }) };
+      }
+      if (delay > 0 && i < list.length - 1) await new Promise((r) => setTimeout(r, delay));
+    }
+    return { ok: true, completed: list.length, total: list.length, results, ui: buildSnapshot({ limit: 120 }) };
   }
 
   // ---- On-page HUD (OUB-COOKIE): a small badge so the person sees when the agent is driving. ----
@@ -188,8 +391,13 @@
     if (!msg || typeof msg !== 'object') return false;
     if (msg.type === 'oub-mail') { sendResponse(extractMail()); return false; }
     if (msg.type === 'oub-hud') { if (msg.show === false) hideHud(); else showHud(msg.text || 'active', msg.ms); sendResponse({ ok: true }); return false; }
-    if (msg.type === 'oub-snapshot') { sendResponse(buildSnapshot()); return false; }
+    if (msg.type === 'oub-snapshot') { sendResponse(buildSnapshot(msg)); return false; }
     if (msg.type === 'oub-read') { sendResponse(buildRead()); return false; }
+    if (msg.type === 'oub-sources') { sendResponse(collectSources()); return false; }
+    if (msg.type === 'oub-som-show') { sendResponse(showSomOverlay(msg.limit)); return false; }
+    if (msg.type === 'oub-som-hide') { hideSomOverlay(); sendResponse({ ok: true }); return false; }
+    if (msg.type === 'oub-wait') { waitForCondition(msg).then((r) => sendResponse(r)); return true; }
+    if (msg.type === 'oub-batch') { runBatch(msg.steps, msg.settleMs).then((r) => sendResponse(r)); return true; }
     if (msg.type === 'oub-act') { sendResponse(performAct(msg)); return false; }
     if (msg.type === 'oub-collect-auth') {
       const reqId = Math.random().toString(36).slice(2, 10);
