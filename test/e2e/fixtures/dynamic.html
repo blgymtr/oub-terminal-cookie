@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>E2E Dynamic Interactions</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 20px; background: #f8fafc; color: #0f172a; }
+    section { border: 1px solid #cbd5e1; padding: 12px; margin-bottom: 14px; background: #fff; position: relative; }
+    .covered-wrap { position: relative; display: inline-block; width: 220px; height: 48px; }
+    #covered-btn { width: 220px; height: 48px; }
+    div.modal {
+      position: absolute;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.72);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 10;
+    }
+    .track { position: relative; height: 56px; border: 1px dashed #64748b; overflow: hidden; }
+    #moving-btn { position: absolute; top: 10px; left: 10px; }
+  </style>
+</head>
+<body>
+  <h1>E2E Dynamic Interactions</h1>
+
+  <section id="delayed-zone">
+    <h2>Delayed Loading Button</h2>
+    <div id="delayed-status">loading</div>
+  </section>
+
+  <section>
+    <h2>Covered Button</h2>
+    <div class="covered-wrap">
+      <button id="covered-btn" type="button">Hidden Action</button>
+      <div class="modal" id="blocking-modal">Blocking Overlay</div>
+    </div>
+    <div id="covered-state">none</div>
+  </section>
+
+  <section>
+    <h2>Moving Button</h2>
+    <div class="track">
+      <button id="moving-btn" type="button">Catch Me</button>
+    </div>
+    <div id="moving-state">0</div>
+  </section>
+
+  <section>
+    <h2>isTrusted Button</h2>
+    <button id="trusted-btn" type="button">Verify Trusted Click</button>
+    <div id="trusted-state">none</div>
+  </section>
+
+  <script>
+    window.__dyn = {
+      delayedClicks: 0,
+      coveredClicks: 0,
+      overlayClicks: 0,
+      movingClicks: 0,
+      trustedEvents: [],
+    };
+
+    // Delayed button appears after 700ms
+    setTimeout(() => {
+      const btn = document.createElement('button');
+      btn.id = 'delayed-btn';
+      btn.type = 'button';
+      btn.textContent = 'Delayed Ready';
+      btn.addEventListener('click', () => {
+        window.__dyn.delayedClicks += 1;
+        document.getElementById('delayed-status').textContent = 'clicked:' + window.__dyn.delayedClicks;
+      });
+      document.getElementById('delayed-zone').appendChild(btn);
+      document.getElementById('delayed-status').textContent = 'ready';
+    }, 700);
+
+    // Covered button vs modal overlay
+    document.getElementById('covered-btn').addEventListener('click', () => {
+      window.__dyn.coveredClicks += 1;
+      document.getElementById('covered-state').textContent = 'underneath:' + window.__dyn.coveredClicks;
+    });
+    document.getElementById('blocking-modal').addEventListener('click', () => {
+      window.__dyn.overlayClicks += 1;
+      document.getElementById('covered-state').textContent = 'overlay:' + window.__dyn.overlayClicks;
+    });
+
+    // Moving button oscillating smoothly
+    const movingBtn = document.getElementById('moving-btn');
+    let phase = 0;
+    function tick() {
+      phase += 0.08;
+      const x = Math.round(10 + ((Math.sin(phase) + 1) / 2) * 260);
+      movingBtn.style.left = x + 'px';
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+    movingBtn.addEventListener('click', () => {
+      window.__dyn.movingClicks += 1;
+      document.getElementById('moving-state').textContent = String(window.__dyn.movingClicks);
+    });
+
+    // isTrusted checking button
+    document.getElementById('trusted-btn').addEventListener('click', (ev) => {
+      window.__dyn.trustedEvents.push(Boolean(ev.isTrusted));
+      document.getElementById('trusted-state').textContent = ev.isTrusted ? 'trusted' : 'untrusted';
+    });
+  </script>
+</body>
+</html>

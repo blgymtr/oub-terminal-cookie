@@ -5,7 +5,8 @@
   "description": "oub Cookie v2.1 -- Standalone local-first Bug Bounty Browser MCP (<15ms WebSocket, Set-of-Marks, Batch, JS Request Lineage), comic-ink Side Panel, fail-closed Scope Guard, A/B/C vault, and BYO-AI.",
   "scripts": {
     "mcp": "node mcp/browser-mcp.js --standalone --permission auto",
-    "test": "node --test"
+    "test": "node --test test/*.test.js",
+    "test:e2e": "node test/e2e/run.mjs"
   },
   "engines": {
     "node": ">=22.5.0"

@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>E2E Iframes</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 20px; background: #f8fafc; color: #0f172a; }
+    iframe { width: 520px; height: 140px; border: 2px solid #334155; display: block; margin-bottom: 16px; background: #fff; }
+  </style>
+</head>
+<body>
+  <h1>E2E Iframes</h1>
+  <h2>Same-Origin Frame (app.acme.example)</h2>
+  <iframe id="same-origin-frame" src="/same-origin-frame.html" title="Same Origin Frame"></iframe>
+
+  <h2>Cross-Origin Frame (sso.other.example)</h2>
+  <iframe id="cross-origin-frame" src="http://sso.other.example:__PORT__/sso-frame.html" title="Cross Origin Frame"></iframe>
+</body>
+</html>

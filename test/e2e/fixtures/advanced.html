@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>E2E Advanced Interactions</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 20px; background: #f8fafc; color: #0f172a; }
+    section { border: 1px solid #cbd5e1; padding: 12px; margin-bottom: 14px; background: #fff; }
+    .dnd { display: flex; gap: 20px; align-items: center; }
+    #drag-src { width: 110px; height: 48px; background: #dbeafe; border: 2px solid #1d4ed8; display: flex; align-items: center; justify-content: center; cursor: grab; }
+    #drop-zone { width: 180px; height: 64px; background: #f1f5f9; border: 2px dashed #475569; display: flex; align-items: center; justify-content: center; }
+  </style>
+</head>
+<body>
+  <h1>E2E Advanced Interactions</h1>
+
+  <section>
+    <h2>Drag and Drop</h2>
+    <div class="dnd">
+      <div id="drag-src" draggable="true">Drag Item</div>
+      <div id="drop-zone">Drop Here</div>
+    </div>
+    <div id="dnd-state">waiting</div>
+  </section>
+
+  <section>
+    <h2>File Upload</h2>
+    <input id="file-input" type="file">
+    <div id="file-state">none</div>
+  </section>
+
+  <section>
+    <h2>JS Dialogs</h2>
+    <button id="btn-alert" type="button">Trigger Alert</button>
+    <button id="btn-confirm" type="button">Trigger Confirm</button>
+    <button id="btn-prompt" type="button">Trigger Prompt</button>
+    <div id="dialog-state">none</div>
+  </section>
+
+  <section>
+    <h2>New Tab / Popup</h2>
+    <button id="btn-popup" type="button">Open Popup</button>
+  </section>
+
+  <section>
+    <h2>SPA Route Navigation</h2>
+    <button id="btn-spa-nav" type="button">Go to Settings Route</button>
+    <div id="spa-route">/advanced.html</div>
+  </section>
+
+  <script>
+    window.__adv = {
+      dragStart: 0,
+      dragOver: 0,
+      dropped: 0,
+      mouseDown: 0,
+      mouseUp: 0,
+      uploadedFiles: [],
+      dialogResult: null,
+      spaRoute: location.pathname,
+    };
+
+    const src = document.getElementById('drag-src');
+    const dst = document.getElementById('drop-zone');
+    src.addEventListener('dragstart', (ev) => {
+      window.__adv.dragStart += 1;
+      try { ev.dataTransfer.setData('text/plain', 'drag-item'); } catch {}
+    });
+    src.addEventListener('mousedown', () => { window.__adv.mouseDown += 1; });
+    dst.addEventListener('dragover', (ev) => {
+      ev.preventDefault();
+      window.__adv.dragOver += 1;
+    });
+    dst.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      window.__adv.dropped += 1;
+      document.getElementById('dnd-state').textContent = 'dropped:' + window.__adv.dropped;
+    });
+    dst.addEventListener('mouseup', () => { window.__adv.mouseUp += 1; });
+
+    // File upload
+    const fi = document.getElementById('file-input');
+    fi.addEventListener('change', () => {
+      window.__adv.uploadedFiles = Array.from(fi.files || []).map((f) => f.name);
+      document.getElementById('file-state').textContent = window.__adv.uploadedFiles.join(',');
+    });
+
+    // Dialogs
+    document.getElementById('btn-alert').addEventListener('click', () => {
+      alert('E2E alert test');
+      window.__adv.dialogResult = 'alert-closed';
+      document.getElementById('dialog-state').textContent = 'alert-closed';
+    });
+    document.getElementById('btn-confirm').addEventListener('click', () => {
+      const ok = confirm('E2E confirm test');
+      window.__adv.dialogResult = 'confirm:' + String(ok);
+      document.getElementById('dialog-state').textContent = window.__adv.dialogResult;
+    });
+    document.getElementById('btn-prompt').addEventListener('click', () => {
+      const val = prompt('E2E prompt test', 'default');
+      window.__adv.dialogResult = 'prompt:' + String(val);
+      document.getElementById('dialog-state').textContent = window.__adv.dialogResult;
+    });
+
+    // New tab / popup
+    document.getElementById('btn-popup').addEventListener('click', () => {
+      window.open('/popup.html', '_blank', 'noopener');
+    });
+
+    // SPA route navigation
+    document.getElementById('btn-spa-nav').addEventListener('click', () => {
+      history.pushState({ view: 'settings' }, '', '/spa/settings');
+      window.__adv.spaRoute = location.pathname;
+      document.getElementById('spa-route').textContent = location.pathname;
+    });
+    if (location.pathname.startsWith('/spa/')) {
+      document.getElementById('spa-route').textContent = location.pathname;
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Same-Origin Frame</title>
+</head>
+<body>
+  <input id="so-input" type="text" placeholder="Same-origin input">
+  <button id="so-btn" type="button">Same-Origin Submit</button>
+  <div id="so-status">idle</div>
+  <script>
+    window.__soState = { value: '', clicks: 0 };
+    const inp = document.getElementById('so-input');
+    inp.addEventListener('input', () => { window.__soState.value = inp.value; });
+    document.getElementById('so-btn').addEventListener('click', () => {
+      window.__soState.clicks += 1;
+      document.getElementById('so-status').textContent = 'clicked:' + window.__soState.clicks;
+    });
+  </script>
+</body>
+</html>

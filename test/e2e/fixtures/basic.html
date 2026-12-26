@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>E2E Basic Controls</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 20px; background: #f8fafc; color: #0f172a; }
+    section { border: 1px solid #cbd5e1; padding: 12px; margin-bottom: 12px; background: #ffffff; }
+    [contenteditable="true"] { border: 1px solid #64748b; min-height: 36px; padding: 6px; }
+    textarea, input, select { padding: 6px; border: 1px solid #64748b; }
+  </style>
+</head>
+<body>
+  <h1>E2E Basic Controls</h1>
+
+  <section>
+    <label for="plain-input">Plain Input</label>
+    <input id="plain-input" name="plainInput" type="text" placeholder="Type plain text">
+  </section>
+
+  <section>
+    <label for="plain-textarea">Plain Textarea</label>
+    <textarea id="plain-textarea" name="plainTextarea" rows="3" cols="40" placeholder="Type multiline text"></textarea>
+  </section>
+
+  <section>
+    <label for="rich-editor">Contenteditable Editor</label>
+    <div id="rich-editor" contenteditable="true" role="textbox" aria-label="Rich Editor"></div>
+  </section>
+
+  <section>
+    <label for="react-input">React-like Controlled Input</label>
+    <input id="react-input" name="reactInput" type="text" placeholder="Controlled value">
+    <div id="react-state"></div>
+  </section>
+
+  <section>
+    <label for="role-select">Role Select</label>
+    <select id="role-select" name="roleSelect">
+      <option value="viewer">Viewer</option>
+      <option value="editor">Editor</option>
+      <option value="admin">Admin</option>
+    </select>
+    <div id="select-state">viewer</div>
+  </section>
+
+  <section>
+    <form id="enter-form" action="#submitted">
+      <label for="enter-input">Enter Submit Input</label>
+      <input id="enter-input" name="enterInput" type="text" placeholder="Press Enter to submit">
+      <button type="submit" id="enter-submit-btn">Go</button>
+    </form>
+    <div id="enter-state">pending</div>
+  </section>
+
+  <section>
+    <div id="shadow-mount"></div>
+  </section>
+
+  <script>
+    window.__state = {
+      reactValue: '',
+      reactEvents: 0,
+      selectValue: 'viewer',
+      enterSubmitted: false,
+      enterValue: '',
+      shadowInput: '',
+      shadowClicks: 0,
+    };
+
+    // React-like controlled input: mirrors React's value tracker descriptor behavior.
+    const reactInput = document.getElementById('react-input');
+    const nativeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    let trackedValue = '';
+    Object.defineProperty(reactInput, 'value', {
+      configurable: true,
+      get() { return nativeDesc.get.call(this); },
+      set(v) {
+        trackedValue = String(v);
+        return nativeDesc.set.call(this, v);
+      },
+    });
+    reactInput.addEventListener('input', () => {
+      const current = nativeDesc.get.call(reactInput);
+      if (current !== trackedValue) {
+        trackedValue = current;
+      }
+      window.__state.reactValue = current;
+      window.__state.reactEvents += 1;
+      document.getElementById('react-state').textContent = current + ':' + window.__state.reactEvents;
+    });
+
+    // Select tracking
+    const roleSelect = document.getElementById('role-select');
+    roleSelect.addEventListener('change', () => {
+      window.__state.selectValue = roleSelect.value;
+      document.getElementById('select-state').textContent = roleSelect.value;
+    });
+
+    // Enter-submit form
+    const enterForm = document.getElementById('enter-form');
+    enterForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      window.__state.enterSubmitted = true;
+      window.__state.enterValue = document.getElementById('enter-input').value;
+      document.getElementById('enter-state').textContent = 'submitted:' + window.__state.enterValue;
+    });
+
+    // Open Shadow DOM custom element
+    class OubShadowWidget extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: 'open' });
+        const wrap = document.createElement('div');
+        const inp = document.createElement('input');
+        inp.id = 'shadow-input';
+        inp.type = 'text';
+        inp.placeholder = 'Shadow input';
+        inp.addEventListener('input', () => { window.__state.shadowInput = inp.value; });
+        const btn = document.createElement('button');
+        btn.id = 'shadow-btn';
+        btn.type = 'button';
+        btn.textContent = 'Shadow Action';
+        btn.addEventListener('click', () => { window.__state.shadowClicks += 1; });
+        wrap.appendChild(inp);
+        wrap.appendChild(btn);
+        root.appendChild(wrap);
+      }
+    }
+    customElements.define('oub-shadow-widget', OubShadowWidget);
+    document.getElementById('shadow-mount').appendChild(document.createElement('oub-shadow-widget'));
+  </script>
+</body>
+</html>

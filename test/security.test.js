@@ -129,7 +129,30 @@ test('Static audit: zero auto-config.json, zero PII, pure ASCII, zero innerHTML/
 
 test('Standalone MCP server enforces read-only ceiling, 128 KiB cap, and starts loopback bridge cleanly', async () => {
   const mcpMod = await import('../mcp/browser-mcp.js');
-  assert.equal(mcpMod.TOOL_DEFS.length, 16);
+  const expectedTools = [
+    'browser_status',
+    'browser_target',
+    'browser_observe',
+    'browser_screenshot',
+    'browser_act',
+    'browser_batch',
+    'browser_wait',
+    'browser_eval',
+    'browser_file_upload',
+    'browser_handle_dialog',
+    'browser_resize',
+    'browser_pdf',
+    'browser_tabs',
+    'browser_network',
+    'browser_lineage',
+    'browser_console',
+    'browser_sources',
+    'session_vault',
+    'security_intel',
+    'browser_mail_otp',
+    'burp_inspect',
+  ];
+  assert.deepEqual(mcpMod.TOOL_DEFS.map((t) => t.name), expectedTools);
   const ro = mcpMod.createMcpEngine({ hubUrl: 'http://127.0.0.1:7788', token: 'test-token-1234567890abcdef', permission: 'read-only' });
   const denied = await ro.callTool('browser_act', { op: 'click', id: 'o1' });
   assert.equal(denied.isError, true);

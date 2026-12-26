@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Cross-Origin SSO Frame</title>
+</head>
+<body>
+  <input id="xo-input" type="text" placeholder="Cross-origin SSO input">
+  <button id="xo-btn" type="button">SSO Confirm</button>
+  <div id="xo-status">idle</div>
+  <script>
+    window.__xoState = { value: '', clicks: 0 };
+    const inp = document.getElementById('xo-input');
+    inp.addEventListener('input', () => { window.__xoState.value = inp.value; });
+    document.getElementById('xo-btn').addEventListener('click', () => {
+      window.__xoState.clicks += 1;
+      document.getElementById('xo-status').textContent = 'clicked:' + window.__xoState.clicks;
+    });
+  </script>
+</body>
+</html>
