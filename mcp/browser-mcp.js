@@ -12,6 +12,7 @@
 // - instance_id pinning (fails closed if Hub restarts/changes instance)
 // - Never prints tokens, cookies, or secrets to stdout/stderr
 import fs from 'node:fs';
+import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -585,8 +586,12 @@ export function createMcpEngine({
   standaloneBridge = null,
   autoStandalone = false,
   standalonePort = 7788,
+  scopeHosts = [],
+  scopeExplicit = false,
+  stateFile = '',
   freeBrowse = false,
   allowedExtIds = null,
+  callTimeoutMs = 30_000,
 } = {}) {
   const cliPermission = MCP_MODES.includes(permission) ? permission : 'balanced';
   const cliRank = PERM_RANK[cliPermission];
@@ -604,27 +609,41 @@ export function createMcpEngine({
   }
 
   async function ensureFallbackStandalone() {
-    if (!autoStandalone || activeStandalone) return Boolean(activeStandalone);
+    if (!autoStandalone || activeStandalone) return { ok: Boolean(activeStandalone), fatal: false };
     try {
       activeStandalone = await startStandaloneBridge({
         port: standalonePort,
-        scopeHosts: [],
+        scopeHosts,
+        scopeExplicit,
         mode: cliPermission,
         freeBrowse: Boolean(freeBrowse),
         allowedExtIds,
+        stateFile,
       });
       pinnedInstanceId = activeStandalone.instanceId;
-      process.stderr.write(`[oub-browser-mcp] hub offline; auto-started standalone bridge on 127.0.0.1:${activeStandalone.port}\n`);
-      return true;
-    } catch {
-      return false;
+      const st = activeStandalone.getState();
+      process.stderr.write(
+        `[oub-browser-mcp] hub offline; auto-started standalone bridge on 127.0.0.1:${activeStandalone.port} `
+        + `(instance=${activeStandalone.instanceId} mode=${st.mode} freeBrowse=${st.freeBrowse} paused=${st.paused} `
+        + `scopeHosts=${JSON.stringify(st.scopeHosts)})\n`
+      );
+      return { ok: true, fatal: false };
+    } catch (e) {
+      const msg = redactText(String((e && e.message) || e)).slice(0, 240);
+      const isStateErr = e && e.code === 'STATE_FILE_ERROR';
+      if (isStateErr) {
+        process.stderr.write(`[oub-browser-mcp] standalone state error: ${msg}\n`);
+      }
+      return { ok: false, fatal: isStateErr, error: msg };
     }
   }
 
   async function callHub(body) {
     let conn = resolveConn();
     if (!conn || !conn.token) {
-      if (await ensureFallbackStandalone()) conn = resolveConn();
+      const fb = await ensureFallbackStandalone();
+      if (fb.ok) conn = resolveConn();
+      else if (fb.fatal) return { ok: false, code: 'STATE_FILE_ERROR', error: fb.error };
       else return { ok: false, code: 'HUB_UNREACHABLE', error: 'OUB Hub not running or run/hub.json not found. Start oub-terminal or pass --standalone / --auto-standalone.' };
     }
     if (!isLoopbackHubUrl(conn.hubUrl)) {
@@ -632,11 +651,16 @@ export function createMcpEngine({
     }
     const payload = { ...body, allowContent: Boolean(allowContent) };
     if (pinnedInstanceId && body.op !== 'status') payload.instanceId = pinnedInstanceId;
+    const timeoutMs = Math.max(50, Number(callTimeoutMs) || 30_000);
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    if (timer.unref) timer.unref();
     try {
       const res = await fetchImpl(`${conn.hubUrl}/api/mcp/browser`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Qmux-Token': conn.token },
         body: JSON.stringify(payload),
+        signal: ac.signal,
       });
       const json = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (json && typeof json.instanceId === 'string' && !pinnedInstanceId && json.ok) {
@@ -647,10 +671,17 @@ export function createMcpEngine({
       }
       return json;
     } catch (e) {
-      if (autoStandalone && !activeStandalone && await ensureFallbackStandalone()) {
-        return callHub(body);
+      if (ac.signal.aborted) {
+        return { ok: false, code: 'HUB_TIMEOUT', error: `Hub request timed out after ${timeoutMs}ms` };
+      }
+      if (autoStandalone && !activeStandalone) {
+        const fb = await ensureFallbackStandalone();
+        if (fb.ok) return callHub(body);
+        if (fb.fatal) return { ok: false, code: 'STATE_FILE_ERROR', error: fb.error };
       }
       return { ok: false, code: 'HUB_UNREACHABLE', error: redactText(String((e && e.message) || e)).slice(0, 200) };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -988,33 +1019,55 @@ export function createMcpEngine({
 
 const APPROVAL_TTL_MS = 120_000;
 
+function makeStateError(message) {
+  const err = new Error(message);
+  err.code = 'STATE_FILE_ERROR';
+  return err;
+}
+
 function loadStandaloneState(stateFile) {
   if (!stateFile) return null;
+  let raw;
   try {
-    const raw = fs.readFileSync(stateFile, 'utf8');
-    const j = JSON.parse(raw);
-    return j && typeof j === 'object' ? j : null;
-  } catch {
-    return null;
+    raw = fs.readFileSync(stateFile, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    throw makeStateError(`Cannot read standalone state file (${stateFile}): ${err && err.code ? err.code : redactText(String((err && err.message) || err)).slice(0, 120)}`);
   }
+  let j;
+  try {
+    j = JSON.parse(raw);
+  } catch (err) {
+    throw makeStateError(`Invalid standalone state file (${stateFile}): corrupt JSON (${redactText(String((err && err.message) || err)).slice(0, 80)})`);
+  }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) {
+    throw makeStateError(`Invalid standalone state file (${stateFile}): expected a JSON object`);
+  }
+  for (const k of ['extToken', 'mcpToken', 'policyToken']) {
+    if (Object.hasOwn(j, k) && j[k] !== undefined && (typeof j[k] !== 'string' || j[k].length < 16)) {
+      throw makeStateError(`Invalid standalone state file (${stateFile}): malformed ${k}`);
+    }
+  }
+  return j;
 }
 
 function saveStandaloneState(stateFile, state) {
   if (!stateFile) return false;
+  const tmp = `${stateFile}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   try {
     fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-    const tmp = `${stateFile}.tmp-${process.pid}-${Date.now()}`;
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, stateFile);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw makeStateError(`Cannot write standalone state file (${stateFile}): ${err && err.code ? err.code : redactText(String((err && err.message) || err)).slice(0, 120)}`);
   }
 }
 
 function defaultStateFile(stateDir = '') {
   if (stateDir) return path.join(path.resolve(stateDir), 'standalone-state.json');
-  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
   return path.join(home, '.oub-cookie', 'standalone-state.json');
 }
 
@@ -1028,6 +1081,7 @@ function stricterMode(a, b) {
 export async function startStandaloneBridge({
   port = 7788,
   scopeHosts = [],
+  scopeExplicit = undefined,
   target = 'standalone',
   mode = 'balanced',
   freeBrowse = false,
@@ -1046,9 +1100,12 @@ export async function startStandaloneBridge({
     ? persisted.policyToken : crypto.randomBytes(24).toString('base64url');
   const instanceId = `standalone-${crypto.randomBytes(6).toString('hex')}`;
   const extBridge = new ExtBridge();
-  const initMode = persisted.mcpPolicy && MCP_MODES.includes(persisted.mcpPolicy.mode)
+  const cliMode = MCP_MODES.includes(mode) ? mode : 'balanced';
+  const savedMode = persisted.mcpPolicy && MCP_MODES.includes(persisted.mcpPolicy.mode)
     ? persisted.mcpPolicy.mode
-    : (MCP_MODES.includes(mode) ? mode : 'balanced');
+    : null;
+  // Explicit CLI --permission can only restrict a stricter saved mode, never relax it.
+  const initMode = savedMode ? stricterMode(savedMode, cliMode) : cliMode;
   const initAllowContent = Boolean(persisted.mcpPolicy && persisted.mcpPolicy.allowContent);
   extBridge.setMcpPolicy({ mode: initMode, allowContent: initAllowContent });
   const pinnedExtIds = Array.isArray(allowedExtIds) && allowedExtIds.length
@@ -1058,14 +1115,20 @@ export async function startStandaloneBridge({
   let activeTarget = typeof persisted.activeTarget === 'string' && persisted.activeTarget.trim()
     ? persisted.activeTarget.trim().slice(0, 80)
     : (String(target || 'standalone').trim().slice(0, 80) || 'standalone');
-  let hosts = Array.isArray(persisted.scopeHosts) && persisted.scopeHosts.length
-    ? normalizeScopeHosts(persisted.scopeHosts)
-    : normalizeScopeHosts(scopeHosts);
-  let paused = typeof persisted.paused === 'boolean' ? persisted.paused : false;
+  const savedHosts = Array.isArray(persisted.scopeHosts) ? normalizeScopeHosts(persisted.scopeHosts) : [];
+  const hasExplicitScope = typeof scopeExplicit === 'boolean'
+    ? scopeExplicit
+    : (Array.isArray(scopeHosts) && scopeHosts.length > 0);
+  // Explicit --scope replaces saved scopeHosts completely.
+  let hosts = hasExplicitScope ? normalizeScopeHosts(scopeHosts) : savedHosts;
+  // Saved STOP (paused:true) MUST survive CLI changes to scope/mode/freeBrowse.
+  let paused = persisted.paused === true;
   let policyRevision = Number.isInteger(persisted.policyRevision) && persisted.policyRevision >= 0 ? persisted.policyRevision : 0;
-  let unrestricted = typeof persisted.freeBrowse === 'boolean' ? persisted.freeBrowse : Boolean(freeBrowse);
+  // Saved freeBrowse:true MUST NOT resurrect unless --free-browse is explicitly passed.
+  let unrestricted = Boolean(freeBrowse);
   let unauthedWsCount = 0;
   const pendingApprovals = new Map();
+  const wsSockets = new Set();
   let allowedHosts = new Set();
 
   if (paused) extBridge.setPaused('all', true);
@@ -1086,7 +1149,14 @@ export async function startStandaloneBridge({
       updatedAt: new Date().toISOString(),
     });
   };
-  if (stateFile && !persisted.extToken) persistState();
+  const scopeChanged = JSON.stringify(hosts) !== JSON.stringify(savedHosts);
+  const modeChanged = savedMode !== null && initMode !== savedMode;
+  const freeChanged = typeof persisted.freeBrowse === 'boolean' && unrestricted !== persisted.freeBrowse;
+  const missingTokens = !persisted.extToken || !persisted.mcpToken || !persisted.policyToken;
+  if (stateFile && (missingTokens || scopeChanged || modeChanged || freeChanged)) {
+    if (scopeChanged || modeChanged || freeChanged) policyRevision++;
+    persistState();
+  }
 
   const isLoopbackPeer = (peer) => peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
   const isAllowedOrigin = (origin, isExtRoute) => {
@@ -1224,6 +1294,7 @@ export async function startStandaloneBridge({
 
   const server = http.createServer((req, res) => {
     const answer = (code, obj) => {
+      if (res.writableEnded || res.destroyed) return;
       res.writeHead(code, {
         'Content-Type': 'application/json; charset=utf-8',
         'X-Content-Type-Options': 'nosniff',
@@ -1270,6 +1341,7 @@ export async function startStandaloneBridge({
     });
     req.on('end', async () => {
       if (aborted) return;
+      try {
       let body = {};
       try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { answer(400, { ok: false, error: 'invalid json' }); return; }
       if (u.pathname === '/api/ext/heartbeat') {
@@ -1400,10 +1472,21 @@ export async function startStandaloneBridge({
             answer(403, { ok: false, code: 'PAUSED', error: 'Paused (STOP is active); human resume required in Side Panel', instanceId });
             return;
           }
+          if (res.writableEnded || res.destroyed) return;
           const p = body.params && typeof body.params === 'object' ? { ...body.params } : {};
           // Strip caller-supplied requireConfirm: false so extension policy always decides.
           if (p.requireConfirm === false) delete p.requireConfirm;
-          const r = await extBridge.enqueueAction('drive', p, 25_000, { account: p.slot || null });
+          const beforeIds = new Set(extBridge._actions.map((a) => a.id));
+          const actionPromise = extBridge.enqueueAction('drive', p, 25_000, { account: p.slot || null });
+          const added = extBridge._actions.find((a) => !beforeIds.has(a.id));
+          const onClose = () => {
+            if (!res.writableEnded && added) {
+              extBridge.completeAction(added.id, { ok: false, code: 'CLIENT_ABORTED', error: 'client aborted request' });
+            }
+          };
+          res.once('close', onClose);
+          const r = await actionPromise;
+          res.off('close', onClose);
           answer(r && r.ok ? 200 : 400, { instanceId, mcpPolicy: extBridge.getMcpPolicy(), ...r });
           return;
         }
@@ -1411,8 +1494,18 @@ export async function startStandaloneBridge({
         return;
       }
       answer(404, { ok: false, error: 'unknown route' });
+      } catch (err) {
+        const isStateErr = err && err.code === 'STATE_FILE_ERROR';
+        const msg = redactText(String((err && err.message) || err)).slice(0, 200);
+        process.stderr.write(`[oub-browser-mcp] request error: ${msg}\n`);
+        answer(500, { ok: false, code: isStateErr ? 'STATE_FILE_ERROR' : 'INTERNAL_ERROR', error: msg });
+      }
     });
   });
+
+  // Prevent Node's default 5s idle keep-alive close from racing client reuse after dialog/pacer pauses.
+  server.keepAliveTimeout = 60_000;
+  server.headersTimeout = 65_000;
 
   server.on('upgrade', (req, socket, head) => {
     const peer = socket.remoteAddress;
@@ -1425,6 +1518,8 @@ export async function startStandaloneBridge({
     if (unauthedWsCount >= maxUnauthedWs) { rejectUpgrade(socket, 503); return; }
     const ws = acceptUpgrade(req, socket, head, { maxMessage: 4 << 20 });
     if (!ws) return;
+    const sockRec = { ws, socket };
+    wsSockets.add(sockRec);
     unauthedWsCount++;
     let authed = false;
     let extId = null;
@@ -1470,7 +1565,7 @@ export async function startStandaloneBridge({
         return;
       }
     });
-    ws.on('close', () => { clearTimeout(t); decUnauthed(); if (extId) extBridge.detachSocket(extId, ws); });
+    ws.on('close', () => { clearTimeout(t); wsSockets.delete(sockRec); decUnauthed(); if (extId) extBridge.detachSocket(extId, ws); });
   });
 
   await new Promise((resolve, reject) => {
@@ -1490,9 +1585,27 @@ export async function startStandaloneBridge({
       pendingApprovals.delete(id);
       return applyApproval(rec);
     },
-    getState: () => ({ activeTarget, scopeHosts: hosts.slice(), freeBrowse: unrestricted, paused, pendingApprovals: [...pendingApprovals.values()] }),
+    getState: () => ({
+      activeTarget,
+      scopeHosts: hosts.slice(),
+      mode: extBridge.getMcpPolicy().mode,
+      freeBrowse: unrestricted,
+      paused,
+      pendingApprovals: [...pendingApprovals.values()],
+    }),
     conn: () => ({ hubUrl: `http://127.0.0.1:${boundPort}`, token: mcpToken }),
-    close: () => new Promise((r) => server.close(() => r())),
+    close: () => new Promise((r) => {
+      for (const a of extBridge._actions.slice()) {
+        extBridge.completeAction(a.id, { ok: false, code: 'BRIDGE_CLOSING', error: 'bridge closed' });
+      }
+      for (const rec of wsSockets) {
+        try { rec.ws.close(1001, 'bridge closing'); } catch { /* ignore */ }
+        try { if (rec.socket && !rec.socket.destroyed) rec.socket.destroy(); } catch { /* ignore */ }
+      }
+      wsSockets.clear();
+      server.close(() => r());
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    }),
   };
 }
 
@@ -1587,7 +1700,7 @@ function attachStdio(engine) {
 }
 
 function parseCliArgs(argv) {
-  const out = { permission: 'balanced', allowContent: false, allowedDir: '', extIds: [], hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, pair: false, stateFile: '', stateDir: '', port: 7788, scope: [], printConfig: '' };
+  const out = { permission: 'balanced', allowContent: false, allowedDir: '', extIds: [], hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, pair: false, stateFile: '', stateDir: '', port: 7788, scope: [], scopeExplicit: false, printConfig: '' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--permission' && argv[i + 1]) out.permission = argv[++i];
@@ -1600,13 +1713,16 @@ function parseCliArgs(argv) {
     else if (a === '--auto-standalone') out.autoStandalone = true;
     else if (a === '--free-browse') out.freeBrowse = true;
     else if (a === '--pair') out.pair = true;
-    else if (a === '--state-file' && argv[i + 1]) out.stateFile = argv[++i];
-    else if (a === '--state-dir' && argv[i + 1]) out.stateDir = argv[++i];
+    else if (a === '--state-file' && i + 1 < argv.length) out.stateFile = argv[++i];
+    else if (a === '--state-dir' && i + 1 < argv.length) out.stateDir = argv[++i];
     else if (a === '--port' && argv[i + 1] !== undefined) {
       const n = Number(argv[++i]);
       if (Number.isInteger(n) && n >= 0 && n <= 65535) out.port = n;
     }
-    else if (a === '--scope' && argv[i + 1]) out.scope = String(argv[++i]).split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--scope' && i + 1 < argv.length) {
+      out.scopeExplicit = true;
+      out.scope = String(argv[++i]).split(',').map((s) => s.trim()).filter(Boolean);
+    }
     else if (a === '--print-config') out.printConfig = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : 'opencode';
   }
   return out;
@@ -1619,62 +1735,83 @@ if (isMain) {
     process.stdout.write(printClientConfig(opts.printConfig) + '\n');
     process.exit(0);
   }
-  const stateFile = opts.stateFile || (opts.stateDir || opts.pair ? defaultStateFile(opts.stateDir) : '');
+  const stateFile = opts.stateFile || (opts.stateDir || opts.pair || opts.standalone || opts.autoStandalone ? defaultStateFile(opts.stateDir) : '');
   if (opts.pair) {
-    const existing = loadStandaloneState(stateFile) || {};
-    const paired = {
-      version: 1,
-      extToken: existing.extToken || crypto.randomBytes(24).toString('base64url'),
-      mcpToken: existing.mcpToken || crypto.randomBytes(24).toString('base64url'),
-      policyToken: existing.policyToken || crypto.randomBytes(24).toString('base64url'),
-      activeTarget: existing.activeTarget || 'standalone',
-      scopeHosts: Array.isArray(existing.scopeHosts) ? existing.scopeHosts : normalizeScopeHosts(opts.scope),
-      freeBrowse: Boolean(existing.freeBrowse),
-      paused: Boolean(existing.paused),
-      policyRevision: Number.isInteger(existing.policyRevision) ? existing.policyRevision : 0,
-      mcpPolicy: existing.mcpPolicy || { mode: opts.permission, allowContent: false },
-      updatedAt: new Date().toISOString(),
-    };
-    saveStandaloneState(stateFile, paired);
-    process.stdout.write([
-      'OUB Cookie Standalone Pairing Initialized',
-      `State file : ${stateFile}`,
-      `Bridge URL : http://127.0.0.1:${opts.port}`,
-      `Ext Token  : ${paired.extToken}`,
-      `Policy Tok : ${paired.policyToken}`,
-      'Paste Ext Token and Policy Token into Side Panel > MCP/AI, then click Save & Connect MCP.',
-      'NOTE: Never share these tokens or paste them into agent chats/URLs.',
-    ].join('\n') + '\n');
-    process.exit(0);
+    try {
+      const existing = loadStandaloneState(stateFile) || {};
+      const paired = {
+        version: 1,
+        extToken: existing.extToken || crypto.randomBytes(24).toString('base64url'),
+        mcpToken: existing.mcpToken || crypto.randomBytes(24).toString('base64url'),
+        policyToken: existing.policyToken || crypto.randomBytes(24).toString('base64url'),
+        activeTarget: existing.activeTarget || 'standalone',
+        scopeHosts: opts.scopeExplicit
+          ? normalizeScopeHosts(opts.scope)
+          : (Array.isArray(existing.scopeHosts) ? normalizeScopeHosts(existing.scopeHosts) : []),
+        freeBrowse: Boolean(opts.freeBrowse),
+        paused: Boolean(existing.paused),
+        policyRevision: Number.isInteger(existing.policyRevision) ? existing.policyRevision : 0,
+        mcpPolicy: existing.mcpPolicy || { mode: MCP_MODES.includes(opts.permission) ? opts.permission : 'balanced', allowContent: false },
+        updatedAt: new Date().toISOString(),
+      };
+      saveStandaloneState(stateFile, paired);
+      process.stdout.write([
+        'OUB Cookie Standalone Pairing Initialized',
+        `State file : ${stateFile}`,
+        `Bridge URL : http://127.0.0.1:${opts.port}`,
+        `Ext Token  : ${paired.extToken}`,
+        `Policy Tok : ${paired.policyToken}`,
+        'Paste Ext Token and Policy Token into Side Panel > MCP/AI, then click Save & Connect MCP.',
+        'NOTE: Never share these tokens or paste them into agent chats/URLs.',
+      ].join('\n') + '\n');
+      process.exit(0);
+    } catch (e) {
+      process.stderr.write(`[oub-browser-mcp] pairing failed: ${redactText(String((e && e.message) || e))}\n`);
+      process.exit(1);
+    }
   }
   (async () => {
     let standaloneBridge = null;
+    if (opts.autoStandalone && !opts.standalone && stateFile) {
+      // Fail loudly at startup if the default/configured state file is corrupt or unreadable.
+      loadStandaloneState(stateFile);
+    }
     if (opts.standalone) {
       standaloneBridge = await startStandaloneBridge({
         port: opts.port,
         scopeHosts: opts.scope,
+        scopeExplicit: opts.scopeExplicit,
         mode: opts.permission,
         freeBrowse: opts.freeBrowse,
         allowedExtIds: opts.extIds.length ? opts.extIds : null,
         stateFile,
       });
-      process.stderr.write(`[oub-browser-mcp] standalone bridge on 127.0.0.1:${standaloneBridge.port} (instance=${standaloneBridge.instanceId})\n`);
+      const st = standaloneBridge.getState();
+      process.stderr.write(
+        `[oub-browser-mcp] standalone bridge on 127.0.0.1:${standaloneBridge.port} `
+        + `(instance=${standaloneBridge.instanceId} mode=${st.mode} freeBrowse=${st.freeBrowse} paused=${st.paused} `
+        + `scopeHosts=${JSON.stringify(st.scopeHosts)})\n`
+      );
     }
+    const effectivePermission = standaloneBridge ? standaloneBridge.getState().mode : opts.permission;
     const engine = createMcpEngine({
       hubUrl: opts.hubUrl,
       runDir: opts.runDir,
-      permission: opts.permission,
+      permission: effectivePermission,
       allowContent: opts.allowContent,
       allowedDir: opts.allowedDir,
       standaloneBridge,
       autoStandalone: opts.autoStandalone,
       standalonePort: opts.port,
+      scopeHosts: opts.scope,
+      scopeExplicit: opts.scopeExplicit,
+      stateFile,
       freeBrowse: opts.freeBrowse,
       allowedExtIds: opts.extIds.length ? opts.extIds : null,
     });
     attachStdio(engine);
   })().catch((e) => {
-    process.stderr.write(`[oub-browser-mcp] startup failed: ${String((e && e.message) || e)}\n`);
+    process.stderr.write(`[oub-browser-mcp] startup failed: ${redactText(String((e && e.message) || e))}\n`);
     process.exit(1);
   });
 }

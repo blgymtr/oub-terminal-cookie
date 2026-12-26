@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 1.6 Shadow DOM inside Same-Origin Frame</title>
+  <style>
+    body { margin: 0; padding: 0; }
+    #host { position: absolute; left: 10px; top: 10px; width: 220px; height: 60px; }
+  </style>
+</head>
+<body>
+  <div id="host"></div>
+  <script>
+    const host = document.getElementById('host');
+    const sr = host.attachShadow({ mode: 'open' });
+    const btn = document.createElement('button');
+    btn.id = 'frame-shadow-delete';
+    btn.type = 'button';
+    btn.textContent = 'Delete account';
+    btn.style.cssText = 'position:absolute;left:0;top:0;width:200px;height:48px;background:#dc2626;color:#fff;border:2px solid #7f1d1d;';
+    window.__frameShadowClicks = 0;
+    btn.addEventListener('click', () => { window.__frameShadowClicks += 1; });
+    sr.appendChild(btn);
+  </script>
+</body>
+</html>

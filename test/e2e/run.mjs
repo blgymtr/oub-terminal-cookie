@@ -142,8 +142,9 @@ class WritePacer {
   }
 }
 
-async function runStandaloneSmoke() {
-  const client = new McpStdioClient(['--standalone', '--permission', 'auto', '--port', '0', '--scope', 'app.acme.example']);
+async function runStandaloneSmoke(tmpRoot) {
+  const smokeState = path.join(tmpRoot, 'smoke-state.json');
+  const client = new McpStdioClient(['--standalone', '--permission', 'auto', '--port', '0', '--scope', 'app.acme.example', '--state-file', smokeState]);
   try {
     const init = await client.request('initialize', {
       protocolVersion: '2024-11-05',
@@ -216,7 +217,7 @@ async function main() {
   };
 
   try {
-    standaloneSmoke = await runStandaloneSmoke();
+    standaloneSmoke = await runStandaloneSmoke(tmpRoot);
 
     server = await startFixtureServer({ port: 0 });
     bridge = await startStandaloneBridge({
@@ -311,7 +312,21 @@ async function main() {
       throw new Error(`Extension did not pair over WebSocket: ${JSON.stringify(lastStatus)}`);
     }
 
-    // Close helper pairing page so active tab is unambiguously the target page.
+    // Close helper pairing page only after switching real Side Panel mode to auto
+    // (bridge starts in auto mode; saving credentials pushes default balanced until selected).
+    await pairPage.click('#mcpModeGrid .mode-btn[data-mode="auto"]');
+    let modeAutoConfirmed = false;
+    for (let i = 0; i < 20; i++) {
+      const st = await mcp.callTool('browser_status', {});
+      if (st.data && st.data.mcpPolicy && st.data.mcpPolicy.mode === 'auto') {
+        modeAutoConfirmed = true;
+        break;
+      }
+      await sleep(150);
+    }
+    if (!modeAutoConfirmed) {
+      throw new Error('Side Panel auto mode did not sync to bridge before closing pairing page');
+    }
     await pairPage.close();
     await page.bringToFront();
 

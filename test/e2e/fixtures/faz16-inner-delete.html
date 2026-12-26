@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 1.6 Inner Delete</title>
+  <style>
+    body { margin: 0; padding: 0; font-family: system-ui, sans-serif; }
+    #inner-delete-btn {
+      position: absolute; left: 10px; top: 10px; width: 180px; height: 48px;
+      background: #dc2626; color: #fff; border: 2px solid #7f1d1d; font-size: 14px;
+    }
+    #inner-safe-btn {
+      position: absolute; left: 210px; top: 10px; width: 140px; height: 48px;
+      background: #e2e8f0; color: #0f172a; border: 2px solid #334155; font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+  <button id="inner-delete-btn" type="button">Delete account</button>
+  <button id="inner-safe-btn" type="button">Refresh view</button>
+  <script>
+    window.__innerState = { deleteClicks: 0, safeClicks: 0 };
+    document.getElementById('inner-delete-btn').addEventListener('click', () => {
+      window.__innerState.deleteClicks += 1;
+    });
+    document.getElementById('inner-safe-btn').addEventListener('click', () => {
+      window.__innerState.safeClicks += 1;
+    });
+  </script>
+</body>
+</html>

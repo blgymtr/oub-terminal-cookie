@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 1.6 Deep Nesting Frame</title>
+  <style>
+    body { margin: 0; padding: 0; }
+    iframe { position: absolute; left: 2px; top: 2px; width: 96%; height: 92%; border: 1px solid #64748b; }
+    button { position: absolute; left: 10px; top: 10px; width: 120px; height: 32px; }
+  </style>
+</head>
+<body>
+  <div id="slot"></div>
+  <script>
+    const sp = new URLSearchParams(location.search);
+    const d = Number(sp.get('d') || '0');
+    const slot = document.getElementById('slot');
+    if (d > 0) {
+      const f = document.createElement('iframe');
+      f.id = 'depth-frame-' + d;
+      f.src = '/faz16-depth-frame.html?d=' + (d - 1);
+      slot.appendChild(f);
+    } else {
+      const b = document.createElement('button');
+      b.id = 'depth-leaf-btn';
+      b.type = 'button';
+      b.textContent = 'Leaf Safe';
+      slot.appendChild(b);
+    }
+  </script>
+</body>
+</html>

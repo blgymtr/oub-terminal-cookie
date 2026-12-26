@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 1.6 Point-Check Matrix</title>
+  <style>
+    body { margin: 0; padding: 12px; font-family: system-ui, sans-serif; }
+    .row { margin-bottom: 10px; }
+    iframe { width: 430px; height: 120px; border: 4px solid #334155; padding: 6px; background: #fff; box-sizing: content-box; display: block; }
+    #shadow-xo-host { width: 430px; height: 100px; display: block; border: 2px solid #0f172a; }
+    #depth-frame { width: 430px; height: 140px; padding: 2px; border: 1px solid #475569; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <iframe id="so-delete-frame" src="/faz16-inner-delete.html" title="Plain SO Delete Frame"></iframe>
+  </div>
+  <div class="row">
+    <iframe id="nested-so-frame" src="/faz16-nested-frame.html" title="Nested SO Delete Frame"></iframe>
+  </div>
+  <div class="row">
+    <div id="shadow-xo-host"></div>
+  </div>
+  <div class="row">
+    <iframe id="so-shadow-delete-frame" src="/faz16-shadow-delete-frame.html" title="SO Shadow Delete Frame"></iframe>
+  </div>
+  <div class="row">
+    <iframe id="depth-frame" src="/faz16-depth-frame.html?d=10" title="Deep Nested Frame"></iframe>
+  </div>
+  <script>
+    const xoHost = document.getElementById('shadow-xo-host');
+    const xoRoot = xoHost.attachShadow({ mode: 'open' });
+    const xoFrame = document.createElement('iframe');
+    xoFrame.id = 'shadow-xo-iframe';
+    xoFrame.src = 'http://sso.other.example:__PORT__/sso-frame.html';
+    xoFrame.style.cssText = 'width:400px;height:80px;border:2px solid #dc2626;display:block;';
+    xoRoot.appendChild(xoFrame);
+  </script>
+</body>
+</html>

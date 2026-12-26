@@ -87,8 +87,9 @@
     try { s = getComputedStyle(el); } catch { return true; }
     return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
   }
+  const MAX_DEEP_DEPTH = 8;
   function queryAllDeep(sel, root = document, depth = 0, out = []) {
-    if (!root || depth > 4 || out.length >= 400) return out;
+    if (!root || depth > MAX_DEEP_DEPTH || out.length >= 400) return out;
     try {
       for (const n of root.querySelectorAll(sel)) {
         out.push(n);
@@ -295,10 +296,16 @@
   }
   const G = typeof globalThis !== 'undefined' && globalThis.OubGuards ? globalThis.OubGuards : null;
   const DESTRUCTIVE_CLICK_RE = (G && G.DESTRUCTIVE_CLICK_RE) || /\b(delete\s+(?:my\s+)?account|remove\s+(?:my\s+)?account|close\s+(?:my\s+)?account|deactivate\s+(?:my\s+)?account|delete\s+(?:org|organization|workspace|team|project|all|repository|repo|database|cluster|bucket)|erase\s+(?:all|account|data|workspace|org|organization|project)|wipe\s+all|purge\s+all|reset\s+all|factory\s+reset|permanently\s+delete|confirm\s+delete|destroy\s+(?:all|workspace|account|cluster|database|project)|terminate\s+account|confirm\s+purchase|place\s+order|complete\s+order|buy\s+now|checkout|pay\s+now|send\s+payment|wire\s+transfer|transfer\s+(?:funds|money|ownership)|withdraw\s+all|revoke\s+all|cancel\s+subscription|drop\s+(?:table|database|schema|collection|all))\b/i;
+  function textOf(el) {
+    if (!el) return '';
+    const inner = el.innerText;
+    if (inner !== undefined && inner !== null) return String(inner);
+    return el.textContent ? String(el.textContent) : '';
+  }
   function elementLabel(el) {
     if (!el || !el.getAttribute) return '';
     const parts = [
-      el.innerText,
+      textOf(el),
       el.value,
       el.getAttribute('aria-label'),
       el.getAttribute('title'),
@@ -306,45 +313,160 @@
       el.getAttribute('formaction'),
     ];
     if (el.id) {
+      const root = (el.getRootNode && el.getRootNode()) || el.ownerDocument || document;
+      const esc = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(el.id) : String(el.id).replace(/([^a-zA-Z0-9_-])/g, '\\$1');
       try {
-        const lblFor = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-        if (lblFor && lblFor.innerText) parts.push(lblFor.innerText);
+        let lblFor = root && root.querySelector ? root.querySelector(`label[for="${esc}"]`) : null;
+        if (!lblFor && el.ownerDocument && el.ownerDocument !== root && el.ownerDocument.querySelector) {
+          lblFor = el.ownerDocument.querySelector(`label[for="${esc}"]`);
+        }
+        if (lblFor) {
+          const lt = textOf(lblFor);
+          if (lt) parts.push(lt);
+        }
       } catch { /* ignore */ }
     }
     try {
       const wrapLabel = el.closest && el.closest('label');
-      if (wrapLabel && wrapLabel.innerText) parts.push(wrapLabel.innerText);
+      if (wrapLabel) {
+        const wt = textOf(wrapLabel);
+        if (wt) parts.push(wt);
+      }
     } catch { /* ignore */ }
     return parts.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 240);
   }
+  const INTERACTIVE_ANCESTOR_TAGS = new Set(['BUTTON', 'A', 'LABEL', 'SUMMARY']);
+  const INTERACTIVE_ANCESTOR_ROLES = new Set(['button', 'link', 'checkbox', 'radio', 'menuitem', 'switch']);
   function destructiveReason(el) {
     if (!el) return '';
-    const own = elementLabel(el);
-    if (DESTRUCTIVE_CLICK_RE.test(own)) return own.slice(0, 80);
-    try {
-      const form = el.form || (el.closest && el.closest('form'));
-      if (form) {
-        const formMeta = [
-          form.getAttribute('action'),
-          form.getAttribute('aria-label'),
-          form.getAttribute('name'),
-          form.id,
-        ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
-        if (formMeta && DESTRUCTIVE_CLICK_RE.test(formMeta)) return formMeta.slice(0, 80);
+    const visited = new Set();
+    let cur = el;
+    let hops = 0;
+    while (cur && hops <= MAX_DEEP_DEPTH && !visited.has(cur)) {
+      visited.add(cur);
+      const tag = String(cur.tagName || '').toUpperCase();
+      if (tag === 'FORM' || tag === 'BODY' || tag === 'HTML') break;
+      const own = elementLabel(cur);
+      if (own && DESTRUCTIVE_CLICK_RE.test(own)) return own.slice(0, 80);
+      try {
+        const form = cur.form || (cur.closest && cur.closest('form'));
+        if (form) {
+          const formMeta = [
+            form.getAttribute && form.getAttribute('action'),
+            form.getAttribute && form.getAttribute('aria-label'),
+            form.getAttribute && form.getAttribute('name'),
+            form.id,
+          ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+          if (formMeta && DESTRUCTIVE_CLICK_RE.test(formMeta)) return formMeta.slice(0, 80);
+        }
+      } catch { /* ignore */ }
+      const role = cur.getAttribute ? String(cur.getAttribute('role') || '').toLowerCase() : '';
+      if (cur === el || INTERACTIVE_ANCESTOR_TAGS.has(tag) || INTERACTIVE_ANCESTOR_ROLES.has(role)) {
+        cur = cur.parentElement || null;
+        hops++;
+        continue;
       }
-    } catch { /* ignore */ }
+      break;
+    }
     return '';
   }
-  function deepElementFromPoint(x, y) {
-    let cur = document.elementFromPoint(x, y);
+  function deepActiveElement() {
+    let cur = document.activeElement;
+    const visited = new Set();
     let depth = 0;
-    while (cur && cur.shadowRoot && depth < 5) {
-      const inner = cur.shadowRoot.elementFromPoint(x, y);
-      if (!inner || inner === cur) break;
-      cur = inner;
-      depth++;
+    while (cur && depth < MAX_DEEP_DEPTH && !visited.has(cur)) {
+      visited.add(cur);
+      if (cur.shadowRoot && cur.shadowRoot.activeElement && cur.shadowRoot.activeElement !== cur) {
+        cur = cur.shadowRoot.activeElement;
+        depth++;
+        continue;
+      }
+      const tag = String(cur.tagName || '').toUpperCase();
+      if (tag === 'IFRAME' || tag === 'FRAME') {
+        let sameDoc = null;
+        try { sameDoc = cur.contentDocument; } catch { sameDoc = null; }
+        if (sameDoc && sameDoc.activeElement && sameDoc.activeElement !== cur) {
+          cur = sameDoc.activeElement;
+          depth++;
+          continue;
+        }
+      }
+      break;
     }
     return cur;
+  }
+  function pointCheckAt(rawX, rawY) {
+    let curDoc = document;
+    let curX = Number(rawX) || 0;
+    let curY = Number(rawY) || 0;
+    if (!curDoc || typeof curDoc.elementFromPoint !== 'function') {
+      return { ok: false, verified: false, reason: 'document.elementFromPoint unavailable' };
+    }
+    let cur = curDoc.elementFromPoint(curX, curY);
+    if (!cur) return { ok: false, verified: false, reason: 'no element at point' };
+    let depth = 0;
+    const visited = new Set();
+    while (cur) {
+      if (visited.has(cur)) break;
+      visited.add(cur);
+      const tag = String(cur.tagName || '').toUpperCase();
+      if (tag === 'FRAME' || tag === 'OBJECT' || tag === 'EMBED') {
+        return { ok: false, verified: false, crossOriginFrame: true, reason: `embedded ${tag.toLowerCase()} at point` };
+      }
+      if (tag === 'IFRAME') {
+        let sameOriginDoc = null;
+        try { sameOriginDoc = cur.contentDocument; } catch { sameOriginDoc = null; }
+        if (!sameOriginDoc || typeof sameOriginDoc.elementFromPoint !== 'function') {
+          return { ok: false, verified: false, crossOriginFrame: true, reason: 'cross-origin iframe at point' };
+        }
+        if (depth >= MAX_DEEP_DEPTH) {
+          return { ok: false, verified: false, depthExceeded: true, reason: `max point-check depth exceeded (${MAX_DEEP_DEPTH})` };
+        }
+        const rect = cur.getBoundingClientRect ? cur.getBoundingClientRect() : { left: 0, top: 0 };
+        const win = curDoc.defaultView || window;
+        let borderL = Number(cur.clientLeft) || 0;
+        let borderT = Number(cur.clientTop) || 0;
+        let padL = 0;
+        let padT = 0;
+        try {
+          const st = win && win.getComputedStyle ? win.getComputedStyle(cur) : null;
+          if (st) {
+            const bl = parseFloat(st.borderLeftWidth);
+            const bt = parseFloat(st.borderTopWidth);
+            if (Number.isFinite(bl)) borderL = bl;
+            if (Number.isFinite(bt)) borderT = bt;
+            padL = parseFloat(st.paddingLeft) || 0;
+            padT = parseFloat(st.paddingTop) || 0;
+          }
+        } catch { /* ignore */ }
+        curX = curX - (Number(rect.left) || 0) - borderL - padL;
+        curY = curY - (Number(rect.top) || 0) - borderT - padT;
+        curDoc = sameOriginDoc;
+        depth++;
+        const nextEl = curDoc.elementFromPoint(curX, curY);
+        if (!nextEl) return { ok: false, verified: false, reason: 'no element at point inside iframe' };
+        cur = nextEl;
+        continue;
+      }
+      if (cur.shadowRoot && typeof cur.shadowRoot.elementFromPoint === 'function') {
+        const inner = cur.shadowRoot.elementFromPoint(curX, curY);
+        if (inner && inner !== cur) {
+          if (depth >= MAX_DEEP_DEPTH) {
+            return { ok: false, verified: false, depthExceeded: true, reason: `max point-check depth exceeded (${MAX_DEEP_DEPTH})` };
+          }
+          cur = inner;
+          depth++;
+          continue;
+        }
+      }
+      break;
+    }
+    const finalTag = cur ? String(cur.tagName || '').toUpperCase() : '';
+    if (!cur || finalTag === 'IFRAME' || finalTag === 'FRAME' || finalTag === 'OBJECT' || finalTag === 'EMBED') {
+      return { ok: false, verified: false, crossOriginFrame: finalTag !== '', reason: 'unverifiable embedded element at point' };
+    }
+    const dReason = destructiveReason(cur);
+    return { ok: true, verified: true, destructive: Boolean(dReason), label: dReason || '', depth };
   }
   function isHostAllowedForContent(rawUrl, msg) {
     if (!G) return /^https?:\/\//i.test(String(rawUrl || ''));
@@ -377,8 +499,9 @@
       else if (op === 'select') { if (!el) return { ok: false, error: 'element not found' }; el.value = String(msg.value == null ? '' : msg.value); el.dispatchEvent(new Event('change', { bubbles: true })); }
       else if (op === 'press') {
         const key = String(msg.key || 'Enter');
-        const node = el || document.activeElement || document.body;
-        if (key === 'Enter' || key === ' ') {
+        const kLow = key.toLowerCase();
+        const node = el || deepActiveElement() || document.body;
+        if (kLow === 'enter' || key === ' ' || kLow === 'space' || kLow === 'spacebar') {
           const dReason = destructiveReason(node);
           if (dReason) {
             return { ok: false, error: `Refused destructive/financial key press (${key} on "${dReason.slice(0, 60)}") -- requires explicit human action` };
@@ -386,7 +509,10 @@
           try {
             const form = node.form || (node.closest && node.closest('form'));
             if (form) {
-              const submits = form.querySelectorAll('button[type="submit"],button:not([type]),input[type="submit"]');
+              const submitSel = 'button[type="submit"],button:not([type]),input[type="submit"]';
+              const directSubmits = form.querySelectorAll ? [...form.querySelectorAll(submitSel)] : [];
+              const deepSubmits = queryAllDeep(submitSel, form);
+              const submits = [...new Set([...directSubmits, ...deepSubmits])];
               for (const sb of submits) {
                 const sr = destructiveReason(sb);
                 if (sr) {
@@ -427,7 +553,7 @@
       }
       else if (op === 'text') { if (!el) return { ok: false, error: 'element not found' }; return { ok: true, op, text: (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 2000) }; }
       else if (op === 'drag') {
-        const to = elById(msg.to) || (msg.toSelector ? (() => { try { return document.querySelector(String(msg.toSelector)); } catch { return null; } })() : null);
+        const to = elById(msg.to) || (msg.toSelector ? (() => { try { return queryAllDeep(String(msg.toSelector))[0] || null; } catch { return null; } })() : null);
         if (!el || !to) return { ok: false, error: 'drag needs a source and a target element' };
         const dSrc = destructiveReason(el);
         const dDst = destructiveReason(to);
@@ -534,24 +660,7 @@
     if (msg.type === 'oub-wait') { waitForCondition(msg).then((r) => sendResponse(r)); return true; }
     if (msg.type === 'oub-batch') { runBatch(msg.steps, msg.settleMs, { scopeHosts: msg.scopeHosts, freeBrowse: msg.freeBrowse }).then((r) => sendResponse(r)); return true; }
     if (msg.type === 'oub-point-check') {
-      const x = Number(msg.x) || 0;
-      const y = Number(msg.y) || 0;
-      const topEl = document.elementFromPoint(x, y);
-      if (topEl && topEl.tagName === 'IFRAME') {
-        let sameOriginDoc = null;
-        try { sameOriginDoc = topEl.contentDocument; } catch { sameOriginDoc = null; }
-        if (!sameOriginDoc) {
-          sendResponse({ ok: false, verified: false, crossOriginFrame: true, reason: 'cross-origin iframe at point' });
-          return false;
-        }
-      }
-      const el = deepElementFromPoint(x, y);
-      if (!el) {
-        sendResponse({ ok: false, verified: false, reason: 'no element at point' });
-        return false;
-      }
-      const dReason = destructiveReason(el);
-      sendResponse({ ok: true, verified: true, destructive: Boolean(dReason), label: dReason || '' });
+      sendResponse(pointCheckAt(msg.x, msg.y));
       return false;
     }
     if (msg.type === 'oub-act') { sendResponse(performAct(msg)); return false; }
