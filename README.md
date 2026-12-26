@@ -27,7 +27,7 @@ Playwright launches a clean automation Chromium (`webdriver` signals) that hits 
 | **Speed (`<15 ms`)** | Persistent loopback `/ext-ws` WebSocket bridge + 15-step `browser_batch` macros (cuts form/flow LLM turns by 4x-6x). |
 | **Skyvern-Style Grounding** | `browser_observe` returns stable element IDs (`o1..oN`) with `[x,y,w,h]` bounding boxes, recent network/console deltas, and optional **Set-of-Marks (`annotate: true`)** JPEG screenshots. |
 | **REB-Lite Forensics** | Live JS **Request Lineage** (`browser_lineage`: exact file/stack frame behind every `fetch`/`XHR` call), loaded JS/Wasm inventory (`browser_sources`), and `browser_console`. |
-| **4 Live Permission Modes** | Flip live between `read-only`, `ask`, `balanced`, and `auto` right inside the Side Panel without restarting OpenCode. |
+| **4 Live Permission Modes** | Flip live between `read-only`, `ask`, `balanced` (default), and `auto` right inside the Side Panel without restarting OpenCode. `eval`, `file-upload`, `scope`, and `STOP` remain human-gated. |
 | **Bug Bounty Vault & Audit** | Local A/B/C multi-account session vault, JWT crypto/claim inspector, live scoped Cookie editor, passive DOM-XSS/cookie-reflection/WCD signals, and optional BYO-AI (Ollama / OpenRouter / DeepSeek / OpenAI). |
 | **Hard Fail-Closed Guardrails** | Strict `scopeHosts` allowlist + permanent `PROTECTED_HOSTS` (Gmail, banks, GitHub, bounty platforms, password managers), `DESTRUCTIVE_CLICK_RE`, 128 KiB MCP budget, content withholding (`{"omitted":"content"}`), and instant red `STOP`. |
 
@@ -54,7 +54,8 @@ node mcp/browser-mcp.js --print-config opencode
 node mcp/browser-mcp.js --print-config claude
 
 # Or start the standalone loopback MCP server directly
-node mcp/browser-mcp.js --standalone --port 7788 --permission auto
+node mcp/browser-mcp.js --pair --port 7788
+node mcp/browser-mcp.js --standalone --port 7788 --permission balanced
 ```
 
 3. **Run local security & MCP verification:**

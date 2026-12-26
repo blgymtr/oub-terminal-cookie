@@ -986,6 +986,44 @@ export function createMcpEngine({
   };
 }
 
+const APPROVAL_TTL_MS = 120_000;
+
+function loadStandaloneState(stateFile) {
+  if (!stateFile) return null;
+  try {
+    const raw = fs.readFileSync(stateFile, 'utf8');
+    const j = JSON.parse(raw);
+    return j && typeof j === 'object' ? j : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStandaloneState(stateFile, state) {
+  if (!stateFile) return false;
+  try {
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    const tmp = `${stateFile}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, stateFile);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function defaultStateFile(stateDir = '') {
+  if (stateDir) return path.join(path.resolve(stateDir), 'standalone-state.json');
+  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  return path.join(home, '.oub-cookie', 'standalone-state.json');
+}
+
+function stricterMode(a, b) {
+  const ra = Object.hasOwn(PERM_RANK, a) ? PERM_RANK[a] : PERM_RANK.balanced;
+  const rb = Object.hasOwn(PERM_RANK, b) ? PERM_RANK[b] : PERM_RANK.balanced;
+  return ra <= rb ? (Object.hasOwn(PERM_RANK, a) ? a : 'balanced') : (Object.hasOwn(PERM_RANK, b) ? b : 'balanced');
+}
+
 // Standalone local bridge (for Cortex / oub-terminal-cookie users running without the full OUB Hub).
 export async function startStandaloneBridge({
   port = 7788,
@@ -995,25 +1033,60 @@ export async function startStandaloneBridge({
   freeBrowse = false,
   allowedExtIds = null,
   maxUnauthedWs = 8,
+  stateFile = '',
+  approvalTtlMs = APPROVAL_TTL_MS,
 } = {}) {
+  const persisted = loadStandaloneState(stateFile) || {};
   // Split tokens: extension, MCP client, and operator-only policy control.
-  const extToken = crypto.randomBytes(24).toString('base64url');
-  const mcpToken = crypto.randomBytes(24).toString('base64url');
-  const policyToken = crypto.randomBytes(24).toString('base64url');
+  const extToken = typeof persisted.extToken === 'string' && persisted.extToken.length >= 16
+    ? persisted.extToken : crypto.randomBytes(24).toString('base64url');
+  const mcpToken = typeof persisted.mcpToken === 'string' && persisted.mcpToken.length >= 16
+    ? persisted.mcpToken : crypto.randomBytes(24).toString('base64url');
+  const policyToken = typeof persisted.policyToken === 'string' && persisted.policyToken.length >= 16
+    ? persisted.policyToken : crypto.randomBytes(24).toString('base64url');
   const instanceId = `standalone-${crypto.randomBytes(6).toString('hex')}`;
   const extBridge = new ExtBridge();
-  extBridge.setMcpPolicy({ mode, allowContent: false });
+  const initMode = persisted.mcpPolicy && MCP_MODES.includes(persisted.mcpPolicy.mode)
+    ? persisted.mcpPolicy.mode
+    : (MCP_MODES.includes(mode) ? mode : 'balanced');
+  const initAllowContent = Boolean(persisted.mcpPolicy && persisted.mcpPolicy.allowContent);
+  extBridge.setMcpPolicy({ mode: initMode, allowContent: initAllowContent });
   const pinnedExtIds = Array.isArray(allowedExtIds) && allowedExtIds.length
     ? new Set(allowedExtIds.map((s) => String(s).trim().toLowerCase()).filter(Boolean))
     : null;
   const maxBodyBytes = 4 << 20;
-  let activeTarget = String(target || 'standalone').trim().slice(0, 80) || 'standalone';
-  let hosts = normalizeScopeHosts(scopeHosts);
-  let paused = false;
-  let unrestricted = Boolean(freeBrowse);
+  let activeTarget = typeof persisted.activeTarget === 'string' && persisted.activeTarget.trim()
+    ? persisted.activeTarget.trim().slice(0, 80)
+    : (String(target || 'standalone').trim().slice(0, 80) || 'standalone');
+  let hosts = Array.isArray(persisted.scopeHosts) && persisted.scopeHosts.length
+    ? normalizeScopeHosts(persisted.scopeHosts)
+    : normalizeScopeHosts(scopeHosts);
+  let paused = typeof persisted.paused === 'boolean' ? persisted.paused : false;
+  let policyRevision = Number.isInteger(persisted.policyRevision) && persisted.policyRevision >= 0 ? persisted.policyRevision : 0;
+  let unrestricted = typeof persisted.freeBrowse === 'boolean' ? persisted.freeBrowse : Boolean(freeBrowse);
   let unauthedWsCount = 0;
   const pendingApprovals = new Map();
   let allowedHosts = new Set();
+
+  if (paused) extBridge.setPaused('all', true);
+
+  const persistState = () => {
+    if (!stateFile) return;
+    saveStandaloneState(stateFile, {
+      version: 1,
+      extToken,
+      mcpToken,
+      policyToken,
+      activeTarget,
+      scopeHosts: hosts,
+      freeBrowse: unrestricted,
+      paused,
+      policyRevision,
+      mcpPolicy: extBridge.getMcpPolicy(),
+      updatedAt: new Date().toISOString(),
+    });
+  };
+  if (stateFile && !persisted.extToken) persistState();
 
   const isLoopbackPeer = (peer) => peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
   const isAllowedOrigin = (origin, isExtRoute) => {
@@ -1032,7 +1105,32 @@ export async function startStandaloneBridge({
     return false;
   };
 
-  const pushState = () => {
+  const pruneExpiredApprovals = () => {
+    const now = Date.now();
+    for (const [id, rec] of pendingApprovals.entries()) {
+      if (now >= rec.expiresAt) {
+        pendingApprovals.delete(id);
+        extBridge.broadcastWs({ t: 'ext-approval-cleared', id, reason: 'expired' });
+      }
+    }
+  };
+
+  const publicApprovals = () => {
+    pruneExpiredApprovals();
+    return [...pendingApprovals.values()].map((r) => ({
+      id: r.id,
+      action: r.action,
+      target: r.target,
+      scopeHosts: r.scopeHosts,
+      freeBrowse: r.freeBrowse,
+      prev: r.prev,
+      next: r.next,
+      at: r.at,
+      expiresAt: r.expiresAt,
+    }));
+  };
+
+  const pushState = (extra = {}) => {
     extBridge.broadcastWs({
       t: 'ext-hello',
       ok: true,
@@ -1042,41 +1140,86 @@ export async function startStandaloneBridge({
       freeBrowse: unrestricted,
       mcpPolicy: extBridge.getMcpPolicy(),
       paused,
+      policyRevision,
+      pendingApprovals: publicApprovals(),
+      ...extra,
     });
   };
 
   const applyApproval = (rec) => {
     if (rec.action === 'resume') {
       paused = false;
+      policyRevision++;
       extBridge.setPaused('all', false);
-      pushState();
-      return { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused };
+      persistState();
+      pushState({ resumedByHuman: true });
+      return { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused, policyRevision, resumedByHuman: true };
     }
     if (rec.action === 'clear-override') {
       hosts = [];
       activeTarget = 'standalone';
       unrestricted = false;
+      policyRevision++;
+      persistState();
       pushState();
-      return { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused, cleared: true };
+      return { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused, policyRevision, cleared: true };
     }
     if (rec.target) activeTarget = rec.target;
     if (Array.isArray(rec.scopeHosts) && rec.scopeHosts.length) hosts = rec.scopeHosts;
     if (typeof rec.freeBrowse === 'boolean') unrestricted = rec.freeBrowse;
+    policyRevision++;
     // Policy/scope/switch approvals NEVER clear STOP (paused).
+    persistState();
     pushState();
-    return { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused };
+    return { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused, policyRevision };
   };
 
   const queueApproval = (action, details) => {
+    pruneExpiredApprovals();
+    const prev = { target: activeTarget, scopeHosts: [...hosts], freeBrowse: unrestricted };
+    const next = {
+      target: details.target || activeTarget,
+      scopeHosts: Array.isArray(details.scopeHosts) && details.scopeHosts.length ? [...details.scopeHosts] : [...hosts],
+      freeBrowse: typeof details.freeBrowse === 'boolean' ? details.freeBrowse : unrestricted,
+    };
+    const dedupKey = JSON.stringify({ action, next });
+    for (const existing of pendingApprovals.values()) {
+      if (existing.dedupKey === dedupKey) {
+        return {
+          id: existing.id,
+          action: existing.action,
+          target: existing.target,
+          scopeHosts: existing.scopeHosts,
+          freeBrowse: existing.freeBrowse,
+          prev: existing.prev,
+          next: existing.next,
+          at: existing.at,
+          expiresAt: existing.expiresAt,
+          deduped: true,
+        };
+      }
+    }
+    const now = Date.now();
     const id = `apr-${crypto.randomBytes(6).toString('hex')}`;
-    const rec = { id, action, at: Date.now(), ...details };
+    const rec = {
+      id,
+      action,
+      at: now,
+      expiresAt: now + Math.max(5_000, Number(approvalTtlMs) || APPROVAL_TTL_MS),
+      dedupKey,
+      prev,
+      next,
+      ...details,
+    };
     pendingApprovals.set(id, rec);
     if (pendingApprovals.size > 32) {
       const oldest = pendingApprovals.keys().next().value;
       pendingApprovals.delete(oldest);
+      extBridge.broadcastWs({ t: 'ext-approval-cleared', id: oldest, reason: 'evicted' });
     }
-    extBridge.broadcastWs({ t: 'ext-approval-request', approval: { id, action, target: rec.target, scopeHosts: rec.scopeHosts, freeBrowse: rec.freeBrowse, at: rec.at } });
-    return { id, action, target: rec.target, scopeHosts: rec.scopeHosts, freeBrowse: rec.freeBrowse, at: rec.at };
+    const pub = { id, action, target: rec.target, scopeHosts: rec.scopeHosts, freeBrowse: rec.freeBrowse, prev, next, at: rec.at, expiresAt: rec.expiresAt };
+    extBridge.broadcastWs({ t: 'ext-approval-request', approval: pub });
+    return pub;
   };
 
   const server = http.createServer((req, res) => {
@@ -1099,7 +1242,7 @@ export async function startStandaloneBridge({
 
     // Separate token enforcement per route group.
     const tokHdr = String(req.headers['x-qmux-token'] || '');
-    const isPolicyRoute = u.pathname === '/api/ext/mcp-policy' || u.pathname === '/api/ext/human-approve';
+    const isPolicyRoute = u.pathname === '/api/ext/mcp-policy' || u.pathname === '/api/ext/human-approve' || u.pathname === '/api/ext/set-paused';
     const isMcpRoute = u.pathname === '/api/mcp/browser';
     if (isPolicyRoute) {
       if (!safeEqual(tokHdr, policyToken)) { answer(401, { ok: false, error: 'policy token required' }); return; }
@@ -1133,15 +1276,15 @@ export async function startStandaloneBridge({
         const e = extBridge.heartbeat(body);
         if (!e) { answer(400, { ok: false, error: 'bad id' }); return; }
         // Local extension pause is sticky on the bridge as well.
-        if (body.paused === true) { paused = true; extBridge.setPaused('all', true); }
+        if (body.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); }
         answer(200, {
-          ok: true, instanceId, paused: paused || e.paused, activeTarget,
+          ok: true, instanceId, paused: paused || e.paused, policyRevision, activeTarget,
           scopeHosts: hosts, freeBrowse: unrestricted, vault: { A: null, B: null }, authPlan: null,
           dbTargets: [], history: [], cookieFindings: [],
           burp: { configured: false, up: false, count: 0 },
           mcpPolicy: extBridge.getMcpPolicy(),
           pendingAction: extBridge.claimPendingAction(e.id, e.account),
-          pendingApprovals: [...pendingApprovals.values()],
+          pendingApprovals: publicApprovals(),
         });
         return;
       }
@@ -1151,16 +1294,35 @@ export async function startStandaloneBridge({
         return;
       }
       if (u.pathname === '/api/ext/mcp-policy') {
-        answer(200, { ok: true, instanceId, mcpPolicy: extBridge.setMcpPolicy(body) });
+        const cur = extBridge.getMcpPolicy();
+        const nextPolicy = extBridge.setMcpPolicy({ mode: body.mode, allowContent: body.allowContent });
+        if (nextPolicy.mode !== cur.mode || nextPolicy.allowContent !== cur.allowContent) {
+          policyRevision++;
+          persistState();
+          pushState();
+        }
+        answer(200, { ok: true, instanceId, policyRevision, mcpPolicy: nextPolicy });
+        return;
+      }
+      if (u.pathname === '/api/ext/set-paused') {
+        const nextPaused = Boolean(body.paused);
+        paused = nextPaused;
+        policyRevision++;
+        extBridge.setPaused('all', paused);
+        persistState();
+        pushState({ resumedByHuman: !paused });
+        answer(200, { ok: true, instanceId, paused, policyRevision });
         return;
       }
       if (u.pathname === '/api/ext/human-approve') {
+        pruneExpiredApprovals();
         const aid = String(body.approvalId || '').trim();
         const rec = pendingApprovals.get(aid);
-        if (!rec) { answer(404, { ok: false, error: 'approval not found' }); return; }
+        if (!rec) { answer(404, { ok: false, error: 'approval not found or already used' }); return; }
         pendingApprovals.delete(aid);
+        extBridge.broadcastWs({ t: 'ext-approval-cleared', id: aid, reason: body.allow === false ? 'denied' : 'approved' });
         if (body.allow === false) {
-          answer(200, { ok: true, denied: true, id: aid });
+          answer(200, { ok: true, denied: true, id: aid, policyRevision });
           return;
         }
         answer(200, applyApproval(rec));
@@ -1171,9 +1333,9 @@ export async function startStandaloneBridge({
         if (op === 'status') {
           answer(200, {
             ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted,
-            browserLock: false, paused, mcpPolicy: extBridge.getMcpPolicy(),
+            browserLock: false, paused, policyRevision, mcpPolicy: extBridge.getMcpPolicy(),
             extensions: extBridge.list(), burp: { configured: false, up: false, count: 0 },
-            vault: { A: null, B: null }, pendingApprovals: [...pendingApprovals.values()],
+            vault: { A: null, B: null }, pendingApprovals: publicApprovals(),
           });
           return;
         }
@@ -1182,15 +1344,17 @@ export async function startStandaloneBridge({
           if (action === 'list') {
             answer(200, {
               ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted,
-              paused, targets: [activeTarget], override: null, pendingApprovals: [...pendingApprovals.values()],
+              paused, policyRevision, targets: [activeTarget], override: null, pendingApprovals: publicApprovals(),
             });
             return;
           }
           if (action === 'pause') {
             paused = true;
+            policyRevision++;
             extBridge.setPaused('all', true);
+            persistState();
             pushState();
-            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused });
+            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused, policyRevision });
             return;
           }
           if (action === 'resume') {
@@ -1286,18 +1450,18 @@ export async function startStandaloneBridge({
         if (!extBridge.attachSocket(ent.id, ws)) {
           clearTimeout(t); ws.close(1008, 'extId already connected'); return;
         }
-        if (msg.paused === true) { paused = true; extBridge.setPaused('all', true); }
+        if (msg.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); }
         clearTimeout(t);
         decUnauthed();
         authed = true;
         extId = ent.id;
-        ws.sendJSON({ t: 'ext-hello', ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, mcpPolicy: extBridge.getMcpPolicy(), paused });
+        ws.sendJSON({ t: 'ext-hello', ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, mcpPolicy: extBridge.getMcpPolicy(), paused, policyRevision, pendingApprovals: publicApprovals() });
         return;
       }
       if (msg.t === 'ext-action-result') { extBridge.completeAction(msg.id, msg.result); return; }
-      if (msg.t === 'ext-ping') { ws.sendJSON({ t: 'ext-pong', ts: msg.ts, instanceId, activeTarget, mcpPolicy: extBridge.getMcpPolicy(), paused }); return; }
+      if (msg.t === 'ext-ping') { ws.sendJSON({ t: 'ext-pong', ts: msg.ts, instanceId, activeTarget, mcpPolicy: extBridge.getMcpPolicy(), paused, policyRevision }); return; }
       if (msg.t === 'ext-heartbeat') {
-        if (msg.paused === true) { paused = true; extBridge.setPaused('all', true); }
+        if (msg.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); }
         extBridge.heartbeat({ ...msg, id: extId });
         return;
       }
@@ -1423,7 +1587,7 @@ function attachStdio(engine) {
 }
 
 function parseCliArgs(argv) {
-  const out = { permission: 'balanced', allowContent: false, allowedDir: '', extIds: [], hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, port: 7788, scope: [], printConfig: '' };
+  const out = { permission: 'balanced', allowContent: false, allowedDir: '', extIds: [], hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, pair: false, stateFile: '', stateDir: '', port: 7788, scope: [], printConfig: '' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--permission' && argv[i + 1]) out.permission = argv[++i];
@@ -1435,6 +1599,9 @@ function parseCliArgs(argv) {
     else if (a === '--standalone') out.standalone = true;
     else if (a === '--auto-standalone') out.autoStandalone = true;
     else if (a === '--free-browse') out.freeBrowse = true;
+    else if (a === '--pair') out.pair = true;
+    else if (a === '--state-file' && argv[i + 1]) out.stateFile = argv[++i];
+    else if (a === '--state-dir' && argv[i + 1]) out.stateDir = argv[++i];
     else if (a === '--port' && argv[i + 1] !== undefined) {
       const n = Number(argv[++i]);
       if (Number.isInteger(n) && n >= 0 && n <= 65535) out.port = n;
@@ -1452,6 +1619,34 @@ if (isMain) {
     process.stdout.write(printClientConfig(opts.printConfig) + '\n');
     process.exit(0);
   }
+  const stateFile = opts.stateFile || (opts.stateDir || opts.pair ? defaultStateFile(opts.stateDir) : '');
+  if (opts.pair) {
+    const existing = loadStandaloneState(stateFile) || {};
+    const paired = {
+      version: 1,
+      extToken: existing.extToken || crypto.randomBytes(24).toString('base64url'),
+      mcpToken: existing.mcpToken || crypto.randomBytes(24).toString('base64url'),
+      policyToken: existing.policyToken || crypto.randomBytes(24).toString('base64url'),
+      activeTarget: existing.activeTarget || 'standalone',
+      scopeHosts: Array.isArray(existing.scopeHosts) ? existing.scopeHosts : normalizeScopeHosts(opts.scope),
+      freeBrowse: Boolean(existing.freeBrowse),
+      paused: Boolean(existing.paused),
+      policyRevision: Number.isInteger(existing.policyRevision) ? existing.policyRevision : 0,
+      mcpPolicy: existing.mcpPolicy || { mode: opts.permission, allowContent: false },
+      updatedAt: new Date().toISOString(),
+    };
+    saveStandaloneState(stateFile, paired);
+    process.stdout.write([
+      'OUB Cookie Standalone Pairing Initialized',
+      `State file : ${stateFile}`,
+      `Bridge URL : http://127.0.0.1:${opts.port}`,
+      `Ext Token  : ${paired.extToken}`,
+      `Policy Tok : ${paired.policyToken}`,
+      'Paste Ext Token and Policy Token into Side Panel > MCP/AI, then click Save & Connect MCP.',
+      'NOTE: Never share these tokens or paste them into agent chats/URLs.',
+    ].join('\n') + '\n');
+    process.exit(0);
+  }
   (async () => {
     let standaloneBridge = null;
     if (opts.standalone) {
@@ -1461,6 +1656,7 @@ if (isMain) {
         mode: opts.permission,
         freeBrowse: opts.freeBrowse,
         allowedExtIds: opts.extIds.length ? opts.extIds : null,
+        stateFile,
       });
       process.stderr.write(`[oub-browser-mcp] standalone bridge on 127.0.0.1:${standaloneBridge.port} (instance=${standaloneBridge.instanceId})\n`);
     }

@@ -110,6 +110,33 @@ header {
 .confirm-bar.show { display: flex; }
 .confirm-bar .ctext { flex: 1 1 auto; min-width: 0; word-break: break-word; }
 
+.approval-card {
+  flex: 0 0 auto;
+  display: none;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  background: var(--red-bg);
+  border-bottom: 2px solid var(--red);
+  color: var(--paper);
+}
+.approval-card.show { display: flex; }
+.approval-hdr { font: 800 10px/1 var(--mono); color: var(--volt); letter-spacing: 0.5px; }
+.approval-diff {
+  margin: 0;
+  padding: 5px 6px;
+  background: var(--ink-deep);
+  border: 1.5px solid var(--red);
+  font: 10px/1.35 var(--mono);
+  color: var(--paper);
+  max-height: 110px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.chk-row.warn-row { color: var(--volt); font-weight: 700; }
+.sync-err { color: var(--red); font-weight: 700; }
+
 .tabs {
   flex: 0 0 auto;
   display: grid;

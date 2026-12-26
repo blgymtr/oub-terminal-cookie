@@ -534,9 +534,24 @@
     if (msg.type === 'oub-wait') { waitForCondition(msg).then((r) => sendResponse(r)); return true; }
     if (msg.type === 'oub-batch') { runBatch(msg.steps, msg.settleMs, { scopeHosts: msg.scopeHosts, freeBrowse: msg.freeBrowse }).then((r) => sendResponse(r)); return true; }
     if (msg.type === 'oub-point-check') {
-      const el = deepElementFromPoint(Number(msg.x) || 0, Number(msg.y) || 0);
+      const x = Number(msg.x) || 0;
+      const y = Number(msg.y) || 0;
+      const topEl = document.elementFromPoint(x, y);
+      if (topEl && topEl.tagName === 'IFRAME') {
+        let sameOriginDoc = null;
+        try { sameOriginDoc = topEl.contentDocument; } catch { sameOriginDoc = null; }
+        if (!sameOriginDoc) {
+          sendResponse({ ok: false, verified: false, crossOriginFrame: true, reason: 'cross-origin iframe at point' });
+          return false;
+        }
+      }
+      const el = deepElementFromPoint(x, y);
+      if (!el) {
+        sendResponse({ ok: false, verified: false, reason: 'no element at point' });
+        return false;
+      }
       const dReason = destructiveReason(el);
-      sendResponse({ ok: true, destructive: Boolean(dReason), label: dReason || '' });
+      sendResponse({ ok: true, verified: true, destructive: Boolean(dReason), label: dReason || '' });
       return false;
     }
     if (msg.type === 'oub-act') { sendResponse(performAct(msg)); return false; }

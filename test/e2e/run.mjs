@@ -228,6 +228,7 @@ async function main() {
 
     const conn = bridge.conn();
     const extToken = bridge.tokens ? bridge.tokens.extToken : conn.token;
+    const policyToken = bridge.tokens ? bridge.tokens.policyToken : conn.token;
     const mcpToken = bridge.tokens ? bridge.tokens.mcpToken : conn.token;
     const bridgePort = Number(new URL(conn.hubUrl).port);
     fs.writeFileSync(
@@ -274,15 +275,19 @@ async function main() {
     }
     const extId = new URL(sw.url()).host;
 
-    // Pair extension via its own sidepanel page chrome.storage.local (no extension files modified).
+    // Pair extension via the real Side Panel UI controls (no manual chrome.storage writes).
     const pairPage = await context.newPage();
     await pairPage.goto(`chrome-extension://${extId}/sidepanel.html`);
-    await pairPage.evaluate(async ({ hubUrl, token }) => {
-      await chrome.storage.local.set({ hubUrl, token, extId: 'e2e-ext', paused: false });
-      await new Promise((resolve) => {
-        chrome.runtime.sendMessage({ type: 'oub-heartbeat-now' }, () => resolve());
-      });
-    }, { hubUrl: conn.hubUrl, token: extToken });
+    await pairPage.click('.tab[data-tab="ai"]');
+    await pairPage.check('#mcpEnabled');
+    await pairPage.fill('#mcpUrl', conn.hubUrl);
+    await pairPage.fill('#mcpToken', extToken);
+    await pairPage.fill('#mcpPolicyToken', policyToken);
+    await pairPage.click('#btn-save-mcp');
+    await pairPage.waitForFunction(() => {
+      const p = document.getElementById('wsPill');
+      return p && /WS/.test(p.textContent || '');
+    }, null, { timeout: 10000 }).catch(() => {});
 
     // Open target page on app.acme.example
     const page = context.pages().find((p) => p !== pairPage) || await context.newPage();
@@ -489,10 +494,20 @@ async function main() {
 
     await record('15. file-upload', async () => {
       await pacer.wait(1);
-      const r = await mcp.callTool('browser_file_upload', { files: [UPLOAD_FILE], selector: '#file-input', tabId });
-      const st = await page.evaluate(() => window.__adv.uploadedFiles.slice());
-      const ok = !r.isError && st.includes('upload.txt');
-      return { ok, detail: `upload=${r.isError ? r.data.error : 'ok'}, files=${JSON.stringify(st)}` };
+      const panelPage = await context.newPage();
+      await panelPage.goto(`chrome-extension://${extId}/sidepanel.html`);
+      try {
+        const upPromise = mcp.callTool('browser_file_upload', { files: [UPLOAD_FILE], selector: '#file-input', tabId });
+        await panelPage.waitForSelector('#confirmBar.show', { timeout: 8000 });
+        await panelPage.click('#confirmYes');
+        const r = await upPromise;
+        const st = await page.evaluate(() => window.__adv.uploadedFiles.slice());
+        const ok = !r.isError && st.includes('upload.txt');
+        return { ok, detail: `upload=${r.isError ? r.data.error : 'ok'}, files=${JSON.stringify(st)}` };
+      } finally {
+        await panelPage.close().catch(() => {});
+        await page.bringToFront().catch(() => {});
+      }
     });
 
     await record('16. js-dialog', async () => {

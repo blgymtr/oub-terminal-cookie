@@ -95,6 +95,15 @@
   let liveSrc = [];
   let pendingConfirms = [];
   let activeConfirmId = null;
+  let pendingApprovals = [];
+  let activeApprovalId = null;
+
+  function setSyncStatus(text, isErr) {
+    const el = $('mcpSyncStatus');
+    if (!el) return;
+    el.textContent = String(text || '');
+    el.className = isErr ? 'muted sync-err' : 'muted';
+  }
 
   function renderConfirms() {
     const bar = $('confirmBar');
@@ -104,6 +113,46 @@
     activeConfirmId = next.id;
     $('confirmText').textContent = '[MCP CONFIRM] ' + next.op + ': ' + next.summary;
     bar.classList.add('show');
+  }
+
+  function formatApprovalDiff(a) {
+    const lines = [];
+    lines.push('Action: ' + String(a.action || a.kind || a.op || 'policy-change'));
+    if (a.reason) lines.push('Reason: ' + String(a.reason));
+    const prev = a.prev && typeof a.prev === 'object' ? a.prev : {};
+    const next = a.next && typeof a.next === 'object' ? a.next : {};
+    if (prev.activeTarget !== undefined || next.activeTarget !== undefined || prev.target !== undefined || next.target !== undefined) {
+      const pt = prev.activeTarget !== undefined ? prev.activeTarget : (prev.target || '');
+      const nt = next.activeTarget !== undefined ? next.activeTarget : (next.target || '');
+      lines.push('target: ' + String(pt || '(none)') + ' -> ' + String(nt || pt || '(none)'));
+    }
+    if (Array.isArray(prev.scopeHosts) || Array.isArray(next.scopeHosts)) {
+      lines.push('scope (old): ' + ((prev.scopeHosts || []).join(', ') || '(empty)'));
+      lines.push('scope (new): ' + ((next.scopeHosts || []).join(', ') || '(unchanged)'));
+    }
+    if (typeof prev.freeBrowse === 'boolean' || typeof next.freeBrowse === 'boolean') {
+      lines.push('freeBrowse: ' + String(Boolean(prev.freeBrowse)) + ' -> ' + String(typeof next.freeBrowse === 'boolean' ? next.freeBrowse : Boolean(prev.freeBrowse)));
+    }
+    if (typeof prev.paused === 'boolean' || typeof next.paused === 'boolean') {
+      lines.push('paused: ' + String(Boolean(prev.paused)) + ' -> ' + String(typeof next.paused === 'boolean' ? next.paused : Boolean(prev.paused)));
+    }
+    if (a.expiresAt) {
+      const secs = Math.max(0, Math.round((Number(a.expiresAt) - Date.now()) / 1000));
+      lines.push('expires in: ' + secs + 's (single-use)');
+    }
+    return lines.join('\n');
+  }
+
+  function renderApprovals() {
+    const card = $('approvalCard');
+    if (!card) return;
+    const now = Date.now();
+    pendingApprovals = (Array.isArray(pendingApprovals) ? pendingApprovals : []).filter((a) => a && a.id && (!a.expiresAt || Number(a.expiresAt) > now));
+    const next = pendingApprovals.length ? pendingApprovals[0] : null;
+    if (!next) { activeApprovalId = null; card.classList.remove('show'); return; }
+    activeApprovalId = next.id;
+    $('approvalText').textContent = formatApprovalDiff(next);
+    card.classList.add('show');
   }
 
   function renderInspect() {
@@ -320,6 +369,7 @@
     if (Array.isArray(r.network)) liveNet = r.network;
     if (Array.isArray(r.console)) liveCon = r.console;
     if (Array.isArray(r.pendingConfirms)) { pendingConfirms = r.pendingConfirms; renderConfirms(); }
+    if (Array.isArray(r.pendingApprovals)) { pendingApprovals = r.pendingApprovals; renderApprovals(); }
     if (r.mcp) {
       const wp = $('wsPill');
       if (wp) {
@@ -329,11 +379,13 @@
       for (const b of document.querySelectorAll('#mcpModeGrid .mode-btn')) {
         b.classList.toggle('active', b.dataset.mode === (r.mcp.mode || 'balanced'));
       }
+      if ($('mcpAllowEval')) $('mcpAllowEval').checked = !!r.mcp.allowEval;
+      if ($('mcpPolicyToken') && r.mcp.hasPolicyToken) $('mcpPolicyToken').placeholder = '(policy token saved locally)';
       if (!aiLoadedOnce) {
         if ($('mcpEnabled')) $('mcpEnabled').checked = !!r.mcp.enabled;
         if ($('mcpUrl')) $('mcpUrl').value = r.mcp.url || 'http://127.0.0.1:7788';
         if ($('mcpAllowContent')) $('mcpAllowContent').checked = !!r.mcp.allowContent;
-        if ($('mcpToken') && r.mcp.hasToken) $('mcpToken').placeholder = '(token saved locally)';
+        if ($('mcpToken') && r.mcp.hasToken) $('mcpToken').placeholder = '(ext token saved locally)';
       }
     }
     if (!aiLoadedOnce && r.ai) {
@@ -484,6 +536,30 @@
     renderConfirms();
   });
 
+  // Human policy approval buttons (scope expansion, target switch, freeBrowse, resume)
+  if ($('approvalYes')) $('approvalYes').addEventListener('click', async () => {
+    if (!activeApprovalId) return;
+    const id = activeApprovalId;
+    const r = await send({ type: 'oub-approval-reply', id, allow: true });
+    if (r && Array.isArray(r.pendingApprovals)) pendingApprovals = r.pendingApprovals;
+    else pendingApprovals = pendingApprovals.filter((a) => a.id !== id);
+    renderApprovals();
+    if (r && r.ok) { setSyncStatus('Approval applied', false); setStatus('Human approval accepted'); }
+    else { setSyncStatus((r && r.error) || 'Approval sync failed', true); setStatus((r && r.error) || 'Approval sync failed'); }
+    refreshStatus();
+  });
+  if ($('approvalNo')) $('approvalNo').addEventListener('click', async () => {
+    if (!activeApprovalId) return;
+    const id = activeApprovalId;
+    const r = await send({ type: 'oub-approval-reply', id, allow: false });
+    if (r && Array.isArray(r.pendingApprovals)) pendingApprovals = r.pendingApprovals;
+    else pendingApprovals = pendingApprovals.filter((a) => a.id !== id);
+    renderApprovals();
+    if (r && r.ok) { setSyncStatus('Approval rejected', false); setStatus('Human approval rejected'); }
+    else { setSyncStatus((r && r.error) || 'Reject sync failed', true); setStatus((r && r.error) || 'Reject sync failed'); }
+    refreshStatus();
+  });
+
   // Inspect sub-tabs
   for (const s of document.querySelectorAll('#inspSegs .seg')) {
     s.addEventListener('click', () => {
@@ -504,32 +580,78 @@
   for (const b of document.querySelectorAll('#mcpModeGrid .mode-btn')) {
     b.addEventListener('click', async () => {
       const r = await send({ type: 'oub-save-mcp', mode: b.dataset.mode });
-      if (r && r.ok) { setStatus('MCP mode -> ' + r.mode); refreshStatus(); }
+      if (r && r.ok) {
+        if (r.syncError) {
+          setSyncStatus('Mode saved locally; sync failed: ' + r.syncError, true);
+          setStatus('MCP mode -> ' + r.mode + ' (SYNC ERROR: ' + r.syncError + ')');
+        } else {
+          setSyncStatus(r.hubSynced ? 'Mode synced: ' + r.mode : 'Mode saved locally: ' + r.mode, false);
+          setStatus('MCP mode -> ' + r.mode);
+        }
+        refreshStatus();
+      } else {
+        setSyncStatus((r && r.error) || 'Mode update failed', true);
+      }
     });
   }
+  if ($('mcpAllowEval')) $('mcpAllowEval').addEventListener('change', async () => {
+    const enabled = $('mcpAllowEval').checked;
+    const r = await send({ type: 'oub-save-mcp', allowEval: enabled });
+    if (r && r.ok) {
+      setStatus(enabled ? 'Eval enabled (every call still asks Approve)' : 'Eval disabled (default safe)');
+      if (r.syncError) setSyncStatus('Eval local-only; bridge sync warning: ' + r.syncError, true);
+    }
+  });
   if ($('btn-save-mcp')) $('btn-save-mcp').addEventListener('click', async () => {
     const r = await send({
       type: 'oub-save-mcp',
       enabled: $('mcpEnabled').checked,
       url: $('mcpUrl').value.trim(),
       token: $('mcpToken').value.trim(),
+      policyToken: $('mcpPolicyToken') ? $('mcpPolicyToken').value.trim() : '',
       allowContent: $('mcpAllowContent').checked,
+      allowEval: $('mcpAllowEval') ? $('mcpAllowEval').checked : false,
     });
-    if (r && r.ok) { $('mcpToken').value = ''; setStatus('MCP bridge updated'); refreshStatus(); }
-    else setStatus((r && r.error) || 'Invalid MCP settings');
+    if (r && r.ok) {
+      $('mcpToken').value = '';
+      if ($('mcpPolicyToken')) $('mcpPolicyToken').value = '';
+      if (r.syncError) {
+        setSyncStatus('Sync error: ' + r.syncError, true);
+        setStatus('MCP saved locally (SYNC ERROR: ' + r.syncError + ')');
+      } else {
+        setSyncStatus(r.hubSynced ? 'Bridge & policy synced' : 'Saved locally', false);
+        setStatus('MCP bridge updated');
+      }
+      refreshStatus();
+    } else {
+      setSyncStatus((r && r.error) || 'Invalid MCP settings', true);
+      setStatus((r && r.error) || 'Invalid MCP settings');
+    }
   });
   if ($('btn-copy-mcp')) $('btn-copy-mcp').addEventListener('click', async () => {
-    const snippet = JSON.stringify({ mcp: { servers: { 'oub-browser': { type: 'local', command: ['node', '<path-to-cookie>/mcp/browser-mcp.js', '--standalone', '--permission', 'auto'] } } } }, null, 2);
+    const snippet = JSON.stringify({ mcp: { servers: { 'oub-browser': { type: 'local', command: ['node', '<path-to-cookie>/mcp/browser-mcp.js', '--standalone', '--permission', 'balanced'] } } } }, null, 2);
     try { await navigator.clipboard.writeText(snippet); setStatus('Copied OpenCode MCP config'); } catch { setStatus('Clipboard blocked'); }
   });
 
   stopBtn.addEventListener('click', async () => {
     const next = !paused;
-    await chrome.storage.local.set({ paused: next });
-    send({ type: 'oub-set-paused', paused: next });
-    setPausedUi(next);
-    addFeedRow(next ? 'STOP activated -- all driving paused' : 'Resumed', true, Date.now());
-    setStatus(next ? 'STOP active' : 'Ready');
+    const r = await send({ type: 'oub-set-paused', paused: next });
+    if (r && r.ok) {
+      setPausedUi(r.paused);
+      if (r.syncError) {
+        setSyncStatus('STOP/resume sync failed: ' + r.syncError, true);
+        addFeedRow((next ? 'STOP active locally' : 'Resumed locally') + ' -- sync error: ' + r.syncError, false, Date.now());
+        setStatus('SYNC ERROR: ' + r.syncError);
+      } else {
+        setSyncStatus(r.hubSynced ? (next ? 'STOP synced' : 'Resume synced') : '', false);
+        addFeedRow(next ? 'STOP activated -- all driving paused' : 'Resumed by human', true, Date.now());
+        setStatus(next ? 'STOP active' : 'Ready');
+      }
+    } else {
+      const err = (r && r.error) || 'STOP/resume failed';
+      setSyncStatus(err, true);
+      setStatus(err);
+    }
   });
 
   $('btn-scope-add').addEventListener('click', async () => {
@@ -597,6 +719,26 @@
     if (msg.type === 'oub-console-update' && msg.entry) { liveCon.unshift(msg.entry); if (liveCon.length > 80) liveCon.pop(); renderInspect(); }
     if (msg.type === 'oub-confirm-request' && msg.confirm) { pendingConfirms.push(msg.confirm); renderConfirms(); }
     if (msg.type === 'oub-confirm-cleared' && msg.id) { pendingConfirms = pendingConfirms.filter((c) => c.id !== msg.id); renderConfirms(); }
+    if (msg.type === 'oub-approval-update' && Array.isArray(msg.pendingApprovals)) { pendingApprovals = msg.pendingApprovals; renderApprovals(); }
+    if (msg.type === 'oub-state-update') {
+      if (typeof msg.paused === 'boolean') setPausedUi(msg.paused);
+      if (Array.isArray(msg.pendingApprovals)) { pendingApprovals = msg.pendingApprovals; renderApprovals(); }
+      if (msg.mcpPolicy && typeof msg.mcpPolicy === 'object') {
+        for (const b of document.querySelectorAll('#mcpModeGrid .mode-btn')) {
+          b.classList.toggle('active', b.dataset.mode === (msg.mcpPolicy.mode || 'balanced'));
+        }
+        if ($('mcpAllowEval') && typeof msg.mcpPolicy.allowEval === 'boolean') $('mcpAllowEval').checked = msg.mcpPolicy.allowEval;
+      }
+      if (msg.syncError) setSyncStatus('Sync error: ' + msg.syncError, true);
+      else if (msg.hubSynced === true) setSyncStatus('Synced with bridge', false);
+      if (typeof msg.ws === 'boolean') {
+        const wp = $('wsPill');
+        if (wp) {
+          wp.textContent = msg.ws ? (msg.wsLatencyMs != null ? 'WS ' + msg.wsLatencyMs + 'ms' : 'WS LIVE') : 'WS WAIT';
+          wp.className = 'pill' + (msg.ws ? ' ws-on' : '');
+        }
+      }
+    }
     if (msg.type === 'oub-mcp-state') refreshStatus();
   });
   send({ type: 'oub-activity' }).then((r) => {

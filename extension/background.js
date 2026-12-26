@@ -16,6 +16,10 @@ const DEFAULT_CFG = {
   accountPinned: false,
   accountIncognito: 'B',
   paused: false,
+  policyRevision: 0,
+  humanMode: 'balanced',
+  bridgeMode: 'balanced',
+  pendingApprovals: [],
   extId: '',
   sinks: 0,
   endpoints: 0,
@@ -80,15 +84,40 @@ function scopeGuardError(host, cfg) {
   return OubG.scopeGuardError(host, cfg.scopeHosts);
 }
 
-function normalizeLocalPolicy(remote, local) {
+const MODE_RANK = Object.freeze({ 'read-only': 0, ask: 1, balanced: 2, auto: 3 });
+
+function stricterMode(a, b) {
+  const ra = Object.hasOwn(MODE_RANK, a) ? MODE_RANK[a] : MODE_RANK.balanced;
+  const rb = Object.hasOwn(MODE_RANK, b) ? MODE_RANK[b] : MODE_RANK.balanced;
+  return ra <= rb ? (Object.hasOwn(MODE_RANK, a) ? a : 'balanced') : (Object.hasOwn(MODE_RANK, b) ? b : 'balanced');
+}
+
+function normalizeLocalPolicy(remote, local, humanModeOverride) {
   const loc = local && typeof local === 'object' ? local : {};
   const rem = remote && typeof remote === 'object' ? remote : {};
   const allowedModes = new Set(['read-only', 'ask', 'balanced', 'auto']);
-  const mode = allowedModes.has(rem.mode) ? rem.mode : (allowedModes.has(loc.mode) ? loc.mode : 'balanced');
+  const hMode = allowedModes.has(humanModeOverride) ? humanModeOverride : (allowedModes.has(loc.mode) ? loc.mode : 'balanced');
+  const bMode = allowedModes.has(rem.mode) ? rem.mode : hMode;
+  // Effective mode can only be MORE restrictive than human selection (never relaxed by pong/hello).
+  const mode = stricterMode(hMode, bMode);
   // allowEval is strictly human Side Panel local policy; remote hub/bridge can NEVER turn it on.
   const allowEval = loc.allowEval === true;
   const allowContent = typeof rem.allowContent === 'boolean' ? Boolean(rem.allowContent && loc.allowContent === true) : (loc.allowContent === true);
   return { mode, allowContent, allowEval };
+}
+
+function pruneApprovals(list) {
+  const now = Date.now();
+  const out = [];
+  const seen = new Set();
+  for (const a of Array.isArray(list) ? list : []) {
+    if (!a || typeof a !== 'object' || !a.id) continue;
+    if (a.expiresAt && now >= Number(a.expiresAt)) continue;
+    if (seen.has(a.id)) continue;
+    seen.add(a.id);
+    out.push(a);
+  }
+  return out;
 }
 
 function authorizeAction(cfg, req) {
@@ -225,37 +254,7 @@ async function sendHeartbeat() {
       endpoints: cfg.endpoints | 0,
     });
     if (r && r.ok) {
-      const nextTarget = r.activeTarget || '';
-      const targetChanged = Boolean(nextTarget && cfg.activeTarget && nextTarget !== cfg.activeTarget);
-      const updates = {
-        connected: true,
-        lastHost: host,
-        activeTarget: nextTarget,
-        scopeHosts: Array.isArray(r.scopeHosts) ? r.scopeHosts : [],
-        freeBrowse: Boolean(r.freeBrowse),
-        vault: r.vault && typeof r.vault === 'object' ? r.vault : { A: null, B: null },
-        authPlan: r.authPlan && typeof r.authPlan === 'object' ? r.authPlan : null,
-        dbTargets: Array.isArray(r.dbTargets) ? r.dbTargets : [],
-        history: Array.isArray(r.history) ? r.history : [],
-        cookieFindings: Array.isArray(r.cookieFindings) ? r.cookieFindings : [],
-        burp: r.burp && typeof r.burp === 'object' ? r.burp : { configured: false, up: false, count: 0 },
-        mcpPolicy: normalizeLocalPolicy(r.mcpPolicy, cfg.mcpPolicy),
-        instanceId: typeof r.instanceId === 'string' ? r.instanceId : (cfg.instanceId || ''),
-      };
-      if (targetChanged) {
-        updates.sinks = 0;
-        updates.endpoints = 0;
-        jarHostTokens.normal = {};
-        jarHostTokens.incognito = {};
-        autoLastFp.clear();
-        __netRing.length = 0;
-        __consoleRing.length = 0;
-      }
-      // STOP persistence: remote hub/bridge may engage paused=true, NEVER clear local paused=true!
-      if (r.paused === true && !cfg.paused) updates.paused = true;
-      await chrome.storage.local.set(updates);
-      const mergedCfg = { ...cfg, ...updates };
-      updateActionBadge(mergedCfg, jarKey === 'incognito');
+      const mergedCfg = await applyHubStatePayload(cfg, r, host, jarKey === 'incognito');
       if (!__extWsReady) connectExtWs(mergedCfg).catch(() => {});
       if (r.pendingAction && r.pendingAction.id && r.pendingAction.action) {
         executeHubAction(mergedCfg, r.pendingAction).catch(() => {});
@@ -532,23 +531,32 @@ function broadcastPanel(msg) {
 
 async function applyHubStatePayload(cfg, r, host, isIncognito) {
   if (!r || !r.ok) return cfg;
-  const nextTarget = r.activeTarget || '';
+  const curRev = Number.isInteger(cfg.policyRevision) ? cfg.policyRevision : 0;
+  const remRev = Number.isInteger(r.policyRevision) ? r.policyRevision : null;
+  const isStale = remRev !== null && remRev < curRev;
+  const nextTarget = isStale ? (cfg.activeTarget || '') : (r.activeTarget || '');
   const targetChanged = Boolean(nextTarget && cfg.activeTarget && nextTarget !== cfg.activeTarget);
+  const nextBridgeMode = !isStale && r.mcpPolicy && typeof r.mcpPolicy.mode === 'string' ? r.mcpPolicy.mode : (cfg.bridgeMode || cfg.humanMode || 'balanced');
+  const nextHumanMode = cfg.humanMode || (cfg.mcpPolicy && cfg.mcpPolicy.mode) || 'balanced';
+  const mergedApprovals = Array.isArray(r.pendingApprovals) ? pruneApprovals(r.pendingApprovals) : pruneApprovals(cfg.pendingApprovals);
   const updates = {
     connected: true,
     lastHost: host || cfg.lastHost || '',
     activeTarget: nextTarget,
-    scopeHosts: Array.isArray(r.scopeHosts) ? r.scopeHosts : (cfg.scopeHosts || []),
-    freeBrowse: typeof r.freeBrowse === 'boolean' ? r.freeBrowse : Boolean(cfg.freeBrowse),
+    scopeHosts: isStale ? (cfg.scopeHosts || []) : (Array.isArray(r.scopeHosts) ? r.scopeHosts : (cfg.scopeHosts || [])),
+    freeBrowse: isStale ? Boolean(cfg.freeBrowse) : (typeof r.freeBrowse === 'boolean' ? r.freeBrowse : Boolean(cfg.freeBrowse)),
     vault: r.vault && typeof r.vault === 'object' ? r.vault : (cfg.vault || { A: null, B: null }),
     authPlan: r.authPlan && typeof r.authPlan === 'object' ? r.authPlan : (cfg.authPlan || null),
     dbTargets: Array.isArray(r.dbTargets) ? r.dbTargets : (cfg.dbTargets || []),
     history: Array.isArray(r.history) ? r.history : (cfg.history || []),
     cookieFindings: Array.isArray(r.cookieFindings) ? r.cookieFindings : (cfg.cookieFindings || []),
     burp: r.burp && typeof r.burp === 'object' ? r.burp : (cfg.burp || { configured: false, up: false, count: 0 }),
-    mcpPolicy: normalizeLocalPolicy(r.mcpPolicy, cfg.mcpPolicy),
+    bridgeMode: nextBridgeMode,
+    mcpPolicy: isStale ? (cfg.mcpPolicy || { mode: nextHumanMode, allowContent: false, allowEval: false }) : normalizeLocalPolicy(r.mcpPolicy, cfg.mcpPolicy, nextHumanMode),
+    pendingApprovals: mergedApprovals,
     instanceId: typeof r.instanceId === 'string' ? r.instanceId : (cfg.instanceId || ''),
   };
+  if (remRev !== null && remRev > curRev) updates.policyRevision = remRev;
   if (targetChanged) {
     updates.sinks = 0;
     updates.endpoints = 0;
@@ -558,12 +566,28 @@ async function applyHubStatePayload(cfg, r, host, isIncognito) {
     __netRing.length = 0;
     __consoleRing.length = 0;
   }
-  // STOP persistence: remote hub/bridge may engage paused=true, NEVER clear local paused=true!
-  if (r.paused === true && !cfg.paused) updates.paused = true;
+  // STOP persistence: remote can ALWAYS engage paused=true; can clear paused ONLY on explicit human resume with newer revision.
+  if (r.paused === true) {
+    updates.paused = true;
+  } else if (r.paused === false && r.resumedByHuman === true && remRev !== null && remRev > curRev) {
+    updates.paused = false;
+  }
   await chrome.storage.local.set(updates);
   const merged = { ...cfg, ...updates };
   updateActionBadge(merged, Boolean(isIncognito));
-  broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: merged.mcpPolicy, activeTarget: merged.activeTarget, paused: merged.paused, burp: merged.burp });
+  broadcastPanel({
+    type: 'oub-state-update',
+    ws: __extWsReady,
+    wsLatencyMs: __wsLatencyMs,
+    mcpPolicy: merged.mcpPolicy,
+    activeTarget: merged.activeTarget,
+    scopeHosts: merged.scopeHosts,
+    freeBrowse: merged.freeBrowse,
+    paused: merged.paused,
+    policyRevision: merged.policyRevision,
+    pendingApprovals: merged.pendingApprovals,
+    burp: merged.burp,
+  });
   return merged;
 }
 
@@ -637,20 +661,45 @@ async function connectExtWs(cfgIn) {
     if (msg.t === 'ext-pong') {
       if (typeof msg.ts === 'number') __wsLatencyMs = Math.max(0, Date.now() - msg.ts);
       const cur = await getCfg();
+      const curRev = Number.isInteger(cur.policyRevision) ? cur.policyRevision : 0;
+      const remRev = Number.isInteger(msg.policyRevision) ? msg.policyRevision : null;
+      if (remRev !== null && remRev < curRev) {
+        broadcastPanel({ type: 'oub-state-update', ws: true, wsLatencyMs: __wsLatencyMs });
+        return;
+      }
       const patch = {};
-      if (msg.mcpPolicy && typeof msg.mcpPolicy === 'object') patch.mcpPolicy = normalizeLocalPolicy(msg.mcpPolicy, cur.mcpPolicy);
+      if (msg.mcpPolicy && typeof msg.mcpPolicy === 'object') {
+        const nextBridge = typeof msg.mcpPolicy.mode === 'string' ? msg.mcpPolicy.mode : (cur.bridgeMode || 'balanced');
+        patch.bridgeMode = nextBridge;
+        patch.mcpPolicy = normalizeLocalPolicy(msg.mcpPolicy, cur.mcpPolicy, cur.humanMode || (cur.mcpPolicy && cur.mcpPolicy.mode) || 'balanced');
+      }
       if (typeof msg.activeTarget === 'string') patch.activeTarget = msg.activeTarget;
-      // Only let remote pause=true engage STOP; never clear local paused=true.
+      // Only let remote pause=true engage STOP; never clear local paused=true on pong.
       if (msg.paused === true && !cur.paused) patch.paused = true;
+      if (remRev !== null && remRev > curRev) patch.policyRevision = remRev;
       if (msg.burp && typeof msg.burp === 'object') patch.burp = msg.burp;
       if (Object.keys(patch).length) await chrome.storage.local.set(patch);
       broadcastPanel({ type: 'oub-state-update', ws: true, wsLatencyMs: __wsLatencyMs, ...patch });
       return;
     }
+    if (msg.t === 'ext-approval-request' && msg.approval && msg.approval.id) {
+      const cur = await getCfg();
+      const next = pruneApprovals([...(cur.pendingApprovals || []), msg.approval]);
+      await chrome.storage.local.set({ pendingApprovals: next });
+      broadcastPanel({ type: 'oub-approval-update', pendingApprovals: next });
+      return;
+    }
+    if (msg.t === 'ext-approval-cleared' && msg.id) {
+      const cur = await getCfg();
+      const next = pruneApprovals((cur.pendingApprovals || []).filter((a) => a && a.id !== msg.id));
+      await chrome.storage.local.set({ pendingApprovals: next });
+      broadcastPanel({ type: 'oub-approval-update', pendingApprovals: next });
+      return;
+    }
     if (msg.t === 'ext-policy' && msg.mcpPolicy) {
       const cur = await getCfg();
-      const nextPolicy = normalizeLocalPolicy(msg.mcpPolicy, cur.mcpPolicy);
-      await chrome.storage.local.set({ mcpPolicy: nextPolicy });
+      const nextPolicy = normalizeLocalPolicy(msg.mcpPolicy, cur.mcpPolicy, cur.humanMode || (cur.mcpPolicy && cur.mcpPolicy.mode) || 'balanced');
+      await chrome.storage.local.set({ mcpPolicy: nextPolicy, bridgeMode: msg.mcpPolicy.mode || cur.bridgeMode || 'balanced' });
       broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: nextPolicy });
       return;
     }
@@ -1157,8 +1206,18 @@ async function runDriveOp(cfg, p, sourceLabel) {
     if (op === 'trusted-click') {
       const x = Number(q.x) || 0;
       const y = Number(q.y) || 0;
-      const ptCheck = await chrome.tabs.sendMessage(tab.id, { type: 'oub-point-check', x, y }).catch(() => null);
-      if (ptCheck && ptCheck.destructive) {
+      const ptCheck = await Promise.race([
+        chrome.tabs.sendMessage(tab.id, { type: 'oub-point-check', x, y }).catch(() => null),
+        new Promise((resolve) => setTimeout(() => resolve({ ok: false, verified: false, reason: 'point-check timed out' }), 2500)),
+      ]);
+      if (!ptCheck || ptCheck.ok !== true || ptCheck.verified !== true || ptCheck.crossOriginFrame === true) {
+        return {
+          ok: false,
+          code: 'POINT_CHECK_FAILED',
+          error: (ptCheck && ptCheck.reason) ? `trusted-click refused: ${ptCheck.reason}` : 'trusted-click refused: point-check unavailable or timed out',
+        };
+      }
+      if (ptCheck.destructive) {
         return { ok: false, code: 'DESTRUCTIVE_BLOCKED', error: `Refused destructive/financial trusted-click ("${String(ptCheck.label || '').slice(0, 60)}") -- requires explicit human action` };
       }
       return await cdpTrustedClick(tab.id, x, y);
@@ -1504,27 +1563,88 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ ok });
     return false;
   }
-  if (msg.type === 'oub-mcp-policy-set') {
+  if (msg.type === 'oub-approval-reply') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        const aid = String(msg.id || '').trim();
+        const allow = Boolean(msg.allow);
+        const policyCfg = cfg.policyToken ? { ...cfg, token: cfg.policyToken } : null;
+        if (!policyCfg) {
+          sendResponse({ ok: false, error: 'Policy token missing; run --pair and save Policy Token in MCP/AI tab.' });
+          return;
+        }
+        const r = await postHub(policyCfg, '/api/ext/human-approve', { approvalId: aid, allow }, true);
+        const nextPending = pruneApprovals((cfg.pendingApprovals || []).filter((a) => a && a.id !== aid));
+        await chrome.storage.local.set({ pendingApprovals: nextPending });
+        broadcastPanel({ type: 'oub-approval-update', pendingApprovals: nextPending });
+        if (r && r.ok) {
+          if (allow) {
+            await applyHubStatePayload({ ...cfg, pendingApprovals: nextPending }, { ...r, resumedByHuman: r.resumedByHuman === true }, cfg.lastHost || '', false);
+          }
+          sendResponse({ ok: true, result: r, pendingApprovals: nextPending });
+        } else {
+          sendResponse({ ok: false, error: (r && r.error) || 'Approval sync failed', pendingApprovals: nextPending });
+        }
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-save-mcp' || msg.type === 'oub-mcp-policy-set') {
     (async () => {
       try {
         const cfg = await getCfg();
         const cur = cfg.mcpPolicy && typeof cfg.mcpPolicy === 'object' ? cfg.mcpPolicy : { mode: 'balanced', allowContent: false, allowEval: false };
-        const patch = {};
-        if (typeof msg.mode === 'string') patch.mode = msg.mode;
-        if (typeof msg.allowContent === 'boolean') patch.allowContent = msg.allowContent;
-        if (typeof msg.allowEval === 'boolean') patch.allowEval = msg.allowEval;
-        // Local Side Panel is the human policy authority.
+        const allowedModes = new Set(['read-only', 'ask', 'balanced', 'auto']);
+        const nextHumanMode = typeof msg.mode === 'string' && allowedModes.has(msg.mode) ? msg.mode : (cfg.humanMode || cur.mode || 'balanced');
         const nextLocal = {
-          mode: typeof patch.mode === 'string' && ['read-only', 'ask', 'balanced', 'auto'].includes(patch.mode) ? patch.mode : (cur.mode || 'balanced'),
-          allowContent: typeof patch.allowContent === 'boolean' ? patch.allowContent : Boolean(cur.allowContent),
-          allowEval: typeof patch.allowEval === 'boolean' ? patch.allowEval : Boolean(cur.allowEval),
+          mode: nextHumanMode,
+          allowContent: typeof msg.allowContent === 'boolean' ? msg.allowContent : Boolean(cur.allowContent),
+          allowEval: typeof msg.allowEval === 'boolean' ? msg.allowEval : Boolean(cur.allowEval),
         };
-        await chrome.storage.local.set({ mcpPolicy: nextLocal });
-        broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: nextLocal });
-        const hubPatch = { mode: nextLocal.mode, allowContent: nextLocal.allowContent };
-        const policyCfg = cfg.policyToken ? { ...cfg, token: cfg.policyToken } : cfg;
-        const r = await postHub(policyCfg, '/api/ext/mcp-policy', hubPatch).catch(() => null);
-        sendResponse({ ok: true, mcpPolicy: nextLocal, hubSynced: Boolean(r && r.ok) });
+        const storagePatch = {
+          mcpPolicy: nextLocal,
+          humanMode: nextHumanMode,
+          bridgeMode: nextHumanMode,
+        };
+        if (typeof msg.url === 'string' && msg.url.trim()) {
+          if (!isSafeLocalHubUrl(msg.url.trim())) {
+            sendResponse({ ok: false, error: 'Bridge URL must be http://127.0.0.1:<port>' });
+            return;
+          }
+          storagePatch.hubUrl = msg.url.trim().replace(/\/+$/, '');
+        }
+        if (typeof msg.token === 'string' && msg.token.trim()) storagePatch.token = msg.token.trim();
+        if (typeof msg.policyToken === 'string' && msg.policyToken.trim()) storagePatch.policyToken = msg.policyToken.trim();
+        await chrome.storage.local.set(storagePatch);
+        const merged = { ...cfg, ...storagePatch };
+        if (msg.enabled === true && merged.token) {
+          await sendHeartbeat().catch(() => {});
+          connectExtWs(merged);
+        }
+        if (msg.enabled === false && __extWs) { try { __extWs.close(); } catch { /* ignore */ } }
+        let hubSynced = false;
+        let syncError = '';
+        if (merged.token) {
+          if (!merged.policyToken) {
+            syncError = 'Policy token missing (mode saved locally only)';
+          } else {
+            const r = await postHub({ ...merged, token: merged.policyToken }, '/api/ext/mcp-policy', {
+              mode: nextLocal.mode,
+              allowContent: nextLocal.allowContent,
+            }, true).catch(() => null);
+            if (r && r.ok) {
+              hubSynced = true;
+              if (Number.isInteger(r.policyRevision) && r.policyRevision >= (Number.isInteger(cfg.policyRevision) ? cfg.policyRevision : 0)) {
+                await chrome.storage.local.set({ policyRevision: r.policyRevision });
+              }
+            } else {
+              syncError = (r && r.error) || 'Bridge rejected policy sync (check Policy Token)';
+            }
+          }
+        }
+        broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: nextLocal, hubSynced, syncError });
+        sendResponse({ ok: true, mode: nextLocal.mode, mcpPolicy: nextLocal, hubSynced, syncError });
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
     })();
     return true;
@@ -1532,17 +1652,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'oub-set-paused') {
     (async () => {
       try {
-        const nextPaused = Boolean(msg.paused);
-        await chrome.storage.local.set({ paused: nextPaused });
         const cfg = await getCfg();
+        const nextPaused = Boolean(msg.paused);
+        const nextRev = (Number.isInteger(cfg.policyRevision) ? cfg.policyRevision : 0) + 1;
+        await chrome.storage.local.set({ paused: nextPaused, policyRevision: nextRev });
         updateActionBadge({ ...cfg, paused: nextPaused }, false);
-        broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, paused: nextPaused });
-        sendResponse({ ok: true, paused: nextPaused });
+        let hubSynced = false;
+        let syncError = '';
+        if (cfg.token) {
+          if (!cfg.policyToken) {
+            syncError = 'Policy token missing (bridge STOP state not synced)';
+          } else {
+            const r = await postHub({ ...cfg, token: cfg.policyToken }, '/api/ext/set-paused', { paused: nextPaused }, true).catch(() => null);
+            if (r && r.ok) {
+              hubSynced = true;
+              if (Number.isInteger(r.policyRevision)) {
+                await chrome.storage.local.set({ policyRevision: r.policyRevision });
+              }
+            } else {
+              syncError = (r && r.error) || 'Bridge rejected STOP/resume sync';
+            }
+          }
+        }
+        broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, paused: nextPaused, policyRevision: nextRev, hubSynced, syncError });
+        sendResponse({ ok: true, paused: nextPaused, policyRevision: nextRev, hubSynced, syncError });
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
     })();
     return true;
   }
-  if (msg.type === 'oub-panel-snapshot') {
+  if (msg.type === 'oub-status' || msg.type === 'oub-panel-snapshot') {
     (async () => {
       try {
         const cfg = await getCfg();
@@ -1550,18 +1688,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         let host = '', url = '';
         if (tab && tab.url) { try { host = new URL(tab.url).hostname; url = String(tab.url).slice(0, 500); } catch { /* ignore */ } }
         const pendingConfirms = [...__pendingConfirms.values()].map((c) => ({ id: c.id, op: c.op, summary: c.summary, host: c.host, at: c.at }));
+        const pendingApprovals = pruneApprovals(cfg.pendingApprovals);
+        const effPolicy = cfg.mcpPolicy || { mode: 'balanced', allowContent: false, allowEval: false };
         sendResponse({
           ok: true,
           connected: Boolean(cfg.connected),
           ws: __extWsReady,
           wsLatencyMs: __wsLatencyMs,
           paused: Boolean(cfg.paused),
+          policyRevision: Number.isInteger(cfg.policyRevision) ? cfg.policyRevision : 0,
           account: cfg.account || 'A',
+          activeAccount: cfg.account || 'A',
           activeTarget: cfg.activeTarget || '',
           instanceId: cfg.instanceId || '',
           scopeHosts: cfg.scopeHosts || [],
+          freeBrowse: Boolean(cfg.freeBrowse),
+          inScope: isHostInScope(host, cfg),
+          protectedHost: isProtectedHost(host),
+          tabHost: host,
           burp: cfg.burp || { configured: false, up: false, count: 0 },
-          mcpPolicy: cfg.mcpPolicy || { mode: 'balanced', allowContent: false },
+          mcpPolicy: effPolicy,
+          mcp: {
+            enabled: Boolean(cfg.token),
+            ws: __extWsReady,
+            latencyMs: __wsLatencyMs,
+            url: cfg.hubUrl || 'http://127.0.0.1:7788',
+            mode: effPolicy.mode || 'balanced',
+            allowContent: Boolean(effPolicy.allowContent),
+            allowEval: Boolean(effPolicy.allowEval),
+            hasToken: Boolean(cfg.token),
+            hasPolicyToken: Boolean(cfg.policyToken),
+          },
           vault: cfg.vault || { A: null, B: null },
           authPlan: cfg.authPlan || null,
           cookieFindings: cfg.cookieFindings || [],
@@ -1574,6 +1731,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           network: __netRing.slice(-50).reverse().map((e) => ({ ...e, respBody: undefined })),
           console: __consoleRing.slice(-50).reverse(),
           pendingConfirms,
+          pendingApprovals,
         });
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
     })();

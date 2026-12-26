@@ -30,6 +30,15 @@
     <button class="btn danger" id="confirmNo" type="button">Deny</button>
   </div>
 
+  <div class="approval-card" id="approvalCard">
+    <div class="approval-hdr">HUMAN APPROVAL REQUIRED</div>
+    <pre class="approval-diff" id="approvalText"></pre>
+    <div class="ctrls">
+      <button class="btn ok" id="approvalYes" type="button">Approve</button>
+      <button class="btn danger" id="approvalNo" type="button">Reject</button>
+    </div>
+  </div>
+
   <div class="tabs">
     <button class="tab active" data-tab="hunt" type="button">Hunt</button>
     <button class="tab" data-tab="inspect" type="button">Inspect</button>
@@ -149,18 +158,24 @@
             <button class="mode-btn" data-mode="read-only" type="button"><strong>read-only</strong><span>Observe &amp; lineage only.</span></button>
             <button class="mode-btn" data-mode="ask" type="button"><strong>ask</strong><span>Confirm every write op.</span></button>
             <button class="mode-btn" data-mode="balanced" type="button"><strong>balanced</strong><span>Clicks auto, eval asks.</span></button>
-            <button class="mode-btn" data-mode="auto" type="button"><strong>auto</strong><span>Full in-scope drive.</span></button>
+            <button class="mode-btn" data-mode="auto" type="button"><strong>auto</strong><span>In-scope (eval/file/scope ask).</span></button>
           </div>
           <label class="chk-row">
             <input id="mcpEnabled" type="checkbox" />
             <span>Enable loopback WebSocket bridge (/ext-ws)</span>
           </label>
           <input id="mcpUrl" placeholder="http://127.0.0.1:7788" autocomplete="off" />
-          <input id="mcpToken" type="password" placeholder="Bridge token (from standalone MCP or hub)" autocomplete="off" />
+          <input id="mcpToken" type="password" placeholder="Bridge ext token (from --pair or hub)" autocomplete="off" />
+          <input id="mcpPolicyToken" type="password" placeholder="Policy token (from --pair; human actions only)" autocomplete="off" />
           <label class="chk-row">
             <input id="mcpAllowContent" type="checkbox" />
             <span>Allow raw response bodies in MCP output (off = omitted)</span>
           </label>
+          <label class="chk-row warn-row">
+            <input id="mcpAllowEval" type="checkbox" />
+            <span>DANGEROUS: Allow Eval (off by default; still asks Approve on EVERY call)</span>
+          </label>
+          <div id="mcpSyncStatus" class="muted"></div>
           <div class="ctrls">
             <button class="btn primary" id="btn-save-mcp" type="button">Save &amp; Connect MCP</button>
           </div>
