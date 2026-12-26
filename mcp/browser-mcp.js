@@ -33,6 +33,27 @@ export const TOOL_DEFS = Object.freeze([
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
+    name: 'browser_target',
+    side: 'mixed',
+    description: 'Switch the browser engagement target or scope without restarting OpenCode, works with or without OUB Terminal. Actions: list (show targets/scope/override), switch (switch active OUB target or standalone target), set-scope (apply in-memory target label + scopeHosts override for Cortex/external engagements without modifying OUB target files), pause, resume (unpause a STOPPED extension).',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['list', 'switch', 'set-scope', 'pause', 'resume'] },
+        target: { type: 'string', description: 'Target slug/name (e.g. sonic-vdp or xp-inc-vdp).' },
+        scopeHosts: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Authorized scope hosts/domains (e.g. ["sonic.com.au", "*.sonichealth.net"]). Used by set-scope and standalone switch.',
+        },
+        scopeFile: { type: 'string', description: 'Optional local path to a scope.txt file whose host lines will be loaded for set-scope.' },
+        clearOverride: { type: 'boolean', description: 'When action=set-scope, clear any temporary override and revert to OUB Hub activeTarget.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'browser_observe',
     side: 'read',
     description: 'Compound Skyvern-style page observation in one call: returns URL, title, viewport, headings, compact interactive elements (o1..oN with [x,y,w,h] rects), recent network requests with JS lineage, recent console messages, and optional JPEG/Set-of-Marks screenshot.',
@@ -160,6 +181,60 @@ export const TOOL_DEFS = Object.freeze([
       required: ['code'],
       properties: {
         code: { type: 'string', description: 'JavaScript expression to evaluate in page context.' },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_file_upload',
+    side: 'write',
+    description: 'Upload one or more local files into an <input type="file"> element on the active in-scope tab via CDP DOM.setFileInputFiles (Playwright parity).',
+    inputSchema: {
+      type: 'object',
+      required: ['files'],
+      properties: {
+        files: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 10,
+          items: { type: 'string' },
+          description: 'Absolute local file paths to attach to the file input.',
+        },
+        selector: { type: 'string', description: 'CSS selector for the file input (defaults to input[type="file"]).' },
+        id: { type: 'string', description: 'Optional element id from browser_observe.' },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_handle_dialog',
+    side: 'write',
+    description: 'Accept or dismiss an active JavaScript alert/confirm/prompt dialog via CDP Page.handleJavaScriptDialog (Playwright parity).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        accept: { type: 'boolean', description: 'True to accept (OK), false to dismiss (Cancel). Default true.' },
+        promptText: { type: 'string', description: 'Optional text to enter for prompt() dialogs.' },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_resize',
+    side: 'write',
+    description: 'Resize the browser window containing the target tab (width 320..3840, height 240..2160) for responsive/mobile testing (Playwright parity).',
+    inputSchema: {
+      type: 'object',
+      required: ['width', 'height'],
+      properties: {
+        width: { type: 'integer', minimum: 320, maximum: 3840 },
+        height: { type: 'integer', minimum: 240, maximum: 2160 },
         slot: { type: 'string', enum: ['A', 'B'] },
         tabId: { type: 'integer' },
       },
@@ -354,6 +429,32 @@ function parseDataUrl(dataUrl) {
   return { mimeType: m[1], data: m[2] };
 }
 
+export function normalizeScopeHosts(rawHosts) {
+  const out = [];
+  const seen = new Set();
+  for (const item of Array.isArray(rawHosts) ? rawHosts : []) {
+    const s = String(item || '').trim();
+    if (!s || s.startsWith('#') || s.startsWith('!')) continue;
+    const cleaned = s.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, '').replace(/^\*\./, '').trim().toLowerCase();
+    if (/^[a-z0-9.-]+\.[a-z]{2,}$/.test(cleaned) && !cleaned.includes('..') && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+      if (out.length >= 100) break;
+    }
+  }
+  return out;
+}
+
+export function readScopeHostsFromFile(scopeFile) {
+  if (!scopeFile || typeof scopeFile !== 'string') return [];
+  try {
+    const raw = fs.readFileSync(scopeFile, 'utf8');
+    return normalizeScopeHosts(raw.split(/\r?\n/));
+  } catch {
+    return [];
+  }
+}
+
 export function createMcpEngine({
   hubUrl = '',
   token = '',
@@ -362,13 +463,16 @@ export function createMcpEngine({
   allowContent = false,
   fetchImpl = globalThis.fetch,
   standaloneBridge = null,
+  autoStandalone = false,
+  standalonePort = 7788,
 } = {}) {
   const cliPermission = MCP_MODES.includes(permission) ? permission : 'auto';
   const cliRank = PERM_RANK[cliPermission];
   let pinnedInstanceId = null;
+  let activeStandalone = standaloneBridge || null;
 
   function resolveConn() {
-    if (standaloneBridge) return standaloneBridge.conn();
+    if (activeStandalone) return activeStandalone.conn();
     const envUrl = process.env.OUB_HUB_URL || hubUrl;
     const envTok = process.env.QMUX_TOKEN || token;
     if (envUrl && envTok) return { hubUrl: envUrl.replace(/\/+$/, ''), token: envTok };
@@ -377,10 +481,23 @@ export function createMcpEngine({
     return null;
   }
 
+  async function ensureFallbackStandalone() {
+    if (!autoStandalone || activeStandalone) return Boolean(activeStandalone);
+    try {
+      activeStandalone = await startStandaloneBridge({ port: standalonePort, scopeHosts: [], mode: cliPermission });
+      pinnedInstanceId = activeStandalone.instanceId;
+      process.stderr.write(`[oub-browser-mcp] hub offline; auto-started standalone bridge on 127.0.0.1:${activeStandalone.port}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function callHub(body) {
-    const conn = resolveConn();
+    let conn = resolveConn();
     if (!conn || !conn.token) {
-      return { ok: false, code: 'HUB_UNREACHABLE', error: 'OUB Hub not running or run/hub.json not found. Start oub-terminal or pass --standalone.' };
+      if (await ensureFallbackStandalone()) conn = resolveConn();
+      else return { ok: false, code: 'HUB_UNREACHABLE', error: 'OUB Hub not running or run/hub.json not found. Start oub-terminal or pass --standalone / --auto-standalone.' };
     }
     if (!isLoopbackHubUrl(conn.hubUrl)) {
       return { ok: false, code: 'NON_LOOPBACK_REFUSED', error: 'Refused non-loopback hub URL (127.0.0.1/localhost only).' };
@@ -402,6 +519,9 @@ export function createMcpEngine({
       }
       return json;
     } catch (e) {
+      if (autoStandalone && !activeStandalone && await ensureFallbackStandalone()) {
+        return callHub(body);
+      }
       return { ok: false, code: 'HUB_UNREACHABLE', error: redactText(String((e && e.message) || e)).slice(0, 200) };
     }
   }
@@ -432,6 +552,7 @@ export function createMcpEngine({
     // Check CLI permission ceiling before making any hub/browser request.
     const isWriteTool = def.side === 'write' || def.side === 'high-write'
       || (name === 'browser_tabs' && (args.action === 'new' || args.action === 'close'))
+      || (name === 'browser_target' && args.action !== 'list')
       || (name === 'session_vault' && args.action !== 'status');
     if (isWriteTool && cliRank < PERM_RANK.ask) {
       return toolResultJson({
@@ -444,7 +565,24 @@ export function createMcpEngine({
     if (name === 'browser_status') {
       const r = await callHub({ op: 'status' });
       if (r && r.ok && typeof r.instanceId === 'string') pinnedInstanceId = r.instanceId;
-      return toolResultJson({ ...r, cliPermission, cliAllowContent: Boolean(allowContent) }, !r || !r.ok);
+      return toolResultJson({ ...r, mode: activeStandalone ? 'standalone' : 'hub', cliPermission, cliAllowContent: Boolean(allowContent) }, !r || !r.ok);
+    }
+
+    if (name === 'browser_target') {
+      const action = String(args.action || 'list').trim().toLowerCase();
+      if (!['list', 'switch', 'set-scope', 'pause', 'resume'].includes(action)) {
+        return toolResultJson({ ok: false, code: 'INVALID_ACTION', error: `unknown browser_target action: ${action}` }, true);
+      }
+      const fromFile = args.scopeFile ? readScopeHostsFromFile(args.scopeFile) : [];
+      const mergedHosts = normalizeScopeHosts([...(Array.isArray(args.scopeHosts) ? args.scopeHosts : []), ...fromFile]);
+      const r = await callHub({
+        op: 'target',
+        action,
+        target: typeof args.target === 'string' ? args.target.trim() : '',
+        scopeHosts: mergedHosts,
+        clearOverride: Boolean(args.clearOverride),
+      });
+      return toolResultJson({ ...r, mode: activeStandalone ? 'standalone' : 'hub' }, !r || !r.ok);
     }
 
     if (name === 'browser_observe') {
@@ -530,6 +668,40 @@ export function createMcpEngine({
       const r = await callHub({
         op: 'drive',
         params: { op: 'js', code: args.code, slot: args.slot, tabId: args.tabId },
+      });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'browser_file_upload') {
+      const files = Array.isArray(args.files) ? args.files.map((f) => String(f || '').trim()).filter(Boolean) : [];
+      if (!files.length) return toolResultJson({ ok: false, error: 'browser_file_upload requires non-empty files array' }, true);
+      const r = await callHub({
+        op: 'drive',
+        params: { op: 'file-upload', files, selector: args.selector || '', id: args.id || '', slot: args.slot, tabId: args.tabId },
+      });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'browser_handle_dialog') {
+      const r = await callHub({
+        op: 'drive',
+        params: {
+          op: 'dialog',
+          accept: args.accept !== false,
+          promptText: typeof args.promptText === 'string' ? args.promptText : undefined,
+          slot: args.slot,
+          tabId: args.tabId,
+        },
+      });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'browser_resize') {
+      const width = Math.max(320, Math.min(3840, Math.round(Number(args.width) || 1280)));
+      const height = Math.max(240, Math.min(2160, Math.round(Number(args.height) || 800)));
+      const r = await callHub({
+        op: 'drive',
+        params: { op: 'resize', width, height, slot: args.slot, tabId: args.tabId },
       });
       return toolResultJson(r, !r || !r.ok);
     }
@@ -637,13 +809,28 @@ export function createMcpEngine({
   };
 }
 
-// Standalone local bridge (for oub-terminal-cookie users running without the full OUB Hub).
-export async function startStandaloneBridge({ port = 7788, scopeHosts = [], mode = 'balanced' } = {}) {
+// Standalone local bridge (for Cortex / oub-terminal-cookie users running without the full OUB Hub).
+export async function startStandaloneBridge({ port = 7788, scopeHosts = [], target = 'standalone', mode = 'balanced' } = {}) {
   const token = crypto.randomBytes(24).toString('base64url');
   const instanceId = `standalone-${crypto.randomBytes(6).toString('hex')}`;
   const extBridge = new ExtBridge();
   extBridge.setMcpPolicy({ mode, allowContent: false });
-  const hosts = Array.isArray(scopeHosts) ? scopeHosts.map((h) => String(h).trim().toLowerCase()).filter(Boolean) : [];
+  let activeTarget = String(target || 'standalone').trim().slice(0, 80) || 'standalone';
+  let hosts = normalizeScopeHosts(scopeHosts);
+  let paused = false;
+
+  const pushState = () => {
+    extBridge.broadcastWs({
+      t: 'ext-hello',
+      ok: true,
+      instanceId,
+      activeTarget,
+      scopeHosts: hosts,
+      mcpPolicy: extBridge.getMcpPolicy(),
+      paused,
+    });
+  };
+
   const server = http.createServer((req, res) => {
     const answer = (code, obj) => {
       res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -664,7 +851,7 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], mode
         const e = extBridge.heartbeat(body);
         if (!e) { answer(400, { ok: false, error: 'bad id' }); return; }
         answer(200, {
-          ok: true, instanceId, paused: e.paused, activeTarget: 'standalone',
+          ok: true, instanceId, paused: paused || e.paused, activeTarget,
           scopeHosts: hosts, vault: { A: null, B: null }, authPlan: null,
           dbTargets: [], history: [], cookieFindings: [],
           burp: { configured: false, up: false, count: 0 },
@@ -685,7 +872,45 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], mode
       if (u.pathname === '/api/mcp/browser') {
         const op = String(body.op || 'status');
         if (op === 'status') {
-          answer(200, { ok: true, instanceId, activeTarget: 'standalone', scopeHosts: hosts, browserLock: false, mcpPolicy: extBridge.getMcpPolicy(), extensions: extBridge.list(), burp: { configured: false, up: false, count: 0 }, vault: { A: null, B: null } });
+          answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, browserLock: false, paused, mcpPolicy: extBridge.getMcpPolicy(), extensions: extBridge.list(), burp: { configured: false, up: false, count: 0 }, vault: { A: null, B: null } });
+          return;
+        }
+        if (op === 'target') {
+          const action = String(body.action || 'list').toLowerCase();
+          if (action === 'list') {
+            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, paused, targets: [activeTarget], override: null });
+            return;
+          }
+          if (action === 'pause' || action === 'resume') {
+            paused = action === 'pause';
+            extBridge.setPaused('all', paused);
+            pushState();
+            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, paused });
+            return;
+          }
+          if (action === 'switch' || action === 'set-scope') {
+            if (body.clearOverride) {
+              hosts = [];
+              activeTarget = 'standalone';
+              pushState();
+              answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, paused, cleared: true });
+              return;
+            }
+            const nextTarget = typeof body.target === 'string' && body.target.trim() ? body.target.trim().slice(0, 80) : activeTarget;
+            const nextHosts = normalizeScopeHosts(body.scopeHosts);
+            if (!nextHosts.length && action === 'set-scope') {
+              answer(400, { ok: false, code: 'EMPTY_SCOPE', error: 'provide at least one valid domain in scopeHosts or scopeFile' });
+              return;
+            }
+            activeTarget = nextTarget;
+            if (nextHosts.length) hosts = nextHosts;
+            paused = false;
+            extBridge.setPaused('all', false);
+            pushState();
+            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, paused });
+            return;
+          }
+          answer(400, { ok: false, error: `unknown target action: ${action}` });
           return;
         }
         if (op === 'drive') {
@@ -721,11 +946,11 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], mode
         if (!ent) { clearTimeout(t); ws.close(1008, 'bad id'); return; }
         clearTimeout(t); authed = true; extId = ent.id;
         extBridge.attachSocket(extId, ws);
-        ws.sendJSON({ t: 'ext-hello', ok: true, instanceId, activeTarget: 'standalone', scopeHosts: hosts, mcpPolicy: extBridge.getMcpPolicy(), paused: false });
+        ws.sendJSON({ t: 'ext-hello', ok: true, instanceId, activeTarget, scopeHosts: hosts, mcpPolicy: extBridge.getMcpPolicy(), paused });
         return;
       }
       if (msg.t === 'ext-action-result') { extBridge.completeAction(msg.id, msg.result); return; }
-      if (msg.t === 'ext-ping') { ws.sendJSON({ t: 'ext-pong', ts: msg.ts, instanceId, activeTarget: 'standalone', mcpPolicy: extBridge.getMcpPolicy() }); return; }
+      if (msg.t === 'ext-ping') { ws.sendJSON({ t: 'ext-pong', ts: msg.ts, instanceId, activeTarget, mcpPolicy: extBridge.getMcpPolicy() }); return; }
       if (msg.t === 'ext-policy') { extBridge.setMcpPolicy(msg); return; }
     });
     ws.on('close', () => { clearTimeout(t); if (extId) extBridge.detachSocket(extId, ws); });
@@ -835,7 +1060,7 @@ function attachStdio(engine) {
 }
 
 function parseCliArgs(argv) {
-  const out = { permission: 'auto', allowContent: false, hubUrl: '', runDir: '', standalone: false, port: 7788, scope: [], printConfig: '' };
+  const out = { permission: 'auto', allowContent: false, hubUrl: '', runDir: '', standalone: false, autoStandalone: false, port: 7788, scope: [], printConfig: '' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--permission' && argv[i + 1]) out.permission = argv[++i];
@@ -843,6 +1068,7 @@ function parseCliArgs(argv) {
     else if (a === '--hub-url' && argv[i + 1]) out.hubUrl = argv[++i];
     else if (a === '--run-dir' && argv[i + 1]) out.runDir = argv[++i];
     else if (a === '--standalone') out.standalone = true;
+    else if (a === '--auto-standalone') out.autoStandalone = true;
     else if (a === '--port' && argv[i + 1]) out.port = Number(argv[++i]) || 7788;
     else if (a === '--scope' && argv[i + 1]) out.scope = String(argv[++i]).split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--print-config') out.printConfig = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : 'opencode';
@@ -869,6 +1095,8 @@ if (isMain) {
       permission: opts.permission,
       allowContent: opts.allowContent,
       standaloneBridge,
+      autoStandalone: opts.autoStandalone,
+      standalonePort: opts.port,
     });
     attachStdio(engine);
   })().catch((e) => {

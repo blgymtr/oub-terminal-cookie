@@ -1,571 +1,804 @@
-'use strict';
-// background.js -- oub Cookie v2.0.0 (Standalone Local-First Security Side Panel, MV3).
-// Zero telemetry, zero external servers except the user's own optional BYO-AI provider.
-// All active and passive actions pass fail-closed Scope Guard + PROTECTED_HOSTS + STOP + Rate Fuse.
-importScripts('guards.js');
-
-const G = self.OubGuards;
-
+// Background service worker for oub-terminal Browser Link (MV3).
+// Auto-pairs with local hub via auto-config.json (written by oub-terminal on startup).
+// Features:
+// - Persistent multi-account Cookie + Bearer JWT + localStorage/sessionStorage vault (SQLite + tokens.json)
+// - Live auto-sync on cookie rotation (chrome.cookies.onChanged, 1.5s debounce + fingerprint diff)
+// - Host-mapped cross-domain Authorization Bearer following (e.g. app.target.com -> api.target.com)
+// - Simultaneous Normal (Account A) + Incognito (Account B) cookie jar isolation ("incognito": "spanning")
 const DEFAULT_CFG = {
+  hubUrl: 'http://127.0.0.1:7777',
+  token: '',
+  account: 'A',
+  accountPinned: false,
+  accountIncognito: 'B',
   paused: false,
+  extId: '',
+  sinks: 0,
+  endpoints: 0,
+  autoSyncs: 0,
+  lastHost: '',
+  activeTarget: '',
   scopeHosts: [],
-  activeAccount: 'A',
-  vault: { A: null, B: null, C: null },
-  findings: [],
-  ai: {
-    preset: 'ollama',
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    apiKey: '',
-    model: 'qwen2.5-coder:7b',
-    allowAiJs: false,
-    persona: 'You are an authorized security researcher testing only the explicitly scoped target. Prioritize high-impact issues (IDOR/BOLA, authz bypass, XSS, CSRF, business logic). Never suggest DoS, spam, or out-of-scope testing.',
-  },
-  hub: {
-    enabled: false,
-    url: 'http://127.0.0.1:7788',
-    token: '',
-    mode: 'balanced',
-    allowContent: false,
-  },
+  vault: { A: null, B: null },
+  authPlan: null,
+  dbTargets: [],
+  history: [],
+  cookieFindings: [],
+  burp: { configured: false, up: false, count: 0 },
+  mcpPolicy: { mode: 'balanced', allowContent: false },
+  instanceId: '',
+  connected: false,
 };
 
-const rateFuse = G.createRateFuse({ windowMs: 10_000, maxWrites: 25, maxNavs: 8 });
-const __cdpTimers = new Map();
-const __activity = [];
-const __aiHistory = []; // in-memory only (cleared on reload / Clear)
-const __netRing = [];   // live in-scope network + JS lineage ring (max 140)
-const __consoleRing = []; // live in-scope console/error ring (max 120)
-const __pendingConfirms = new Map();
+// In-memory per-jar host-mapped Bearer tokens (never written to chrome.storage).
 const jarHostTokens = { normal: {}, incognito: {} };
-let __mcpWs = null;
-let __mcpWsReady = false;
-let __mcpWsLatency = null;
-let __mcpWsPing = null;
-let __mcpWsReconnect = null;
-const __extId = 'cookie-' + Math.random().toString(36).slice(2, 10);
+const autoTimers = new Map();       // `${jarKey}:${acct}` -> timerId
+const autoLastPushAt = new Map();   // `${jarKey}:${acct}` -> ms
+const autoLastFp = new Map();       // `${jarKey}:${acct}` -> sha256 hex16
+const autoHourStamps = [];          // rolling 1h auto-sync timestamps (max 60/h)
+let lastInvalidationAt = 0;         // 10s cooldown for Test Token active probe
+let incognitoStoreIdCache = null;
 
-// Open full-height Side Panel directly on toolbar icon click.
+// Real-time /ext-ws WebSocket transport + live telemetry rings + HITL confirm queue (in-memory only).
+let __extWs = null;
+let __extWsReady = false;
+let __extWsReconnectMs = 1000;
+let __extWsReconnectTimer = null;
+let __extWsPingTimer = null;
+let __wsLatencyMs = null;
+const __netRing = [];               // max 140 live in-scope network + lineage records
+const __consoleRing = [];           // max 120 live in-scope console/error records
+const __pendingConfirms = new Map(); // confirmId -> { id, op, summary, host, at, resolve, timer }
+
+// The toolbar icon opens the full-height Side Panel directly (no small popup box).
 function openPanelOnActionClick() {
-  try { chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {}); } catch { /* ignore */ }
+  try { chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {}); } catch { /* older Chrome */ }
 }
 openPanelOnActionClick();
 
-if (chrome.runtime && chrome.runtime.onInstalled) {
-  chrome.runtime.onInstalled.addListener(() => { openPanelOnActionClick(); });
+// Hardcoded personal / bounty-platform / local hosts: NEVER capture, edit, export, or touch cookies here.
+const PROTECTED_HOSTS = new Set([
+  'localhost', '127.0.0.1', '::1',
+  'yeswehack.com', 'bugcrowd.com', 'hackerone.com', 'intigriti.com', 'immunefi.com',
+  'accounts.google.com', 'mail.google.com', 'github.com', 'gitlab.com',
+  'claude.ai', 'chatgpt.com', 'openai.com', 'anthropic.com', 'discord.com',
+  'paypal.com', '1password.com', 'bitwarden.com',
+]);
+
+// Bounty-platform hosts allowed strictly for READ-ONLY browsing (policy/scope reading via observe/read/screenshot).
+// Cookies, eval, clicks, fills, and auto-submit remain strictly blocked on these hosts.
+const READ_ONLY_PLATFORM_HOSTS = new Set([
+  'yeswehack.com', 'bugcrowd.com', 'hackerone.com', 'intigriti.com', 'immunefi.com',
+]);
+const READ_ONLY_PLATFORM_OPS = new Set([
+  'observe', 'snapshot', 'read', 'text', 'screenshot', 'wait', 'tab-new', 'tab-select', 'navigate', 'tabs-list',
+]);
+
+function isReadablePlatformHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\.+/, '');
+  if (!h) return false;
+  if (READ_ONLY_PLATFORM_HOSTS.has(h)) return true;
+  for (const p of READ_ONLY_PLATFORM_HOSTS) {
+    if (h.endsWith(`.${p}`)) return true;
+  }
+  return false;
 }
-if (chrome.runtime && chrome.runtime.onStartup) {
-  chrome.runtime.onStartup.addListener(() => { openPanelOnActionClick(); });
+
+function isSafeLocalHubUrl(url) {
+  return /^http:\/\/127\.0\.0\.1:(?:[1-9]\d{3,4})$/.test(String(url || '').replace(/\/+$/, ''));
 }
-if (chrome.tabs && chrome.tabs.onRemoved) {
-  chrome.tabs.onRemoved.addListener((tabId) => {
-    const t = __cdpTimers.get(tabId);
-    if (t) { clearTimeout(t); __cdpTimers.delete(tabId); }
-  });
+
+function isProtectedHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\.+/, '');
+  if (!h) return true;
+  if (PROTECTED_HOSTS.has(h)) return true;
+  for (const p of PROTECTED_HOSTS) {
+    if (p.includes('.') && h.endsWith(`.${p}`)) return true;
+  }
+  return false;
+}
+
+// Fail-closed scope guard protecting both researcher (personal sites) and target (out-of-scope hosts).
+function isHostInScope(host, cfg) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\.+/, '');
+  if (!h || isProtectedHost(h)) return false;
+  if (!cfg || !cfg.activeTarget || !Array.isArray(cfg.scopeHosts) || !cfg.scopeHosts.length) return false;
+  for (const raw of cfg.scopeHosts) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s) continue;
+    if (s.startsWith('*.')) {
+      const base = s.slice(2);
+      if (base && (h === base || h.endsWith(`.${base}`))) return true;
+    } else if (h === s || h.endsWith(`.${s}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function scopeGuardError(host, cfg) {
+  if (!cfg || !cfg.activeTarget) return 'Scope Guard: select an active target in oub-terminal first';
+  if (isProtectedHost(host)) return `Scope Guard: protected personal/platform host (${host}) blocked`;
+  return `Scope Guard: ${host || 'host'} is outside active target (${cfg.activeTarget}) scope`;
+}
+
+async function loadAutoConfig() {
+  try {
+    const res = await fetch(chrome.runtime.getURL('auto-config.json'));
+    if (!res.ok) return null;
+    const j = await res.json();
+    if (j && typeof j.token === 'string' && j.token.length >= 16) {
+      const patch = {
+        hubUrl: typeof j.hubUrl === 'string' && j.hubUrl ? j.hubUrl : 'http://127.0.0.1:7777',
+        token: j.token,
+      };
+      await chrome.storage.local.set(patch);
+      return patch;
+    }
+  } catch { /* auto-config.json not present yet */ }
+  return null;
 }
 
 async function getCfg() {
   const data = await chrome.storage.local.get(DEFAULT_CFG);
-  return {
-    ...DEFAULT_CFG,
-    ...data,
-    vault: { A: null, B: null, C: null, ...(data.vault || {}) },
-    ai: { ...DEFAULT_CFG.ai, ...(data.ai || {}) },
-    hub: { ...DEFAULT_CFG.hub, ...(data.hub || {}) },
-    scopeHosts: Array.isArray(data.scopeHosts) ? data.scopeHosts : [],
-    findings: Array.isArray(data.findings) ? data.findings : [],
-  };
+  if (!data.extId) {
+    data.extId = 'ext-' + Math.random().toString(36).slice(2, 10);
+    await chrome.storage.local.set({ extId: data.extId });
+  }
+  if (!data.token) {
+    const auto = await loadAutoConfig();
+    if (auto) { data.hubUrl = auto.hubUrl; data.token = auto.token; }
+  }
+  return data;
 }
 
-function logActivity(kind, text, ok = true) {
-  const entry = {
-    at: Date.now(),
-    kind: String(kind || 'act').slice(0, 20),
-    text: G.redactSecrets(String(text || ''), 280),
-    ok: ok !== false,
-  };
-  __activity.push(entry);
-  if (__activity.length > 150) __activity.shift();
-  try { chrome.runtime.sendMessage({ type: 'oub-activity-update', entry }); } catch { /* panel closed */ }
-  return entry;
+async function getHub(cfg, apiPath) {
+  if (!cfg.token) return null;
+  const base = String(cfg.hubUrl || 'http://127.0.0.1:7777').replace(/\/+$/, '');
+  if (!isSafeLocalHubUrl(base)) return { ok: false, error: 'Blocked non-loopback hubUrl (127.0.0.1 only)' };
+  try {
+    const res = await fetch(`${base}${apiPath}`, { headers: { 'X-Qmux-Token': cfg.token } });
+    return await res.json();
+  } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+}
+
+async function postHub(cfg, apiPath, body, retried = false) {
+  if (!cfg.token) return null;
+  const base = String(cfg.hubUrl || 'http://127.0.0.1:7777').replace(/\/+$/, '');
+  if (!isSafeLocalHubUrl(base)) return { ok: false, error: 'Blocked non-loopback hubUrl (127.0.0.1 only)' };
+  const res = await fetch(`${base}${apiPath}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Qmux-Token': cfg.token },
+    body: JSON.stringify(body),
+  });
+  if (res.status === 401 && !retried) {
+    const auto = await loadAutoConfig();
+    if (auto && auto.token !== cfg.token) {
+      return postHub({ ...cfg, ...auto }, apiPath, body, true);
+    }
+  }
+  if (!res.ok) {
+    try { return await res.json(); } catch { return { ok: false, error: `HTTP ${res.status}` }; }
+  }
+  return res.json();
 }
 
 async function getActiveTab() {
-  const isHttp = (t) => t && /^https?:\/\//i.test(t.url || '');
-  try { const [cur] = await chrome.tabs.query({ active: true, currentWindow: true }); if (isHttp(cur)) return cur; } catch { /* ignore */ }
-  try { const [last] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }); if (isHttp(last)) return last; } catch { /* ignore */ }
+  const http = (t) => t && /^https?:\/\//i.test(t.url || '');
+  try { const [cur] = await chrome.tabs.query({ active: true, currentWindow: true }); if (http(cur)) return cur; } catch { /* ignore */ }
+  try { const [last] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }); if (http(last)) return last; } catch { /* ignore */ }
   try {
     const all = await chrome.tabs.query({});
-    const list = all.filter(isHttp);
-    if (list.length) return list.find((t) => t.active) || list[0];
+    const candidates = all.filter(http);
+    if (candidates.length) return candidates.find((t) => t.active) || candidates[0];
   } catch { /* ignore */ }
   return null;
 }
 
 async function storeIdForTab(tab) {
-  if (!tab) return undefined;
-  if (tab.cookieStoreId) return tab.cookieStoreId;
   try {
     const stores = await chrome.cookies.getAllCookieStores();
-    const match = stores.find((s) => Array.isArray(s.tabIds) && s.tabIds.includes(tab.id));
-    if (match) return match.id;
-  } catch { /* ignore */ }
-  return undefined;
+    if (tab && typeof tab.id === 'number') {
+      const hit = stores.find((s) => Array.isArray(s.tabIds) && s.tabIds.includes(tab.id));
+      if (hit && hit.id) {
+        if (tab.incognito) incognitoStoreIdCache = hit.id;
+        return hit.id;
+      }
+    }
+    if (tab && tab.incognito) {
+      const inc = stores.find((s) => s.id && s.id !== '0');
+      if (inc && inc.id) { incognitoStoreIdCache = inc.id; return inc.id; }
+      return incognitoStoreIdCache || '1';
+    }
+  } catch { /* fallback */ }
+  return tab && tab.incognito ? (incognitoStoreIdCache || '1') : '0';
 }
 
-function updateBadgeForTab(tab, cfg) {
+function jarKeyForTab(tab) {
+  return tab && tab.incognito ? 'incognito' : 'normal';
+}
+
+function jarKeyForStoreId(storeId) {
+  return storeId && storeId !== '0' ? 'incognito' : 'normal';
+}
+
+function accountForJar(cfg, jarKey) {
+  return jarKey === 'incognito' ? (cfg.accountIncognito || 'B') : (cfg.account || 'A');
+}
+
+// A pinned profile keeps its own slot (set by the launcher or hub ext-account) and is never re-slotted by save/switch.
+function accountPatch(cfg, jarKey, acct) {
+  if (jarKey === 'incognito') return { accountIncognito: acct };
+  return cfg && cfg.accountPinned ? {} : { account: acct };
+}
+
+async function sendHeartbeat() {
+  const cfg = await getCfg();
+  if (!cfg.token) return;
   try {
-    if (cfg.paused) {
-      chrome.action.setBadgeText({ text: 'STOP' });
-      chrome.action.setBadgeBackgroundColor({ color: '#dc2626' });
-      return;
+    const tab = await getActiveTab();
+    const jarKey = jarKeyForTab(tab);
+    const activeAcct = accountForJar(cfg, jarKey);
+    let host = cfg.lastHost || '';
+    if (tab && tab.url && /^https?:\/\//i.test(tab.url)) {
+      try { host = new URL(tab.url).hostname; } catch { /* ignore */ }
     }
-    if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
-      chrome.action.setBadgeText({ text: '' });
-      return;
-    }
-    const host = new URL(tab.url).hostname;
-    if (G.isHostInScope(host, cfg.scopeHosts)) {
-      chrome.action.setBadgeText({ text: cfg.activeAccount || 'ON' });
-      chrome.action.setBadgeBackgroundColor({ color: '#16a34a' });
+    const r = await postHub(cfg, '/api/ext/heartbeat', {
+      id: cfg.extId,
+      account: activeAcct,
+      host,
+      paused: Boolean(cfg.paused),
+      sinks: cfg.sinks | 0,
+      endpoints: cfg.endpoints | 0,
+    });
+    if (r && r.ok) {
+      const nextTarget = r.activeTarget || '';
+      const targetChanged = Boolean(nextTarget && cfg.activeTarget && nextTarget !== cfg.activeTarget);
+      const updates = {
+        connected: true,
+        lastHost: host,
+        activeTarget: nextTarget,
+        scopeHosts: Array.isArray(r.scopeHosts) ? r.scopeHosts : [],
+        vault: r.vault && typeof r.vault === 'object' ? r.vault : { A: null, B: null },
+        authPlan: r.authPlan && typeof r.authPlan === 'object' ? r.authPlan : null,
+        dbTargets: Array.isArray(r.dbTargets) ? r.dbTargets : [],
+        history: Array.isArray(r.history) ? r.history : [],
+        cookieFindings: Array.isArray(r.cookieFindings) ? r.cookieFindings : [],
+        burp: r.burp && typeof r.burp === 'object' ? r.burp : { configured: false, up: false, count: 0 },
+        mcpPolicy: r.mcpPolicy && typeof r.mcpPolicy === 'object' ? r.mcpPolicy : (cfg.mcpPolicy || { mode: 'balanced', allowContent: false }),
+        instanceId: typeof r.instanceId === 'string' ? r.instanceId : (cfg.instanceId || ''),
+      };
+      if (targetChanged) {
+        updates.sinks = 0;
+        updates.endpoints = 0;
+        jarHostTokens.normal = {};
+        jarHostTokens.incognito = {};
+        autoLastFp.clear();
+        __netRing.length = 0;
+        __consoleRing.length = 0;
+      }
+      if (typeof r.paused === 'boolean' && r.paused !== cfg.paused) updates.paused = r.paused;
+      await chrome.storage.local.set(updates);
+      const mergedCfg = { ...cfg, ...updates };
+      updateActionBadge(mergedCfg, jarKey === 'incognito');
+      if (!__extWsReady) connectExtWs(mergedCfg).catch(() => {});
+      if (r.pendingAction && r.pendingAction.id && r.pendingAction.action) {
+        executeHubAction(mergedCfg, r.pendingAction).catch(() => {});
+      }
     } else {
-      chrome.action.setBadgeText({ text: 'OUT' });
-      chrome.action.setBadgeBackgroundColor({ color: '#475569' });
+      await chrome.storage.local.set({ connected: false });
+      updateActionBadge({ connected: false }, false);
     }
-  } catch { /* ignore */ }
+  } catch {
+    await chrome.storage.local.set({ connected: false });
+    updateActionBadge({ connected: false }, false);
+  }
 }
 
-if (chrome.tabs && chrome.tabs.onActivated) {
-  chrome.tabs.onActivated.addListener(async () => {
-    const cfg = await getCfg();
-    const tab = await getActiveTab();
-    updateBadgeForTab(tab, cfg);
+function rootDomainOf(hostname) {
+  const parts = String(hostname || '').toLowerCase().split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const twoPartTlds = new Set(['co.uk', 'com.tr', 'org.uk', 'co.jp', 'com.au', 'com.br', 'co.nz', 'co.in']);
+  const last2 = parts.slice(-2).join('.');
+  return twoPartTlds.has(last2) && parts.length >= 3 ? parts.slice(-3).join('.') : last2;
+}
+
+function cookieMatchesHost(cookie, host) {
+  const h = String(host || '').toLowerCase();
+  const dom = String((cookie && cookie.domain) || '').toLowerCase().replace(/^\./, '');
+  if (!h || !dom) return false;
+  if (cookie.hostOnly) return dom === h;
+  return h === dom || h.endsWith(`.${dom}`) || dom.endsWith(`.${rootDomainOf(h)}`) || dom === rootDomainOf(h);
+}
+
+async function getScopedCookies(tabUrl, hostname, storeId = undefined) {
+  const q1 = storeId ? { url: tabUrl, storeId } : { url: tabUrl };
+  const byUrl = await chrome.cookies.getAll(q1);
+  const rootDom = rootDomainOf(hostname);
+  let byDomain = [];
+  if (rootDom && rootDom.includes('.')) {
+    try {
+      const q2 = storeId ? { domain: rootDom, storeId } : { domain: rootDom };
+      byDomain = await chrome.cookies.getAll(q2);
+    } catch { /* ignore */ }
+  }
+  const map = new Map();
+  for (const c of [...byUrl, ...byDomain]) {
+    const k = `${c.name}|${c.domain}|${c.path}`;
+    if (!map.has(k)) map.set(k, c);
+  }
+  return [...map.values()];
+}
+
+async function sha256Hex16(str) {
+  const bytes = new TextEncoder().encode(String(str || ''));
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(digest)].slice(0, 8).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function snapshotPreLogin(cfg, tabUrl, storeId = undefined) {
+  try {
+    if (!cfg || !cfg.token || !tabUrl || !/^https?:\/\//i.test(tabUrl)) return null;
+    const u = new URL(tabUrl);
+    const cookies = await getScopedCookies(tabUrl, u.hostname, storeId);
+    if (!cookies.length) return { ok: true, count: 0, host: u.hostname };
+    const hashes = {};
+    for (const c of cookies.slice(0, 80)) {
+      if (!c || !c.name || !c.value) continue;
+      hashes[c.name] = await sha256Hex16(`${c.name}:${c.value}`);
+    }
+    return await postHub(cfg, '/api/ext/session/prelogin', { host: u.hostname, hashes });
+  } catch {
+    return null;
+  }
+}
+
+async function clearHostCookies(url, storeId = undefined) {
+  let host = '';
+  try { host = new URL(url).hostname; } catch { /* ignore */ }
+  const existing = host
+    ? await getScopedCookies(url, host, storeId)
+    : await chrome.cookies.getAll(storeId ? { url, storeId } : { url });
+  let removed = 0;
+  for (const c of existing) {
+    const proto = c.secure ? 'https://' : 'http://';
+    const dom = String(c.domain || '').replace(/^\./, '');
+    const cookieUrl = `${proto}${dom}${c.path || '/'}`;
+    try {
+      await chrome.cookies.remove({ url: cookieUrl, name: c.name, storeId: c.storeId || storeId });
+      removed++;
+    } catch { /* ignore */ }
+  }
+  return removed;
+}
+
+async function applySavedCookies(originUrl, cookies, storeId = undefined) {
+  let applied = 0;
+  const u = new URL(originUrl);
+  for (const c of cookies) {
+    if (!c || !c.name) continue;
+    const isHostPrefix = c.name.startsWith('__Host-');
+    const details = {
+      url: originUrl,
+      name: c.name,
+      value: String(c.value ?? ''),
+      path: isHostPrefix ? '/' : (c.path || '/'),
+      secure: isHostPrefix ? true : Boolean(c.secure || u.protocol === 'https:'),
+      httpOnly: Boolean(c.httpOnly),
+    };
+    if (storeId) details.storeId = storeId;
+    if (!isHostPrefix && c.domain && c.domain.startsWith('.')) details.domain = c.domain;
+    if (c.sameSite && ['no_restriction', 'lax', 'strict', 'unspecified'].includes(c.sameSite)) {
+      details.sameSite = c.sameSite;
+    }
+    if (typeof c.expirationDate === 'number' && c.expirationDate > Date.now() / 1000) {
+      details.expirationDate = c.expirationDate;
+    }
+    try {
+      await chrome.cookies.set(details);
+      applied++;
+    } catch { /* ignore individual browser-restricted cookie */ }
+  }
+  return applied;
+}
+
+// Live automatic session refresh whenever a kept slot's cookies rotate or its page sends a
+// rotated cross-domain Authorization Bearer token. Debounced 1.5s + 5s cooldown + fingerprint check.
+function scheduleAutoRefresh(jarKey, storeId, acct, slotHost, originUrl) {
+  const key = `${jarKey}:${acct}`;
+  if (autoTimers.has(key)) clearTimeout(autoTimers.get(key));
+  const now = Date.now();
+  while (autoHourStamps.length && now - autoHourStamps[0] > 3600000) autoHourStamps.shift();
+  if (autoHourStamps.length >= 60) return; // hard 60/hour safety fuse
+  const lastPush = autoLastPushAt.get(key) || 0;
+  const waitMs = Math.max(1500, (lastPush + 5000) - now);
+  const tid = setTimeout(async () => {
+    autoTimers.delete(key);
+    try {
+      const cfg = await getCfg();
+      if (cfg.paused || !cfg.token || !cfg.activeTarget) return;
+      const slot = cfg.vault && cfg.vault[acct];
+      if (!slot || !slot.saved || !slot.host) return;
+      const host = slotHost || slot.host;
+      if (!isHostInScope(host, cfg)) return;
+      const origin = originUrl || slot.origin || `https://${host}`;
+      const cookies = await getScopedCookies(`${origin}/`, host, storeId);
+      const cookieHeader = cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : '';
+      const hostTokens = {};
+      for (const [th, tv] of Object.entries(jarHostTokens[jarKey] || {})) {
+        if (isHostInScope(th, cfg)) hostTokens[th] = tv;
+      }
+      const authVal = hostTokens[host] || Object.values(hostTokens)[0] || '';
+      if (!cookieHeader && !authVal) return;
+      const fp = await sha256Hex16(`${host}|${cookieHeader}|${authVal}|${Object.keys(hostTokens).sort().join(',')}`);
+      if (autoLastFp.get(key) === fp) return;
+      autoLastPushAt.set(key, Date.now());
+      autoHourStamps.push(Date.now());
+      const r = await postHub(cfg, '/api/ext/session', {
+        id: cfg.extId,
+        account: acct,
+        host,
+        origin,
+        label: slot.label || '',
+        cookie: cookieHeader,
+        cookies: cookies.map((c) => ({
+          name: c.name, value: c.value, domain: c.domain, path: c.path,
+          secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: c.expirationDate,
+        })),
+        authorization: authVal,
+        hostTokens,
+        autoRefresh: true,
+      });
+      if (r && r.ok) {
+        autoLastFp.set(key, fp);
+        await chrome.storage.local.set({ autoSyncs: (cfg.autoSyncs | 0) + 1 });
+        await sendHeartbeat();
+      }
+    } catch { /* non-fatal auto-sync */ }
+  }, waitMs);
+  autoTimers.set(key, tid);
+}
+
+// Watch live cookie changes (rotation / silent refresh) per cookie jar (Normal vs Incognito).
+if (chrome.cookies && chrome.cookies.onChanged) {
+  chrome.cookies.onChanged.addListener((changeInfo) => {
+    (async () => {
+      if (!changeInfo || !changeInfo.cookie) return;
+      const c = changeInfo.cookie;
+      const cfg = await getCfg();
+      if (cfg.paused || !cfg.token || !cfg.activeTarget || !cfg.vault) return;
+      const jarKey = jarKeyForStoreId(c.storeId);
+      const acct = accountForJar(cfg, jarKey);
+      const slot = cfg.vault[acct];
+      if (!slot || !slot.saved || !slot.host) return;
+      if (!cookieMatchesHost(c, slot.host)) return;
+      scheduleAutoRefresh(jarKey, c.storeId, acct, slot.host, slot.origin);
+    })();
   });
 }
 
-// ---- Tab-scoped CDP helpers (auto-detach after 20s idle) ----
+function updateActionBadge(cfg, isIncognito = false) {
+  try {
+    if (!chrome.action || !chrome.action.setBadgeText) return;
+    if (!cfg || !cfg.connected) {
+      chrome.action.setBadgeText({ text: 'OFF' });
+      chrome.action.setBadgeBackgroundColor({ color: '#636366' });
+      return;
+    }
+    const findings = Array.isArray(cfg.cookieFindings) ? cfg.cookieFindings : [];
+    const severe = findings.filter((f) => f && (f.severity === 'critical' || f.severity === 'high')).length;
+    if (severe > 0) {
+      chrome.action.setBadgeText({ text: `!${Math.min(severe, 99)}` });
+      chrome.action.setBadgeBackgroundColor({ color: '#ff453a' });
+      return;
+    }
+    if (cfg.paused) {
+      chrome.action.setBadgeText({ text: '||' });
+      chrome.action.setBadgeBackgroundColor({ color: '#ff9f0a' });
+      return;
+    }
+    const acct = isIncognito ? (cfg.accountIncognito || 'B') : (cfg.account || 'A');
+    chrome.action.setBadgeText({ text: String(acct).slice(0, 2).toUpperCase() });
+    chrome.action.setBadgeBackgroundColor({ color: isIncognito ? '#0a84ff' : '#30d158' });
+  } catch { /* ignore badge errors */ }
+}
+
+function b64UrlDecodeJson(part) {
+  try {
+    const b64 = String(part || '').replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+    const bin = atob(b64 + pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch { return null; }
+}
+
+function inspectJwtToken(raw, source) {
+  const m = String(raw || '').match(/\b(eyJ[A-Za-z0-9_-]{4,})\.(eyJ[A-Za-z0-9_-]{4,})\.([A-Za-z0-9_-]*)\b/);
+  if (!m) return null;
+  const header = b64UrlDecodeJson(m[1]);
+  const payload = b64UrlDecodeJson(m[2]);
+  if (!header || !payload) return null;
+  const risks = [];
+  const alg = String(header.alg || '');
+  if (!alg || alg.toLowerCase() === 'none') risks.push('alg:none');
+  if (!m[3]) risks.push('unsigned');
+  if (header.kid) risks.push(`kid:${String(header.kid).slice(0, 28)}`);
+  if (header.jku) risks.push('jku-header');
+  if (header.x5u) risks.push('x5u-header');
+  if (header.jwk) risks.push('inline-jwk');
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== 'number') risks.push('no-exp');
+  else if (payload.exp <= nowSec) risks.push('expired');
+  const keepKeys = ['iss', 'sub', 'aud', 'email', 'username', 'user', 'role', 'roles', 'scope', 'scopes', 'admin', 'is_admin', 'isAdmin', 'org', 'org_id', 'orgId', 'tenant', 'tenant_id', 'tenantId', 'exp', 'iat'];
+  const claims = {};
+  for (const k of keepKeys) {
+    if (Object.hasOwn(payload, k) && payload[k] !== undefined) claims[k] = payload[k];
+  }
+  return { source, alg: alg || 'unknown', typ: header.typ || '', risks, claims, expInMin: typeof payload.exp === 'number' ? Math.round((payload.exp - nowSec) / 60) : null };
+}
+
+function shSingleQuote(s) {
+  return "'" + String(s || '').replace(/'/g, "'\\''") + "'";
+}
+
+function ensureKeepaliveAlarm() {
+  try {
+    if (chrome.alarms && chrome.alarms.create) {
+      chrome.alarms.create('oub-keepalive', { periodInMinutes: 0.4 });
+    }
+  } catch { /* ignore */ }
+}
+
+function broadcastPanel(msg) {
+  try { chrome.runtime.sendMessage(msg); } catch { /* side panel closed */ }
+}
+
+async function applyHubStatePayload(cfg, r, host, isIncognito) {
+  if (!r || !r.ok) return cfg;
+  const nextTarget = r.activeTarget || '';
+  const targetChanged = Boolean(nextTarget && cfg.activeTarget && nextTarget !== cfg.activeTarget);
+  const updates = {
+    connected: true,
+    lastHost: host || cfg.lastHost || '',
+    activeTarget: nextTarget,
+    scopeHosts: Array.isArray(r.scopeHosts) ? r.scopeHosts : (cfg.scopeHosts || []),
+    vault: r.vault && typeof r.vault === 'object' ? r.vault : (cfg.vault || { A: null, B: null }),
+    authPlan: r.authPlan && typeof r.authPlan === 'object' ? r.authPlan : (cfg.authPlan || null),
+    dbTargets: Array.isArray(r.dbTargets) ? r.dbTargets : (cfg.dbTargets || []),
+    history: Array.isArray(r.history) ? r.history : (cfg.history || []),
+    cookieFindings: Array.isArray(r.cookieFindings) ? r.cookieFindings : (cfg.cookieFindings || []),
+    burp: r.burp && typeof r.burp === 'object' ? r.burp : (cfg.burp || { configured: false, up: false, count: 0 }),
+    mcpPolicy: r.mcpPolicy && typeof r.mcpPolicy === 'object' ? r.mcpPolicy : (cfg.mcpPolicy || { mode: 'balanced', allowContent: false }),
+    instanceId: typeof r.instanceId === 'string' ? r.instanceId : (cfg.instanceId || ''),
+  };
+  if (targetChanged) {
+    updates.sinks = 0;
+    updates.endpoints = 0;
+    jarHostTokens.normal = {};
+    jarHostTokens.incognito = {};
+    autoLastFp.clear();
+    __netRing.length = 0;
+    __consoleRing.length = 0;
+  }
+  if (typeof r.paused === 'boolean' && r.paused !== cfg.paused) updates.paused = r.paused;
+  await chrome.storage.local.set(updates);
+  const merged = { ...cfg, ...updates };
+  updateActionBadge(merged, Boolean(isIncognito));
+  broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: merged.mcpPolicy, activeTarget: merged.activeTarget, paused: merged.paused, burp: merged.burp });
+  return merged;
+}
+
+function scheduleExtWsReconnect() {
+  if (__extWsReconnectTimer) return;
+  const wait = __extWsReconnectMs;
+  __extWsReconnectMs = Math.min(10_000, Math.round(__extWsReconnectMs * 1.7));
+  __extWsReconnectTimer = setTimeout(() => {
+    __extWsReconnectTimer = null;
+    getCfg().then((c) => connectExtWs(c)).catch(() => {});
+  }, wait);
+}
+
+async function connectExtWs(cfgIn) {
+  const cfg = cfgIn || await getCfg();
+  if (!cfg || !cfg.token) return;
+  const base = String(cfg.hubUrl || 'http://127.0.0.1:7777').replace(/\/+$/, '');
+  if (!isSafeLocalHubUrl(base)) return;
+  if (__extWs && (__extWs.readyState === WebSocket.OPEN || __extWs.readyState === WebSocket.CONNECTING)) return;
+  const wsUrl = base.replace(/^http:/i, 'ws:') + '/ext-ws';
+  let ws;
+  try { ws = new WebSocket(wsUrl); } catch { scheduleExtWsReconnect(); return; }
+  __extWs = ws;
+  ws.addEventListener('open', async () => {
+    __extWsReconnectMs = 1000;
+    try {
+      const c = await getCfg();
+      const tab = await getActiveTab();
+      const jarKey = jarKeyForTab(tab);
+      let host = c.lastHost || '';
+      if (tab && tab.url && /^https?:\/\//i.test(tab.url)) { try { host = new URL(tab.url).hostname; } catch { /* ignore */ } }
+      // First-message token auth (never put tokens in WebSocket URL query string).
+      ws.send(JSON.stringify({
+        t: 'ext-auth',
+        token: c.token,
+        id: c.extId,
+        account: accountForJar(c, jarKey),
+        host,
+        paused: Boolean(c.paused),
+        sinks: c.sinks | 0,
+        endpoints: c.endpoints | 0,
+      }));
+    } catch { try { ws.close(); } catch { /* ignore */ } }
+  });
+  ws.addEventListener('message', async (ev) => {
+    let msg;
+    try { msg = JSON.parse(String(ev.data || '')); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.t === 'ext-hello' || msg.t === 'ext-state') {
+      __extWsReady = true;
+      const c = await getCfg();
+      const tab = await getActiveTab();
+      let host = c.lastHost || '';
+      if (tab && tab.url && /^https?:\/\//i.test(tab.url)) { try { host = new URL(tab.url).hostname; } catch { /* ignore */ } }
+      await applyHubStatePayload(c, msg, host, Boolean(tab && tab.incognito));
+      if (!__extWsPingTimer) {
+        __extWsPingTimer = setInterval(async () => {
+          if (!__extWs || __extWs.readyState !== WebSocket.OPEN) return;
+          try {
+            const cur = await getCfg();
+            const tb = await getActiveTab();
+            const jk = jarKeyForTab(tb);
+            let h = cur.lastHost || '';
+            if (tb && tb.url && /^https?:\/\//i.test(tb.url)) { try { h = new URL(tb.url).hostname; } catch { /* ignore */ } }
+            __extWs.send(JSON.stringify({ t: 'ext-ping', ts: Date.now(), account: accountForJar(cur, jk), host: h }));
+          } catch { /* ignore */ }
+        }, 18_000);
+      }
+      return;
+    }
+    if (msg.t === 'ext-pong') {
+      if (typeof msg.ts === 'number') __wsLatencyMs = Math.max(0, Date.now() - msg.ts);
+      const patch = {};
+      if (msg.mcpPolicy && typeof msg.mcpPolicy === 'object') patch.mcpPolicy = msg.mcpPolicy;
+      if (typeof msg.activeTarget === 'string') patch.activeTarget = msg.activeTarget;
+      if (typeof msg.paused === 'boolean') patch.paused = msg.paused;
+      if (msg.burp && typeof msg.burp === 'object') patch.burp = msg.burp;
+      if (Object.keys(patch).length) await chrome.storage.local.set(patch);
+      broadcastPanel({ type: 'oub-state-update', ws: true, wsLatencyMs: __wsLatencyMs, ...patch });
+      return;
+    }
+    if (msg.t === 'ext-policy' && msg.mcpPolicy) {
+      await chrome.storage.local.set({ mcpPolicy: msg.mcpPolicy });
+      broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: msg.mcpPolicy });
+      return;
+    }
+    if (msg.t === 'ext-action' && msg.id && msg.action) {
+      const c = await getCfg();
+      executeHubAction(c, msg, true).catch(() => {});
+    }
+  });
+  const cleanup = () => {
+    if (__extWs === ws) { __extWs = null; __extWsReady = false; }
+    if (__extWsPingTimer) { clearInterval(__extWsPingTimer); __extWsPingTimer = null; }
+    broadcastPanel({ type: 'oub-state-update', ws: false, wsLatencyMs: null });
+    scheduleExtWsReconnect();
+  };
+  ws.addEventListener('close', cleanup);
+  ws.addEventListener('error', () => { try { ws.close(); } catch { /* ignore */ } });
+}
+
+if (chrome.alarms && chrome.alarms.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === 'oub-keepalive') {
+      sendHeartbeat();
+      if (!__extWsReady) connectExtWs().catch(() => {});
+    }
+  });
+}
+if (chrome.runtime && chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => { ensureKeepaliveAlarm(); sendHeartbeat(); connectExtWs().catch(() => {}); openPanelOnActionClick(); });
+}
+if (chrome.runtime && chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => { ensureKeepaliveAlarm(); sendHeartbeat(); connectExtWs().catch(() => {}); openPanelOnActionClick(); });
+}
+if (chrome.tabs && chrome.tabs.onActivated) {
+  chrome.tabs.onActivated.addListener((info) => {
+    (async () => {
+      try {
+        const tab = await chrome.tabs.get(info.tabId);
+        const cfg = await getCfg();
+        updateActionBadge(cfg, Boolean(tab && tab.incognito));
+      } catch { /* ignore */ }
+      if (__extWs && __extWs.readyState === WebSocket.OPEN) {
+        try {
+          const c = await getCfg();
+          const tb = await getActiveTab();
+          let h = c.lastHost || '';
+          if (tb && tb.url && /^https?:\/\//i.test(tb.url)) { try { h = new URL(tb.url).hostname; } catch { /* ignore */ } }
+          __extWs.send(JSON.stringify({ t: 'ext-heartbeat', account: accountForJar(c, jarKeyForTab(tb)), host: h, paused: Boolean(c.paused), sinks: c.sinks | 0, endpoints: c.endpoints | 0 }));
+        } catch { sendHeartbeat(); }
+      } else {
+        sendHeartbeat();
+      }
+    })();
+  });
+}
+
+ensureKeepaliveAlarm();
+sendHeartbeat();
+connectExtWs().catch(() => {});
+setInterval(() => {
+  if (!__extWsReady) {
+    sendHeartbeat();
+    connectExtWs().catch(() => {});
+  }
+}, 2500);
+setInterval(() => {
+  if (__extWsReady) sendHeartbeat();
+}, 15_000);
+
+// ---- Active-agent helpers (OUB-COOKIE v2.0): SoM screenshot, batch, wait, tabs, REB-lite telemetry. ----
+const __cdpTimers = new Map();
 async function cdpAttach(tabId) {
   try { await chrome.debugger.attach({ tabId }, '1.3'); } catch { /* already attached */ }
   const prev = __cdpTimers.get(tabId);
   if (prev) clearTimeout(prev);
-  const timer = setTimeout(() => {
+  const t = setTimeout(() => {
     __cdpTimers.delete(tabId);
     chrome.debugger.detach({ tabId }).catch(() => {});
   }, 20_000);
-  __cdpTimers.set(tabId, timer);
+  __cdpTimers.set(tabId, t);
+}
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    const prev = __cdpTimers.get(tabId);
+    if (prev) { clearTimeout(prev); __cdpTimers.delete(tabId); }
+  });
 }
 
+// ---- Safety rate fuse for active browser driving (prevents accidental DoS/flood even in-scope) ----
+const DRIVE_WRITE_OPS = new Set(['click', 'type', 'fill', 'select', 'press', 'drag', 'rightclick', 'navigate', 'back', 'forward', 'reload', 'js', 'trusted-click', 'trusted-type', 'clear', 'check', 'uncheck', 'batch', 'tab-new', 'tab-close', 'file-upload', 'dialog', 'resize']);
+const DRIVE_WINDOW_MS = 10_000;
+const DRIVE_MAX_WRITES_PER_WINDOW = 25;
+const DRIVE_MAX_NAV_PER_WINDOW = 8;
+const __driveWriteTs = [];
+const __driveNavTs = [];
+function checkDriveRateFuse(op) {
+  if (!DRIVE_WRITE_OPS.has(op)) return null;
+  const now = Date.now();
+  while (__driveWriteTs.length && now - __driveWriteTs[0] > DRIVE_WINDOW_MS) __driveWriteTs.shift();
+  while (__driveNavTs.length && now - __driveNavTs[0] > DRIVE_WINDOW_MS) __driveNavTs.shift();
+  if (__driveWriteTs.length >= DRIVE_MAX_WRITES_PER_WINDOW) {
+    return `Rate fuse tripped: max ${DRIVE_MAX_WRITES_PER_WINDOW} browser write actions per 10s (safety throttle)`;
+  }
+  if ((op === 'navigate' || op === 'tab-new') && __driveNavTs.length >= DRIVE_MAX_NAV_PER_WINDOW) {
+    return `Rate fuse tripped: max ${DRIVE_MAX_NAV_PER_WINDOW} navigations per 10s (safety throttle)`;
+  }
+  __driveWriteTs.push(now);
+  if (op === 'navigate' || op === 'tab-new') __driveNavTs.push(now);
+  return null;
+}
 async function cdpSend(tabId, method, params) {
   await cdpAttach(tabId);
   return chrome.debugger.sendCommand({ tabId }, method, params || {});
 }
-
 async function cdpEvaluate(tabId, expression) {
-  const r = await cdpSend(tabId, 'Runtime.evaluate', {
-    expression: String(expression),
-    returnByValue: true,
-    awaitPromise: true,
-    userGesture: true,
-  });
-  if (r && r.exceptionDetails) {
-    const msg = (r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text || 'exception';
-    return { ok: false, error: G.redactSecrets(String(msg), 300) };
-  }
+  const r = await cdpSend(tabId, 'Runtime.evaluate', { expression: String(expression), returnByValue: true, awaitPromise: true, userGesture: true });
+  if (r && r.exceptionDetails) return { ok: false, error: String((r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text || 'exception').slice(0, 300) };
   return { ok: true, value: r && r.result ? r.result.value : null };
 }
-
 async function cdpTrustedClick(tabId, x, y) {
   await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 });
   await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
   await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
   return { ok: true };
 }
-
 async function cdpTypeText(tabId, text) {
   await cdpSend(tabId, 'Input.insertText', { text: String(text == null ? '' : text) });
   return { ok: true };
 }
-
-// ---- JWT decode & security analysis (local only, no verification secret needed) ----
-function b64UrlDecode(str) {
-  const s = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
-  const pad = s.length % 4 ? '='.repeat(4 - (s.length % 4)) : '';
-  return atob(s + pad);
-}
-
-function parseJwt(raw) {
-  const m = String(raw || '').match(/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*\b/);
-  if (!m) return null;
-  const parts = m[0].split('.');
-  try {
-    const header = JSON.parse(b64UrlDecode(parts[0]));
-    const payload = JSON.parse(b64UrlDecode(parts[1]));
-    const alg = String(header.alg || '').trim();
-    const nowSec = Math.floor(Date.now() / 1000);
-    const exp = typeof payload.exp === 'number' ? payload.exp : null;
-    const expiresInMin = exp != null ? Math.round((exp - nowSec) / 60) : null;
-    const warnings = [];
-    if (!alg || alg.toLowerCase() === 'none') warnings.push('CRITICAL: alg=none');
-    if (header.jku || header.x5u) warnings.push('HIGH: jku/x5u header present');
-    if (header.kid) warnings.push('INFO: kid header present (' + String(header.kid).slice(0, 32) + ')');
-    if (exp == null) warnings.push('MEDIUM: no exp claim');
-    else if (expiresInMin <= 0) warnings.push('EXPIRED');
-    else if (expiresInMin > 60 * 24 * 30) warnings.push('LOW: long-lived token (>30d)');
-    return {
-      alg,
-      exp,
-      expiresInMin,
-      expired: expiresInMin != null && expiresInMin <= 0,
-      header,
-      claims: {
-        sub: payload.sub || null,
-        iss: payload.iss || null,
-        aud: payload.aud || null,
-        role: payload.role || payload.roles || payload.scope || null,
-        iat: payload.iat || null,
-        exp,
-      },
-      warnings,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function analyzeSession(cookies, authHeader, storage) {
-  const list = Array.isArray(cookies) ? cookies : [];
-  const authCookieRe = /sess|auth|tok|jwt|sid|id|login|csrf/i;
-  let nonHttpOnlyAuth = 0;
-  let crossSiteCsrfRisk = false;
-  const tossingNames = [];
-  const seenNames = new Map();
-  let firstJwt = null;
-
-  for (const c of list) {
-    if (!c || !c.name) continue;
-    if (authCookieRe.test(c.name) && !c.httpOnly) nonHttpOnlyAuth++;
-    if (String(c.sameSite || '').toLowerCase() === 'no_restriction') crossSiteCsrfRisk = true;
-    const prev = seenNames.get(c.name);
-    if (prev && prev !== c.domain) tossingNames.push(c.name);
-    seenNames.set(c.name, c.domain);
-    if (!firstJwt && c.value && String(c.value).includes('eyJ')) firstJwt = parseJwt(c.value);
-  }
-  if (!firstJwt && authHeader) firstJwt = parseJwt(authHeader);
-  const stLocal = (storage && storage.local) || {};
-  const stSess = (storage && storage.session) || {};
-  const storageKeys = Object.keys(stLocal).length + Object.keys(stSess).length;
-  let storageTokenRisk = false;
-  for (const [k, v] of [...Object.entries(stLocal), ...Object.entries(stSess)]) {
-    if (authCookieRe.test(k) || (typeof v === 'string' && v.includes('eyJ'))) {
-      storageTokenRisk = true;
-      if (!firstJwt) firstJwt = parseJwt(v);
-    }
-  }
-  return {
-    cookieCount: list.length,
-    storageKeys,
-    xssAtoRisk: (nonHttpOnlyAuth > 0 || storageTokenRisk) ? 'HIGH' : 'LOW',
-    cookieTossingNames: [...new Set(tossingNames)].slice(0, 8),
-    crossSiteCsrfRisk,
-    jwtAlg: firstJwt ? firstJwt.alg : '',
-    expiresInMin: firstJwt ? firstJwt.expiresInMin : null,
-    expired: firstJwt ? firstJwt.expired : false,
-  };
-}
-
-async function getScopedCookies(tabUrl, host, storeId) {
-  const byKey = new Map();
-  const q1 = storeId ? { url: tabUrl, storeId } : { url: tabUrl };
-  const c1 = await chrome.cookies.getAll(q1);
-  for (const c of c1) byKey.set(`${c.domain}|${c.path}|${c.name}`, c);
-  const parts = String(host || '').split('.');
-  if (parts.length >= 2) {
-    const base = parts.slice(-2).join('.');
-    if (!G.isProtectedHost(base)) {
-      const q2 = storeId ? { domain: base, storeId } : { domain: base };
-      const c2 = await chrome.cookies.getAll(q2);
-      for (const c of c2) byKey.set(`${c.domain}|${c.path}|${c.name}`, c);
-    }
-  }
-  return [...byKey.values()];
-}
-
-async function recordFinding(cfg, finding) {
-  const list = Array.isArray(cfg.findings) ? cfg.findings.slice() : [];
-  const fp = `${finding.kind}|${finding.host}|${finding.path || ''}|${finding.cookieName || ''}`;
-  if (list.some((f) => `${f.kind}|${f.host}|${f.path || ''}|${f.cookieName || ''}` === fp)) return;
-  list.push({
-    ts: new Date().toISOString(),
-    severity: String(finding.severity || 'info').toLowerCase(),
-    kind: String(finding.kind || 'note').slice(0, 40),
-    host: String(finding.host || '').slice(0, 120),
-    path: String(finding.path || '').slice(0, 140),
-    cookieName: String(finding.cookieName || '').slice(0, 60),
-    detail: G.redactSecrets(String(finding.detail || ''), 300),
-  });
-  while (list.length > 100) list.shift();
-  await chrome.storage.local.set({ findings: list });
-}
-
-// ---- Standalone A/B/C Session Vault operations ----
-async function saveSlot(slot) {
-  const acct = ['A', 'B', 'C'].includes(String(slot || '').toUpperCase()) ? String(slot).toUpperCase() : 'A';
-  const cfg = await getCfg();
-  if (cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume first' };
-  const tab = await getActiveTab();
-  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'No active http(s) tab' };
-  const u = new URL(tab.url);
-  if (!G.isHostInScope(u.hostname, cfg.scopeHosts)) return { ok: false, error: G.scopeGuardError(u.hostname, cfg.scopeHosts) };
-
-  const storeId = await storeIdForTab(tab);
-  const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
-  let authInfo = { authorization: '', storage: { local: {}, session: {} } };
-  try { authInfo = (await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' })) || authInfo; } catch { /* ignore */ }
-  const jarKey = tab.incognito ? 'incognito' : 'normal';
-  const bestAuth = authInfo.authorization || jarHostTokens[jarKey][u.hostname] || '';
-  const storage = authInfo.storage || { local: {}, session: {} };
-  const analysis = analyzeSession(cookies, bestAuth, storage);
-
-  const nextVault = { ...cfg.vault };
-  nextVault[acct] = {
-    saved: true,
-    account: acct,
-    host: u.hostname,
-    origin: u.origin,
-    capturedAt: new Date().toISOString(),
-    cookies: cookies.map((c) => ({
-      name: c.name, value: c.value, domain: c.domain, path: c.path,
-      secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: c.expirationDate,
-    })),
-    authorization: bestAuth,
-    storage,
-    analysis,
-  };
-  await chrome.storage.local.set({ vault: nextVault, activeAccount: acct });
-  if (analysis.xssAtoRisk === 'HIGH') {
-    await recordFinding(cfg, {
-      severity: 'medium',
-      kind: 'xss-to-ato-surface',
-      host: u.hostname,
-      path: '/',
-      detail: 'Auth cookie without HttpOnly or token stored in web storage on Account ' + acct,
-    });
-  }
-  if (analysis.jwtAlg && analysis.jwtAlg.toLowerCase() === 'none') {
-    await recordFinding(cfg, {
-      severity: 'critical',
-      kind: 'jwt-alg-none',
-      host: u.hostname,
-      path: '/',
-      detail: 'JWT with alg=none detected on Account ' + acct,
-    });
-  }
-  updateBadgeForTab(tab, { ...cfg, activeAccount: acct });
-  logActivity('vault', `Saved Account ${acct} on ${u.hostname} (${cookies.length} cookies, ${analysis.storageKeys} storage keys)`, true);
-  return { ok: true, account: acct, host: u.hostname, analysis };
-}
-
-async function switchSlot(slot) {
-  const acct = ['A', 'B', 'C'].includes(String(slot || '').toUpperCase()) ? String(slot).toUpperCase() : 'A';
-  const cfg = await getCfg();
-  if (cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume first' };
-  const entry = cfg.vault[acct];
-  if (!entry || !entry.saved) return { ok: false, error: `Account ${acct} is empty -- click Save first` };
-  if (!G.isHostInScope(entry.host, cfg.scopeHosts)) return { ok: false, error: G.scopeGuardError(entry.host, cfg.scopeHosts) };
-
-  const tab = await getActiveTab();
-  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'No active http(s) tab' };
-  const storeId = await storeIdForTab(tab);
-  const origin = entry.origin || `https://${entry.host}`;
-
-  // Clear existing host cookies, then apply saved slot cookies.
-  const existing = await getScopedCookies(origin + '/', entry.host, storeId);
-  for (const c of existing) {
-    const scheme = c.secure ? 'https://' : 'http://';
-    const d = String(c.domain || entry.host).replace(/^\./, '');
-    try { await chrome.cookies.remove({ url: `${scheme}${d}${c.path || '/'}`, name: c.name, ...(storeId ? { storeId } : {}) }); } catch { /* ignore */ }
-  }
-  let applied = 0;
-  for (const c of (entry.cookies || [])) {
-    const scheme = c.secure ? 'https://' : 'http://';
-    const d = String(c.domain || entry.host).replace(/^\./, '');
-    const details = {
-      url: `${scheme}${d}${c.path || '/'}`,
-      name: c.name,
-      value: c.value,
-      path: c.path || '/',
-      secure: !!c.secure,
-      httpOnly: !!c.httpOnly,
-      ...(c.domain && c.domain.startsWith('.') ? { domain: c.domain } : {}),
-      ...(c.sameSite ? { sameSite: c.sameSite } : {}),
-      ...(c.expirationDate ? { expirationDate: c.expirationDate } : {}),
-      ...(storeId ? { storeId } : {}),
-    };
-    try { await chrome.cookies.set(details); applied++; } catch { /* ignore */ }
-  }
-  try {
-    await chrome.tabs.sendMessage(tab.id, { type: 'oub-apply-storage', storage: entry.storage || { local: {}, session: {} } });
-  } catch { /* ignore */ }
-  await chrome.storage.local.set({ activeAccount: acct });
-  if (tab.url.includes(entry.host)) await chrome.tabs.reload(tab.id);
-  else await chrome.tabs.update(tab.id, { url: origin + '/' });
-  updateBadgeForTab(tab, { ...cfg, activeAccount: acct });
-  logActivity('vault', `Switched to Account ${acct} on ${entry.host} (${applied} cookies applied)`, true);
-  return { ok: true, account: acct, host: entry.host, applied };
-}
-
-async function logoutActiveTab() {
-  const cfg = await getCfg();
-  if (cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume first' };
-  const tab = await getActiveTab();
-  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'No active http(s) tab' };
-  const u = new URL(tab.url);
-  if (!G.isHostInScope(u.hostname, cfg.scopeHosts)) return { ok: false, error: G.scopeGuardError(u.hostname, cfg.scopeHosts) };
-
-  const storeId = await storeIdForTab(tab);
-  const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
-  let removed = 0;
-  for (const c of cookies) {
-    const scheme = c.secure ? 'https://' : 'http://';
-    const d = String(c.domain || u.hostname).replace(/^\./, '');
-    try { await chrome.cookies.remove({ url: `${scheme}${d}${c.path || '/'}`, name: c.name, ...(storeId ? { storeId } : {}) }); removed++; } catch { /* ignore */ }
-  }
-  try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-clear-storage' }); } catch { /* ignore */ }
-  await chrome.tabs.reload(tab.id);
-  logActivity('vault', `Cleared ${removed} cookies + web storage on ${u.hostname}`, true);
-  return { ok: true, host: u.hostname, removed };
-}
-
-async function inspectActiveJwts() {
-  const cfg = await getCfg();
-  const tab = await getActiveTab();
-  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, jwts: [] };
-  const u = new URL(tab.url);
-  if (!G.isHostInScope(u.hostname, cfg.scopeHosts)) return { ok: true, blocked: true, host: u.hostname, jwts: [] };
-
-  const storeId = await storeIdForTab(tab);
-  const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
-  let authInfo = { authorization: '', storage: { local: {}, session: {} } };
-  try { authInfo = (await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' })) || authInfo; } catch { /* ignore */ }
-  const out = [];
-  for (const c of cookies) {
-    const p = parseJwt(c.value);
-    if (p) out.push({ source: 'cookie:' + c.name, ...p });
-  }
-  if (authInfo.authorization) {
-    const p = parseJwt(authInfo.authorization);
-    if (p) out.push({ source: 'header:Authorization', ...p });
-  }
-  for (const [scopeName, obj] of [['localStorage', authInfo.storage && authInfo.storage.local], ['sessionStorage', authInfo.storage && authInfo.storage.session]]) {
-    for (const [k, v] of Object.entries(obj || {})) {
-      const p = parseJwt(v);
-      if (p) out.push({ source: `${scopeName}:${k}`, ...p });
-    }
-  }
-  return { ok: true, host: u.hostname, jwts: out.slice(0, 12) };
-}
-
-async function listActiveCookies() {
-  const cfg = await getCfg();
-  const tab = await getActiveTab();
-  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, cookies: [] };
-  const u = new URL(tab.url);
-  if (!G.isHostInScope(u.hostname, cfg.scopeHosts)) return { ok: true, blocked: true, host: u.hostname, cookies: [] };
-  const storeId = await storeIdForTab(tab);
-  const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
-  return {
-    ok: true,
-    host: u.hostname,
-    url: tab.url,
-    cookies: cookies.map((c) => ({
-      name: c.name,
-      value: c.value,
-      domain: c.domain,
-      path: c.path,
-      secure: c.secure,
-      httpOnly: c.httpOnly,
-      sameSite: c.sameSite,
-    })),
-  };
-}
-
-async function editActiveCookie(p) {
-  const cfg = await getCfg();
-  if (cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume first' };
-  const tab = await getActiveTab();
-  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'No active http(s) tab' };
-  const u = new URL(tab.url);
-  if (!G.isHostInScope(u.hostname, cfg.scopeHosts)) return { ok: false, error: G.scopeGuardError(u.hostname, cfg.scopeHosts) };
-  const storeId = await storeIdForTab(tab);
-  const name = String(p.name || '').trim();
-  if (!name) return { ok: false, error: 'Cookie name required' };
-
-  if (p.remove) {
-    await chrome.cookies.remove({ url: tab.url, name, ...(storeId ? { storeId } : {}) });
-    logActivity('cookie', `Removed cookie ${name} on ${u.hostname}`, true);
-    return { ok: true, removed: name };
-  }
-  await chrome.cookies.set({
-    url: tab.url,
-    name,
-    value: String(p.value == null ? '' : p.value),
-    path: String(p.path || '/'),
-    secure: !!p.secure,
-    httpOnly: !!p.httpOnly,
-    ...(storeId ? { storeId } : {}),
-  });
-  logActivity('cookie', `Updated cookie ${name} on ${u.hostname}`, true);
-  return { ok: true, updated: name };
-}
-
-function broadcastUi(msg) {
-  try { chrome.runtime.sendMessage(msg); } catch { /* side panel closed */ }
-}
-
-function requestConfirm(op, summary, host) {
-  const id = 'cfm-' + Math.random().toString(36).slice(2, 10);
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      __pendingConfirms.delete(id);
-      broadcastUi({ type: 'oub-confirm-cleared', id });
-      resolve(false);
-    }, 45_000);
-    const rec = { id, op: String(op || ''), summary: G.redactSecrets(String(summary || ''), 160), host: String(host || '').slice(0, 80), at: Date.now(), resolve, timer };
-    __pendingConfirms.set(id, rec);
-    broadcastUi({ type: 'oub-confirm-request', confirm: { id: rec.id, op: rec.op, summary: rec.summary, host: rec.host, at: rec.at } });
-  });
-}
-
-function resolveConfirm(id, allow) {
-  const rec = __pendingConfirms.get(String(id || ''));
-  if (!rec) return false;
-  clearTimeout(rec.timer);
-  __pendingConfirms.delete(rec.id);
-  broadcastUi({ type: 'oub-confirm-cleared', id: rec.id });
-  rec.resolve(Boolean(allow));
-  return true;
-}
-
-async function resolveTargetTab(p) {
-  const q = p && typeof p === 'object' ? p : {};
-  if (q.tabId !== undefined && Number.isInteger(Number(q.tabId)) && Number(q.tabId) > 0) {
-    try {
-      const t = await chrome.tabs.get(Number(q.tabId));
-      if (t && t.url && /^https?:\/\//i.test(t.url)) return t;
-    } catch { return null; }
-  }
-  const slot = typeof q.slot === 'string' ? q.slot.trim().toUpperCase() : '';
-  if (slot === 'A' || slot === 'B') {
-    const wantIncog = slot === 'B';
-    try {
-      const all = await chrome.tabs.query({});
-      const list = all.filter((t) => t && t.url && /^https?:\/\//i.test(t.url) && Boolean(t.incognito) === wantIncog);
-      if (list.length) return list.find((t) => t.active) || list[0];
-    } catch { /* fallback */ }
-  }
-  return await getActiveTab();
-}
-
-async function captureShot(tab, opts = {}) {
+async function screenshotDataUrl(tab, opts = {}) {
   const fmt = opts.format === 'png' ? 'png' : 'jpeg';
   const quality = fmt === 'jpeg' ? Math.max(40, Math.min(95, Number(opts.quality) || 82)) : undefined;
   let som = null;
@@ -592,15 +825,65 @@ async function captureShot(tab, opts = {}) {
   }
 }
 
-function queryNet(p, tabId) {
+async function resolveTargetTab(p) {
+  const q = p && typeof p === 'object' ? p : {};
+  if (q.tabId !== undefined && q.tabId !== null && Number.isInteger(Number(q.tabId)) && Number(q.tabId) > 0) {
+    try {
+      const t = await chrome.tabs.get(Number(q.tabId));
+      if (t && t.url && /^https?:\/\//i.test(t.url)) return t;
+    } catch { return null; }
+  }
+  const slot = typeof q.slot === 'string' ? q.slot.trim().toUpperCase() : '';
+  if (slot === 'A' || slot === 'B') {
+    const wantIncog = slot === 'B';
+    try {
+      const all = await chrome.tabs.query({});
+      const matching = all.filter((t) => t && t.url && /^https?:\/\//i.test(t.url) && Boolean(t.incognito) === wantIncog);
+      if (matching.length) return matching.find((t) => t.active) || matching[0];
+    } catch { /* fall through */ }
+  }
+  return await getActiveTab();
+}
+
+function requestSidePanelConfirm(op, summary, host) {
+  const id = 'cfm-' + Math.random().toString(36).slice(2, 10);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      __pendingConfirms.delete(id);
+      broadcastPanel({ type: 'oub-confirm-cleared', id });
+      resolve(false);
+    }, 45_000);
+    const rec = { id, op: String(op || ''), summary: String(summary || '').slice(0, 180), host: String(host || '').slice(0, 80), at: Date.now(), resolve, timer };
+    __pendingConfirms.set(id, rec);
+    broadcastPanel({ type: 'oub-confirm-request', confirm: { id: rec.id, op: rec.op, summary: rec.summary, host: rec.host, at: rec.at } });
+    try {
+      chrome.action.setBadgeText({ text: '?' });
+      chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
+    } catch { /* ignore */ }
+  });
+}
+
+function resolveSidePanelConfirm(id, allow) {
+  const rec = __pendingConfirms.get(String(id || ''));
+  if (!rec) return false;
+  clearTimeout(rec.timer);
+  __pendingConfirms.delete(rec.id);
+  broadcastPanel({ type: 'oub-confirm-cleared', id: rec.id });
+  rec.resolve(Boolean(allow));
+  getCfg().then((c) => updateActionBadge(c, false)).catch(() => {});
+  return true;
+}
+
+function queryNetRing(p, tabId) {
   const hostF = typeof p.host === 'string' ? p.host.trim().toLowerCase() : '';
   const methodF = typeof p.method === 'string' ? p.method.trim().toUpperCase() : '';
   const pathF = typeof p.pathContains === 'string' ? p.pathContains.trim().toLowerCase() : '';
   const statusF = Number.isInteger(Number(p.status)) && Number(p.status) > 0 ? Number(p.status) : null;
+  const graphqlOnly = Boolean(p.graphqlOnly);
   const limit = Math.max(1, Math.min(80, Number(p.limit) || 30));
   const offset = Math.max(0, Number(p.offset) || 0);
   const allowContent = Boolean(p.allowContent);
-  const rows = [];
+  const filtered = [];
   for (let i = __netRing.length - 1; i >= 0; i--) {
     const e = __netRing[i];
     if (tabId && e.tabId && e.tabId !== tabId && !p.allTabs) continue;
@@ -608,14 +891,25 @@ function queryNet(p, tabId) {
     if (methodF && e.method !== methodF) continue;
     if (pathF && !String(e.path || '').toLowerCase().includes(pathF)) continue;
     if (statusF !== null && e.status !== statusF) continue;
-    if (p.graphqlOnly && !e.graphqlOp) continue;
-    rows.push(allowContent ? e : { ...e, respBody: e.respBody ? { omitted: 'content', bytes: e.respBody.length } : undefined });
+    if (graphqlOnly && !e.graphqlOp) continue;
+    filtered.push(allowContent ? e : {
+      ...e,
+      respBody: e.respBody ? { omitted: 'content', bytes: e.respBody.length } : undefined,
+    });
   }
-  const page = rows.slice(offset, offset + limit);
-  return { ok: true, total: rows.length, offset, limit, nextOffset: offset + page.length < rows.length ? offset + page.length : null, allowContent, entries: page };
+  const page = filtered.slice(offset, offset + limit);
+  return {
+    ok: true,
+    total: filtered.length,
+    offset,
+    limit,
+    nextOffset: offset + page.length < filtered.length ? offset + page.length : null,
+    allowContent,
+    entries: page,
+  };
 }
 
-function queryConsole(p, tabId) {
+function queryConsoleRing(p, tabId) {
   const levelF = typeof p.level === 'string' ? p.level.trim().toLowerCase() : '';
   const limit = Math.max(1, Math.min(80, Number(p.limit) || 30));
   const out = [];
@@ -628,438 +922,465 @@ function queryConsole(p, tabId) {
   return { ok: true, count: out.length, entries: out };
 }
 
-// ---- Live loopback /ext-ws MCP bridge client (standalone 127.0.0.1:7788 or OUB Hub 127.0.0.1:7777) ----
-function disconnectMcpWs() {
-  if (__mcpWsReconnect) { clearTimeout(__mcpWsReconnect); __mcpWsReconnect = null; }
-  if (__mcpWsPing) { clearInterval(__mcpWsPing); __mcpWsPing = null; }
-  if (__mcpWs) { try { __mcpWs.close(); } catch { /* ignore */ } __mcpWs = null; }
-  __mcpWsReady = false;
-  __mcpWsLatency = null;
-  broadcastUi({ type: 'oub-mcp-state', ws: false, latencyMs: null });
-}
-
-async function connectMcpWs() {
-  const cfg = await getCfg();
-  if (!cfg.hub || !cfg.hub.enabled || !cfg.hub.token) { disconnectMcpWs(); return; }
-  const base = String(cfg.hub.url || '').trim().replace(/\/+$/, '');
-  if (!G.isSafeLocalHubUrl(base)) { disconnectMcpWs(); return; }
-  if (__mcpWs && (__mcpWs.readyState === WebSocket.OPEN || __mcpWs.readyState === WebSocket.CONNECTING)) return;
-  let ws;
-  try { ws = new WebSocket(base.replace(/^http:/i, 'ws:') + '/ext-ws'); } catch { return; }
-  __mcpWs = ws;
-  ws.addEventListener('open', async () => {
-    const c = await getCfg();
-    const tb = await getActiveTab();
-    let host = '';
-    if (tb && tb.url && /^https?:\/\//i.test(tb.url)) { try { host = new URL(tb.url).hostname; } catch { /* ignore */ } }
-    ws.send(JSON.stringify({ t: 'ext-auth', token: c.hub.token, id: __extId, account: c.activeAccount || 'A', host, paused: Boolean(c.paused) }));
-  });
-  ws.addEventListener('message', async (ev) => {
-    let msg;
-    try { msg = JSON.parse(String(ev.data || '')); } catch { return; }
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.t === 'ext-hello' || msg.t === 'ext-state') {
-      __mcpWsReady = true;
-      if (msg.mcpPolicy && msg.mcpPolicy.mode) {
-        const c = await getCfg();
-        await chrome.storage.local.set({ hub: { ...c.hub, mode: msg.mcpPolicy.mode, allowContent: Boolean(msg.mcpPolicy.allowContent) } });
-      }
-      broadcastUi({ type: 'oub-mcp-state', ws: true, latencyMs: __mcpWsLatency });
-      if (!__mcpWsPing) {
-        __mcpWsPing = setInterval(() => {
-          if (__mcpWs && __mcpWs.readyState === WebSocket.OPEN) {
-            try { __mcpWs.send(JSON.stringify({ t: 'ext-ping', ts: Date.now() })); } catch { /* ignore */ }
-          }
-        }, 18_000);
-      }
-      return;
-    }
-    if (msg.t === 'ext-pong') {
-      if (typeof msg.ts === 'number') __mcpWsLatency = Math.max(0, Date.now() - msg.ts);
-      broadcastUi({ type: 'oub-mcp-state', ws: true, latencyMs: __mcpWsLatency });
-      return;
-    }
-    if (msg.t === 'ext-policy' && msg.mcpPolicy) {
-      const c = await getCfg();
-      await chrome.storage.local.set({ hub: { ...c.hub, mode: msg.mcpPolicy.mode || c.hub.mode, allowContent: Boolean(msg.mcpPolicy.allowContent) } });
-      broadcastUi({ type: 'oub-mcp-state', ws: __mcpWsReady, latencyMs: __mcpWsLatency, mode: msg.mcpPolicy.mode, allowContent: Boolean(msg.mcpPolicy.allowContent) });
-      return;
-    }
-    if (msg.t === 'ext-action' && msg.id && msg.action) {
-      const t0 = Date.now();
-      let res = { ok: false, error: 'unknown action' };
-      try {
-        if (msg.action === 'drive') res = await driveAction(msg.params || {}, 'mcp');
-        else if (msg.action === 'save') res = await saveSlot(msg.params && msg.params.account);
-        else if (msg.action === 'switch') res = await switchSlot(msg.params && msg.params.account);
-        else if (msg.action === 'logout') res = await logoutActiveTab();
-      } catch (e) { res = { ok: false, error: G.redactSecrets(String((e && e.message) || e), 240) }; }
-      try { ws.send(JSON.stringify({ t: 'ext-action-result', id: msg.id, result: res, elapsedMs: Date.now() - t0 })); } catch { /* ignore */ }
-    }
-  });
-  const onDrop = () => {
-    if (__mcpWs === ws) { __mcpWs = null; __mcpWsReady = false; }
-    if (__mcpWsPing) { clearInterval(__mcpWsPing); __mcpWsPing = null; }
-    broadcastUi({ type: 'oub-mcp-state', ws: false, latencyMs: null });
-    if (!__mcpWsReconnect) {
-      __mcpWsReconnect = setTimeout(() => { __mcpWsReconnect = null; connectMcpWs().catch(() => {}); }, 3000);
-    }
-  };
-  ws.addEventListener('close', onDrop);
-  ws.addEventListener('error', () => { try { ws.close(); } catch { /* ignore */ } });
-}
-connectMcpWs().catch(() => {});
-
-// ---- Fail-closed Active Browser Drive (for manual controls, MCP, & BYO-AI) ----
-async function driveAction(p, source = 'manual') {
-  const cfg = await getCfg();
-  if (cfg.paused) {
-    const err = 'Paused (STOP is active); resume in oub Cookie before driving';
-    logActivity(source, err, false);
-    return { ok: false, error: err };
-  }
+// Unified drive runner used by both Side Panel localDrive and Hub/MCP dispatched actions.
+async function runDriveOp(cfg, p, sourceLabel) {
+  if (cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume in OUB Browser Link before driving' };
   const q = p && typeof p === 'object' ? p : {};
   const op = String(q.op || 'snapshot').trim().toLowerCase();
+  const fuseErr = checkDriveRateFuse(op);
+  if (fuseErr) return { ok: false, error: fuseErr };
 
-  if (source === 'ai' && op === 'js' && !cfg.ai.allowAiJs) {
-    const err = 'AI run_js is disabled by default (enable in AI settings if needed)';
-    logActivity('ai', err, false);
-    return { ok: false, error: err };
-  }
-
-  const READ_SET = new Set(['observe', 'snapshot', 'read', 'screenshot', 'text', 'hud', 'mail', 'tabs-list', 'network', 'lineage', 'console', 'sources', 'jwt', 'wait', 'scroll']);
-  const HIGH_RISK = new Set(['js', 'trusted-click', 'trusted-type']);
-  const mode = (cfg.hub && cfg.hub.mode) || 'balanced';
-  if (source === 'mcp' && !READ_SET.has(op)) {
-    if (mode === 'read-only') return { ok: false, code: 'PERMISSION_DENIED', error: 'MCP mode is read-only' };
-    const needConfirm = Boolean(q.requireConfirm) || mode === 'ask' || (mode === 'balanced' && HIGH_RISK.has(op));
-    if (needConfirm) {
-      const ok = await requestConfirm(op, `${op}${q.id ? ' ' + q.id : ''}${q.url ? ' ' + q.url : ''}`, '');
-      if (!ok) return { ok: false, error: 'Operator denied confirmation for ' + op };
-    }
-  }
-
-  const fuseErr = rateFuse.check(op);
-  if (fuseErr) {
-    logActivity(source, fuseErr, false);
-    return { ok: false, error: fuseErr };
-  }
-
+  // Tab management ops (can operate across tabs without requiring an active http tab first)
   if (op === 'tabs-list') {
     const all = await chrome.tabs.query({});
     const tabs = all.filter((t) => t && t.url && /^https?:\/\//i.test(t.url)).map((t) => {
       let host = '';
       try { host = new URL(t.url).hostname; } catch { host = ''; }
-      return { id: t.id, slot: t.incognito ? 'B' : 'A', active: Boolean(t.active), title: String(t.title || '').slice(0, 120), url: String(t.url).slice(0, 400), host, inScope: G.isHostInScope(host, cfg.scopeHosts), protected: G.isProtectedHost(host) };
+      return {
+        id: t.id,
+        windowId: t.windowId,
+        slot: t.incognito ? 'B' : 'A',
+        incognito: Boolean(t.incognito),
+        active: Boolean(t.active),
+        title: String(t.title || '').slice(0, 120),
+        url: String(t.url).slice(0, 400),
+        host,
+        inScope: isHostInScope(host, cfg),
+        protected: isProtectedHost(host),
+      };
     });
     return { ok: true, op, count: tabs.length, tabs };
   }
   if (op === 'tab-new') {
-    const nav = G.validateNavUrl(q.url);
-    if (!nav.ok) return { ok: false, error: nav.error };
-    if (!G.isHostInScope(nav.host, cfg.scopeHosts)) return { ok: false, error: G.scopeGuardError(nav.host, cfg.scopeHosts) };
-    const created = await chrome.tabs.create({ url: nav.url, active: q.active !== false });
-    return { ok: true, op, tabId: created.id, url: nav.url };
+    let navUrl = null;
+    try { navUrl = new URL(String(q.url || '')); } catch { navUrl = null; }
+    if (!navUrl || (navUrl.protocol !== 'http:' && navUrl.protocol !== 'https:')) {
+      return { ok: false, error: 'tab-new requires an absolute http(s) url' };
+    }
+    if (!isHostInScope(navUrl.hostname, cfg) && !isReadablePlatformHost(navUrl.hostname)) return { ok: false, error: scopeGuardError(navUrl.hostname, cfg) };
+    if (q.requireConfirm) {
+      const ok = await requestSidePanelConfirm('tab-new', `Open tab ${navUrl.href}`, navUrl.hostname);
+      if (!ok) return { ok: false, error: 'Operator denied or timed out tab-new confirmation' };
+    }
+    const wantIncog = String(q.slot || '').toUpperCase() === 'B';
+    const createOpts = { url: navUrl.href, active: q.active !== false };
+    if (wantIncog) {
+      const wins = await chrome.windows.getAll({});
+      const incWin = wins.find((w) => w.incognito);
+      if (incWin) createOpts.windowId = incWin.id;
+    }
+    const created = await chrome.tabs.create(createOpts);
+    return { ok: true, op, tabId: created.id, url: navUrl.href, slot: created.incognito ? 'B' : 'A' };
   }
   if (op === 'tab-select') {
     const tid = Number(q.tabId);
-    const t = Number.isInteger(tid) ? await chrome.tabs.get(tid).catch(() => null) : null;
-    if (!t || !t.url || !/^https?:\/\//i.test(t.url)) return { ok: false, error: 'tab not found' };
+    if (!Number.isInteger(tid) || tid <= 0) return { ok: false, error: 'tab-select requires valid tabId' };
+    const t = await chrome.tabs.get(tid).catch(() => null);
+    if (!t || !t.url || !/^https?:\/\//i.test(t.url)) return { ok: false, error: 'tab not found or non-http(s)' };
     const h = new URL(t.url).hostname;
-    if (!G.isHostInScope(h, cfg.scopeHosts)) return { ok: false, error: G.scopeGuardError(h, cfg.scopeHosts) };
+    if (!isHostInScope(h, cfg) && !isReadablePlatformHost(h)) return { ok: false, error: scopeGuardError(h, cfg) };
     await chrome.tabs.update(tid, { active: true });
-    return { ok: true, op, tabId: tid, url: t.url };
+    if (t.windowId) await chrome.windows.update(t.windowId, { focused: true }).catch(() => {});
+    return { ok: true, op, tabId: tid, url: t.url, host: h, slot: t.incognito ? 'B' : 'A' };
   }
   if (op === 'tab-close') {
     const tid = Number(q.tabId);
-    const t = Number.isInteger(tid) ? await chrome.tabs.get(tid).catch(() => null) : null;
+    if (!Number.isInteger(tid) || tid <= 0) return { ok: false, error: 'tab-close requires valid tabId' };
+    const t = await chrome.tabs.get(tid).catch(() => null);
     if (!t || !t.url || !/^https?:\/\//i.test(t.url)) return { ok: false, error: 'tab not found' };
     const h = new URL(t.url).hostname;
-    if (!G.isHostInScope(h, cfg.scopeHosts)) return { ok: false, error: G.scopeGuardError(h, cfg.scopeHosts) };
+    if (!isHostInScope(h, cfg)) return { ok: false, error: scopeGuardError(h, cfg) };
+    if (q.requireConfirm) {
+      const ok = await requestSidePanelConfirm('tab-close', `Close tab #${tid} (${h})`, h);
+      if (!ok) return { ok: false, error: 'Operator denied or timed out tab-close confirmation' };
+    }
     await chrome.tabs.remove(tid);
     return { ok: true, op, closedTabId: tid };
   }
 
   const tab = await resolveTargetTab(q);
-  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'No active http(s) tab' };
+  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'No active http(s) tab matching target/slot' };
   const u = new URL(tab.url);
 
   if (op === 'navigate') {
-    const nav = G.validateNavUrl(q.url);
-    if (!nav.ok) { logActivity(source, nav.error, false); return { ok: false, error: nav.error }; }
-    if (!G.isHostInScope(nav.host, cfg.scopeHosts)) {
-      const err = G.scopeGuardError(nav.host, cfg.scopeHosts);
-      logActivity(source, err, false);
-      return { ok: false, error: err };
+    let navUrl = null;
+    try { navUrl = new URL(String(q.url || '')); } catch { navUrl = null; }
+    if (!navUrl || (navUrl.protocol !== 'http:' && navUrl.protocol !== 'https:')) {
+      return { ok: false, error: 'navigate requires an absolute http(s) url' };
+    }
+    if (!navUrl.hostname || (!isHostInScope(navUrl.hostname, cfg) && !isReadablePlatformHost(navUrl.hostname))) {
+      return { ok: false, error: navUrl.hostname ? scopeGuardError(navUrl.hostname, cfg) : 'navigate needs a valid url' };
+    }
+    if (q.requireConfirm) {
+      const ok = await requestSidePanelConfirm('navigate', `Navigate to ${navUrl.href}`, navUrl.hostname);
+      if (!ok) return { ok: false, error: 'Operator denied or timed out navigate confirmation' };
     }
     try {
-      await chrome.tabs.update(tab.id, { url: nav.url });
-      logActivity(source, `navigate ${nav.url}`, true);
-      return { ok: true, op: 'navigate', tabId: tab.id, url: nav.url };
-    } catch { return { ok: false, error: 'Could not navigate tab' }; }
+      await chrome.tabs.update(tab.id, { url: navUrl.href });
+      return { ok: true, op, tabId: tab.id, url: navUrl.href };
+    } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
   }
 
-  if (!G.isHostInScope(u.hostname, cfg.scopeHosts)) {
-    const err = G.scopeGuardError(u.hostname, cfg.scopeHosts);
-    logActivity(source, err, false);
-    return { ok: false, error: err };
+  const readOnlyPlatform = isReadablePlatformHost(u.hostname);
+  if (!isHostInScope(u.hostname, cfg) && !(readOnlyPlatform && READ_ONLY_PLATFORM_OPS.has(op))) {
+    return { ok: false, error: readOnlyPlatform ? `Scope Guard: ${op} is blocked on bounty platform host (${u.hostname}); read-only observe/read/screenshot/navigate only` : scopeGuardError(u.hostname, cfg) };
   }
 
-  let r;
+  if (q.requireConfirm) {
+    const ok = await requestSidePanelConfirm(op, activityText(op, q), u.hostname);
+    if (!ok) return { ok: false, error: `Operator denied or timed out confirmation for ${op}` };
+  }
+
   try {
     if (op === 'observe') {
       const snap = await chrome.tabs.sendMessage(tab.id, { type: 'oub-snapshot', limit: q.limit || 120, viewportOnly: Boolean(q.viewportOnly), filter: q.filter || '' });
       const rd = await chrome.tabs.sendMessage(tab.id, { type: 'oub-read' }).catch(() => null);
-      const net = queryNet({ limit: 8, allowContent: Boolean(q.allowContent && cfg.hub.allowContent) }, tab.id);
-      const con = queryConsole({ limit: 6 }, tab.id);
-      r = {
-        ok: true, op: 'observe', tabId: tab.id, slot: tab.incognito ? 'B' : 'A',
-        url: (snap && snap.url) || tab.url, title: (snap && snap.title) || tab.title || '',
+      const net = queryNetRing({ limit: 8, allowContent: Boolean(q.allowContent) }, tab.id);
+      const con = queryConsoleRing({ limit: 6 }, tab.id);
+      const out = {
+        ok: true,
+        op: 'observe',
+        tabId: tab.id,
+        slot: tab.incognito ? 'B' : 'A',
+        url: (snap && snap.url) || tab.url,
+        title: (snap && snap.title) || tab.title || '',
         viewport: snap && snap.viewport ? snap.viewport : null,
         headings: rd && Array.isArray(rd.headings) ? rd.headings.slice(0, 12) : [],
-        textSummary: rd && typeof rd.text === 'string' ? rd.text.slice(0, 800) : '',
-        elementCount: snap ? (snap.count | 0) : 0, items: (snap && snap.items) || [],
-        recentNetwork: net.entries, recentConsole: con.entries,
+        textSummary: rd && typeof rd.text === 'string' ? rd.text.slice(0, q.allowContent ? 2400 : 800) : '',
+        elementCount: snap ? (snap.count | 0) : 0,
+        items: snap && Array.isArray(snap.items) ? snap.items : [],
+        recentNetwork: net.entries,
+        recentConsole: con.entries,
       };
       if (q.includeScreenshot) {
-        const shot = await captureShot(tab, { format: 'jpeg', quality: 78, annotate: Boolean(q.annotate) });
-        if (shot && shot.ok) { r.screenshot = shot.dataUrl; r.screenshotMime = shot.mimeType; r.annotated = shot.annotated; }
+        const shot = await screenshotDataUrl(tab, { format: 'jpeg', quality: 78, annotate: Boolean(q.annotate) });
+        if (shot && shot.ok) { out.screenshot = shot.dataUrl; out.screenshotMime = shot.mimeType; out.annotated = shot.annotated; }
       }
+      return out;
     }
-    else if (op === 'snapshot') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-snapshot', limit: q.limit || 140, viewportOnly: Boolean(q.viewportOnly), filter: q.filter || '' });
-    else if (op === 'read') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-read' });
-    else if (op === 'screenshot') r = await captureShot(tab, { format: q.format, quality: q.quality, annotate: Boolean(q.annotate), limit: q.limit });
-    else if (op === 'sources') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-sources' });
-    else if (op === 'wait') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-wait', selector: q.selector, goneSelector: q.goneSelector, text: q.text, urlContains: q.urlContains, idleMs: q.idleMs, timeoutMs: q.timeoutMs });
-    else if (op === 'network') r = queryNet({ ...q, allowContent: Boolean(q.allowContent && cfg.hub.allowContent) }, tab.id);
-    else if (op === 'lineage') {
-      const nr = queryNet({ ...q, limit: q.limit || 25 }, tab.id);
-      r = { ok: true, op: 'lineage', total: nr.total, entries: nr.entries.map((e) => ({ ts: e.ts, method: e.method, host: e.host, path: e.path, status: e.status, graphqlOp: e.graphqlOp || '', durationMs: e.durationMs || 0, lineage: e.lineage || [] })) };
+    if (op === 'snapshot') return await chrome.tabs.sendMessage(tab.id, { type: 'oub-snapshot', limit: q.limit || 140, viewportOnly: Boolean(q.viewportOnly), filter: q.filter || '' });
+    if (op === 'read') return await chrome.tabs.sendMessage(tab.id, { type: 'oub-read' });
+    if (op === 'screenshot') return await screenshotDataUrl(tab, { format: q.format, quality: q.quality, annotate: Boolean(q.annotate), limit: q.limit });
+    if (op === 'sources') return await chrome.tabs.sendMessage(tab.id, { type: 'oub-sources' });
+    if (op === 'wait') return await chrome.tabs.sendMessage(tab.id, { type: 'oub-wait', selector: q.selector, goneSelector: q.goneSelector, text: q.text, urlContains: q.urlContains, idleMs: q.idleMs, timeoutMs: q.timeoutMs });
+    if (op === 'network') return queryNetRing(q, tab.id);
+    if (op === 'lineage') {
+      const nr = queryNetRing({ ...q, limit: q.limit || 25 }, tab.id);
+      return {
+        ok: true,
+        op: 'lineage',
+        total: nr.total,
+        entries: nr.entries.map((e) => ({
+          ts: e.ts, method: e.method, host: e.host, path: e.path, status: e.status,
+          graphqlOp: e.graphqlOp || '', durationMs: e.durationMs || 0, lineage: e.lineage || [],
+        })),
+      };
     }
-    else if (op === 'console') r = queryConsole(q, tab.id);
-    else if (op === 'jwt') r = await inspectActiveJwts();
-    else if (op === 'mail') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-mail' });
-    else if (op === 'batch') {
+    if (op === 'console') return queryConsoleRing(q, tab.id);
+    if (op === 'jwt') {
+      const jarKey = jarKeyForTab(tab);
+      const storeId = await storeIdForTab(tab);
+      const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
+      let authInfo = { authorization: '', hostTokens: {}, storage: { local: {}, session: {} } };
+      try { authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }) || authInfo; } catch { /* ignore */ }
+      const jwts = [];
+      const seen = new Set();
+      const pushJwt = (raw, src) => {
+        const info = inspectJwtToken(raw, src);
+        if (!info) return;
+        const k = `${info.alg}:${info.claims.sub || ''}:${info.claims.exp || ''}:${src}`;
+        if (seen.has(k)) return;
+        seen.add(k);
+        jwts.push(info);
+      };
+      if (authInfo.authorization) pushJwt(authInfo.authorization, 'Authorization');
+      const merged = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
+      for (const [h, tok] of Object.entries(merged)) pushJwt(tok, `Bearer@${h}`);
+      for (const c of cookies) pushJwt(c.value, `cookie:${c.name}`);
+      for (const [k, v] of Object.entries((authInfo.storage && authInfo.storage.local) || {})) pushJwt(v, `localStorage:${k}`);
+      for (const [k, v] of Object.entries((authInfo.storage && authInfo.storage.session) || {})) pushJwt(v, `sessionStorage:${k}`);
+      return { ok: true, op: 'jwt', host: u.hostname, count: jwts.length, jwts: jwts.slice(0, 12) };
+    }
+    if (op === 'batch') {
       const steps = Array.isArray(q.steps) ? q.steps : [];
       if (!steps.length || steps.length > 15) return { ok: false, error: 'batch requires 1..15 steps' };
       for (const st of steps) {
-        const sop = String((st && st.op) || '').toLowerCase();
-        if (sop === 'js' || sop === 'trusted-click' || sop === 'trusted-type') return { ok: false, error: `${sop} not allowed inside batch` };
+        if (!st || typeof st !== 'object') return { ok: false, error: 'invalid batch step' };
+        const sop = String(st.op || '').toLowerCase();
+        if (sop === 'js' || sop === 'trusted-click' || sop === 'trusted-type') {
+          return { ok: false, error: `${sop} is not allowed inside batch (call directly)` };
+        }
         if (sop === 'navigate') {
-          const nv = G.validateNavUrl(st.url);
-          if (!nv.ok || !G.isHostInScope(nv.host, cfg.scopeHosts)) return { ok: false, error: nv.ok ? G.scopeGuardError(nv.host, cfg.scopeHosts) : nv.error };
+          let nu = null;
+          try { nu = new URL(String(st.url || '')); } catch { nu = null; }
+          if (!nu || (nu.protocol !== 'http:' && nu.protocol !== 'https:') || !isHostInScope(nu.hostname, cfg)) {
+            return { ok: false, error: nu && nu.hostname ? scopeGuardError(nu.hostname, cfg) : 'invalid batch navigate url' };
+          }
         }
       }
-      r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-batch', steps, settleMs: q.settleMs });
+      return await chrome.tabs.sendMessage(tab.id, { type: 'oub-batch', steps, settleMs: q.settleMs });
     }
-    else if (op === 'js') r = await cdpEvaluate(tab.id, String(q.code || ''));
-    else if (op === 'trusted-click') r = await cdpTrustedClick(tab.id, Number(q.x) || 0, Number(q.y) || 0);
-    else if (op === 'trusted-type') r = await cdpTypeText(tab.id, q.value);
-    else if (op === 'hud') r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-hud', show: q.show !== false, text: q.text || 'active', ms: q.ms });
-    else r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-act', op, id: q.id || '', selector: q.selector || '', label: q.label || '', value: q.value, key: q.key, deltaY: q.deltaY, to: q.to || '' });
+    if (op === 'js') {
+      const code = String(q.code || '');
+      if (!code) return { ok: false, error: 'js needs code' };
+      return await cdpEvaluate(tab.id, code);
+    }
+    if (op === 'trusted-click') return await cdpTrustedClick(tab.id, Number(q.x) || 0, Number(q.y) || 0);
+    if (op === 'trusted-type') return await cdpTypeText(tab.id, q.value);
+    if (op === 'file-upload') {
+      const files = Array.isArray(q.files) ? q.files.map((f) => String(f || '').trim()).filter(Boolean).slice(0, 10) : [];
+      if (!files.length) return { ok: false, error: 'file-upload requires non-empty files array' };
+      const sel = typeof q.selector === 'string' && q.selector.trim() ? q.selector.trim() : 'input[type="file"]';
+      const doc = await cdpSend(tab.id, 'DOM.getDocument', { depth: 1, pierce: true });
+      const rootId = doc && doc.root ? doc.root.nodeId : 0;
+      if (!rootId) return { ok: false, error: 'DOM root unavailable' };
+      let nodeId = 0;
+      if (typeof q.id === 'string' && q.id.trim()) {
+        const byId = await cdpSend(tab.id, 'DOM.querySelector', { nodeId: rootId, selector: `[data-oub-id="${q.id.trim().replace(/"/g, '')}"]` }).catch(() => null);
+        if (byId && byId.nodeId) nodeId = byId.nodeId;
+      }
+      if (!nodeId) {
+        const found = await cdpSend(tab.id, 'DOM.querySelector', { nodeId: rootId, selector: sel });
+        nodeId = found && found.nodeId ? found.nodeId : 0;
+      }
+      if (!nodeId) return { ok: false, error: `file input not found (${sel})` };
+      await cdpSend(tab.id, 'DOM.setFileInputFiles', { files, nodeId });
+      return { ok: true, op, count: files.length, selector: sel };
+    }
+    if (op === 'dialog') {
+      const params = { accept: q.accept !== false };
+      if (typeof q.promptText === 'string') params.promptText = q.promptText;
+      await cdpSend(tab.id, 'Page.handleJavaScriptDialog', params);
+      return { ok: true, op, accept: params.accept };
+    }
+    if (op === 'resize') {
+      const width = Math.max(320, Math.min(3840, Math.round(Number(q.width) || 1280)));
+      const height = Math.max(240, Math.min(2160, Math.round(Number(q.height) || 800)));
+      if (!tab.windowId) return { ok: false, error: 'windowId unavailable for resize' };
+      await chrome.windows.update(tab.windowId, { width, height });
+      return { ok: true, op, width, height, windowId: tab.windowId };
+    }
+    if (op === 'hud') return await chrome.tabs.sendMessage(tab.id, { type: 'oub-hud', show: q.show !== false, text: q.text || 'active', ms: q.ms });
+    if (op === 'mail') return await chrome.tabs.sendMessage(tab.id, { type: 'oub-mail' });
+    return await chrome.tabs.sendMessage(tab.id, {
+      type: 'oub-act',
+      op,
+      id: q.id || '',
+      selector: q.selector || '',
+      label: q.label || '',
+      value: q.value,
+      key: q.key,
+      deltaY: q.deltaY,
+      to: q.to || '',
+      toSelector: q.toSelector || '',
+    });
   } catch (e) {
-    r = { ok: false, error: String((e && e.message) || e) };
+    return { ok: false, error: String((e && e.message) || e) };
   }
-  logActivity(source, `${op}${q.id ? ' ' + q.id : ''}${r && !r.ok ? ' -- ' + r.error : ''}`, !!(r && r.ok));
-  return r || { ok: false, error: 'No response from tab' };
 }
 
-// ---- BYO-AI Agent Bridge (OpenAI-compatible: Ollama / OpenRouter / DeepSeek / OpenAI / Custom) ----
-const AI_TOOLS = [
-  { type: 'function', function: { name: 'snapshot', description: 'List visible interactive elements on the active in-scope tab with stable IDs (o1, o2...).', parameters: { type: 'object', properties: {} } } },
-  { type: 'function', function: { name: 'read', description: 'Read URL, title, headings, and redacted primary text of the active in-scope tab.', parameters: { type: 'object', properties: {} } } },
-  { type: 'function', function: { name: 'click', description: 'Click an element by stable id (e.g. o1) on the active in-scope tab. Destructive clicks are blocked.', parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } } },
-  { type: 'function', function: { name: 'type', description: 'Type text into an input element by stable id.', parameters: { type: 'object', properties: { id: { type: 'string' }, value: { type: 'string' } }, required: ['id', 'value'] } } },
-  { type: 'function', function: { name: 'navigate', description: 'Navigate to an in-scope http(s) URL.', parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] } } },
-  { type: 'function', function: { name: 'audit_summary', description: 'Return redacted passive findings and JWT metadata for the active in-scope tab (no raw cookies/tokens).', parameters: { type: 'object', properties: {} } } },
-];
-
-async function callAiProvider(aiCfg, messages) {
-  const valid = G.validateAiBaseUrl(aiCfg.baseUrl);
-  if (!valid.ok) throw new Error(valid.error);
-  const endpoint = valid.url.endsWith('/chat/completions') ? valid.url : valid.url + '/chat/completions';
-  const headers = { 'Content-Type': 'application/json' };
-  if (aiCfg.apiKey) headers.Authorization = 'Bearer ' + aiCfg.apiKey;
-  if (endpoint.includes('openrouter.ai')) {
-    headers['HTTP-Referer'] = 'https://github.com/blgymtr/oub-terminal-cookie';
-    headers['X-Title'] = 'oub Cookie';
-  }
-  const body = {
-    model: aiCfg.model || 'qwen2.5-coder:7b',
-    messages,
-    tools: AI_TOOLS,
-    tool_choice: 'auto',
-    temperature: 0.2,
-    max_tokens: 1200,
-  };
-  const res = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body) });
-  if (!res.ok) {
-    const errTxt = G.redactSecrets(await res.text().catch(() => ''), 260);
-    throw new Error(`AI provider HTTP ${res.status}: ${errTxt}`);
-  }
-  return res.json();
-}
-
-async function execAiTool(name, rawArgs) {
-  let args = {};
-  try { args = typeof rawArgs === 'string' ? JSON.parse(rawArgs || '{}') : (rawArgs || {}); } catch { args = {}; }
-  if (name === 'audit_summary') {
-    const cfg = await getCfg();
-    const jwts = await inspectActiveJwts();
-    return G.redactSecrets(JSON.stringify({
-      scopeCount: cfg.scopeHosts.length,
-      activeAccount: cfg.activeAccount,
-      findings: (cfg.findings || []).slice(-15),
-      jwts: (jwts.jwts || []).map((j) => ({ source: j.source, alg: j.alg, expiresInMin: j.expiresInMin, warnings: j.warnings })),
-    }), 3500);
-  }
-  const r = await driveAction({ op: name, ...args }, 'ai');
-  return G.redactSecrets(JSON.stringify(r), 4500);
-}
-
-async function runAiChat(userPrompt) {
+// Local drive (OUB-COOKIE): run one page action from the extension's own side panel / popup, through
+// the same fail-closed Scope Guard as a hub-dispatched action. Nothing leaves the machine.
+async function localDrive(p) {
   const cfg = await getCfg();
-  if (cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume before chatting with AI' };
-  const valid = G.validateAiBaseUrl(cfg.ai.baseUrl);
-  if (!valid.ok) return { ok: false, error: valid.error };
-  const isLocal = /^http:\/\/(127\.0\.0\.1|localhost)/i.test(valid.url);
-  if (!isLocal && !cfg.ai.apiKey) return { ok: false, error: 'Configure your AI API key in the AI tab first (or use local Ollama)' };
-
-  const tab = await getActiveTab();
-  const tabHost = tab && tab.url && /^https?:\/\//i.test(tab.url) ? new URL(tab.url).hostname : '';
-  const inScope = tabHost ? G.isHostInScope(tabHost, cfg.scopeHosts) : false;
-
-  const sysPrompt = [
-    cfg.ai.persona || DEFAULT_CFG.ai.persona,
-    'Hard safety rules:',
-    '- You operate ONLY on explicitly authorized in-scope hosts: ' + (cfg.scopeHosts.join(', ') || '(none added yet)') + '.',
-    '- Current active tab host: ' + (tabHost || '(none)') + ' [' + (inScope ? 'IN-SCOPE' : 'OUT-OF-SCOPE -- DO NOT DRIVE') + '].',
-    '- Never ask for or output raw session cookies or secrets. All tool outputs are redacted.',
-    '- Keep responses concise, technical, and grounded in observed tool results.',
-  ].join('\n');
-
-  __aiHistory.push({ role: 'user', content: G.redactSecrets(userPrompt, 3000) });
-  while (__aiHistory.length > 16) __aiHistory.shift();
-
-  const messages = [{ role: 'system', content: sysPrompt }, ...__aiHistory];
-  const MAX_STEPS = 6;
-  let lastReply = '';
-
-  for (let step = 0; step < MAX_STEPS; step++) {
-    const freshCfg = await getCfg();
-    if (freshCfg.paused) return { ok: false, error: 'Stopped by user (STOP)' };
-    const data = await callAiProvider(freshCfg.ai, messages);
-    const msg = data && data.choices && data.choices[0] && data.choices[0].message;
-    if (!msg) return { ok: false, error: 'Empty response from AI provider' };
-    messages.push(msg);
-    if (msg.content) lastReply = G.redactSecrets(msg.content, 6000);
-    const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-    if (!toolCalls.length) break;
-    for (const tc of toolCalls.slice(0, 3)) {
-      const fn = tc && tc.function ? tc.function.name : '';
-      const out = await execAiTool(fn, tc && tc.function ? tc.function.arguments : '{}');
-      messages.push({ role: 'tool', tool_call_id: tc.id || 't' + step, content: out });
-    }
-  }
-  if (lastReply) __aiHistory.push({ role: 'assistant', content: lastReply });
-  logActivity('ai', lastReply || '(done)', true);
-  return { ok: true, reply: lastReply || '(done)' };
+  const r = await runDriveOp(cfg, p, 'local');
+  logActivity('drive', activityText(String((p && p.op) || 'snapshot'), p) + (r && r.ok ? '' : ' -- ' + ((r && r.error) || 'failed')), !!(r && r.ok));
+  return r;
 }
 
-// ---- Message router ----
+// ---- Activity feed (OUB-COOKIE): the side panel's live "driving the app" log. ----
+const __activity = [];
+function logActivity(kind, text, ok) {
+  const entry = { at: Date.now(), kind: String(kind || 'act').slice(0, 24), text: String(text || '').slice(0, 220), ok: ok !== false };
+  __activity.push(entry);
+  if (__activity.length > 80) __activity.shift();
+  try { chrome.runtime.sendMessage({ type: 'oub-activity-update', entry }); } catch { /* no panel open */ }
+  return entry;
+}
+function activityText(op, p) {
+  const q = p || {};
+  if (op === 'observe') return 'observe' + (q.includeScreenshot ? ' +shot' : '');
+  if (op === 'snapshot') return 'snapshot';
+  if (op === 'read') return 'read page';
+  if (op === 'screenshot') return q.annotate ? 'screenshot [SoM]' : 'screenshot';
+  if (op === 'batch') return 'batch (' + (Array.isArray(q.steps) ? q.steps.length : 0) + ' steps)';
+  if (op === 'wait') return 'wait ' + String(q.selector || q.text || q.urlContains || (q.idleMs ? 'idle' : ''));
+  if (op === 'network') return 'network (' + (q.limit || 30) + ')';
+  if (op === 'lineage') return 'lineage (' + (q.limit || 25) + ')';
+  if (op === 'console') return 'console (' + (q.limit || 30) + ')';
+  if (op === 'sources') return 'sources';
+  if (op === 'tabs-list') return 'tabs list';
+  if (op === 'tab-new') return 'tab new ' + String(q.url || '').slice(0, 60);
+  if (op === 'tab-select') return 'tab select #' + String(q.tabId || '');
+  if (op === 'tab-close') return 'tab close #' + String(q.tabId || '');
+  if (op === 'js') return 'eval ' + String(q.code || '').slice(0, 60);
+  if (op === 'navigate') return 'goto ' + String(q.url || '');
+  if (op === 'click') return 'click ' + String(q.id || q.label || q.selector || '');
+  if (op === 'type' || op === 'fill') return 'fill ' + String(q.id || q.label || '') + ' "' + String(q.value || '').slice(0, 32) + '"';
+  if (op === 'trusted-click') return 'trusted click ' + q.x + ',' + q.y;
+  if (op === 'trusted-type') return 'trusted type "' + String(q.value || '').slice(0, 32) + '"';
+  if (op === 'file-upload') return 'upload ' + (Array.isArray(q.files) ? q.files.length : 0) + ' file(s)';
+  if (op === 'dialog') return 'dialog ' + (q.accept === false ? 'dismiss' : 'accept');
+  if (op === 'resize') return 'resize ' + (q.width || '') + 'x' + (q.height || '');
+  return op;
+}
+
+// Execute a local hub-dispatched action (session-save / session-logout / session-switch / session-autofill / drive)
+// through the exact same fail-closed Scope Guard and return over live /ext-ws (or HTTP fallback).
+async function executeHubAction(cfg, act, viaWs = false) {
+  const t0 = Date.now();
+  const id = act.id;
+  const action = act.action;
+  const p = act.params || {};
+  let result = { ok: false, error: `unknown action ${action}` };
+  try {
+    if (action === 'set-account') {
+      const acct = (typeof p.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(p.account.trim())) ? p.account.trim() : '';
+      if (!acct) {
+        result = { ok: false, error: 'set-account needs a valid account slot' };
+      } else {
+        const pin = p.pin !== false;
+        await chrome.storage.local.set({ account: acct, accountPinned: pin });
+        result = { ok: true, account: acct, pinned: pin };
+      }
+    } else if (action === 'drive') {
+      const op = String(p.op || 'snapshot');
+      result = await runDriveOp(cfg, p, 'hub');
+      logActivity('mcp', activityText(op, p) + (result && result.ok ? '' : ' -- ' + ((result && result.error) || 'failed')), !!(result && result.ok));
+    } else {
+      const tab = await resolveTargetTab(p);
+      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+        result = { ok: false, error: 'No active http(s) tab in Agent Chrome' };
+      } else {
+        const u = new URL(tab.url);
+        const jarKey = jarKeyForTab(tab);
+        const storeId = await storeIdForTab(tab);
+        if (action === 'save') {
+          if (!isHostInScope(u.hostname, cfg)) {
+            result = { ok: false, error: scopeGuardError(u.hostname, cfg) };
+          } else {
+            if (p.requireConfirm) {
+              const ok = await requestSidePanelConfirm('session-save', `Save session slot ${p.account || accountForJar(cfg, jarKey)}`, u.hostname);
+              if (!ok) { result = { ok: false, error: 'Operator denied session-save confirmation' }; }
+            }
+            if (result.error !== 'Operator denied session-save confirmation') {
+              const acct = (typeof p.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(p.account.trim()))
+                ? p.account.trim() : accountForJar(cfg, jarKey);
+              const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
+              const cookieHeader = cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : '';
+              let authInfo = { authorization: '', extraHeaders: {}, hostTokens: {}, storage: { local: {}, session: {} } };
+              try { authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }) || authInfo; } catch { /* ignore */ }
+              const mergedHostTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
+              const st = authInfo.storage || { local: {}, session: {} };
+              const hasStorage = Object.keys(st.local || {}).length > 0 || Object.keys(st.session || {}).length > 0;
+              const bestAuth = authInfo.authorization || mergedHostTokens[u.hostname] || Object.values(mergedHostTokens)[0] || '';
+              if (!cookieHeader && !bestAuth && !Object.keys(authInfo.extraHeaders || {}).length && !hasStorage) {
+                result = { ok: false, error: `No cookies, Bearer token, or storage on ${u.hostname}` };
+              } else {
+                const r = await postHub(cfg, '/api/ext/session', {
+                  id: cfg.extId, account: acct, host: u.hostname, origin: u.origin,
+                  label: cfg.authPlan ? (acct === 'B' ? cfg.authPlan.roleB : cfg.authPlan.roleA) : '',
+                  cookie: cookieHeader,
+                  cookies: cookies.map((c) => ({
+                    name: c.name, value: c.value, domain: c.domain, path: c.path,
+                    secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: c.expirationDate,
+                  })),
+                  authorization: bestAuth, extraHeaders: authInfo.extraHeaders || {}, hostTokens: mergedHostTokens, storage: st,
+                });
+                if (r && r.ok) {
+                  const patch = accountPatch(cfg, jarKey, acct);
+                  await chrome.storage.local.set(patch);
+                  const fp = await sha256Hex16(`${u.hostname}|${cookieHeader}|${bestAuth}|${Object.keys(mergedHostTokens).sort().join(',')}`);
+                  autoLastFp.set(`${jarKey}:${acct}`, fp);
+                }
+                result = r || { ok: false, error: 'Hub rejected session save' };
+              }
+            }
+          }
+        } else if (action === 'logout') {
+          if (!isHostInScope(u.hostname, cfg)) {
+            result = { ok: false, error: scopeGuardError(u.hostname, cfg) };
+          } else {
+            let allowed = true;
+            if (p.requireConfirm) allowed = await requestSidePanelConfirm('session-logout', `Clear session on ${u.hostname}`, u.hostname);
+            if (!allowed) {
+              result = { ok: false, error: 'Operator denied session-logout confirmation' };
+            } else {
+              const removed = await clearHostCookies(tab.url, storeId);
+              jarHostTokens[jarKey] = {};
+              try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-clear-storage' }); } catch { /* ignore */ }
+              try { await postHub(cfg, '/api/ext/session/logout', { id: cfg.extId, account: accountForJar(cfg, jarKey), host: u.hostname, removed }); } catch { /* ignore */ }
+              await chrome.tabs.reload(tab.id);
+              setTimeout(() => { snapshotPreLogin(cfg, tab.url, storeId).catch(() => {}); }, 2500);
+              result = { ok: true, host: u.hostname, removed };
+            }
+          }
+        } else if (action === 'switch') {
+          const acct = (typeof p.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(p.account.trim())) ? p.account.trim() : 'A';
+          let allowed = true;
+          if (p.requireConfirm) allowed = await requestSidePanelConfirm('session-switch', `Switch active tab to Account ${acct}`, u.hostname);
+          if (!allowed) {
+            result = { ok: false, error: 'Operator denied session-switch confirmation' };
+          } else {
+            const loaded = await postHub(cfg, '/api/ext/session/load', { account: acct });
+            if (!loaded || !loaded.ok) {
+              result = loaded || { ok: false, error: `Account ${acct} not saved yet` };
+            } else {
+              const targetOrigin = loaded.origin || `https://${loaded.host}`;
+              if (isHostInScope(u.hostname, cfg)) await clearHostCookies(tab.url, storeId);
+              await clearHostCookies(targetOrigin + '/', storeId);
+              const applied = await applySavedCookies(targetOrigin + '/', loaded.cookies || [], storeId);
+              if (tab.id && tab.url.includes(loaded.host)) {
+                try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } }); } catch { /* ignore */ }
+              }
+              const patch = accountPatch(cfg, jarKey, acct);
+              await chrome.storage.local.set(patch);
+              if (tab.id) {
+                if (tab.url.includes(loaded.host)) await chrome.tabs.reload(tab.id);
+                else await chrome.tabs.update(tab.id, { url: targetOrigin + '/' });
+              }
+              result = { ok: true, account: acct, host: loaded.host, applied };
+            }
+          }
+        } else if (action === 'autofill') {
+          if (!isHostInScope(u.hostname, cfg)) {
+            result = { ok: false, error: scopeGuardError(u.hostname, cfg) };
+          } else {
+            try {
+              result = await chrome.tabs.sendMessage(tab.id, {
+                type: 'oub-fill-creds',
+                email: p.email || '',
+                username: p.username || '',
+                password: p.password || '',
+              }) || { ok: false, error: 'No visible login/signup inputs found' };
+            } catch {
+              result = { ok: false, error: 'Could not reach content script on active tab' };
+            }
+          }
+        }
+      }
+    }
+  } catch (err) {
+    result = { ok: false, error: String((err && err.message) || err) };
+  }
+  const elapsedMs = Math.max(0, Date.now() - t0);
+  if ((viaWs || __extWsReady) && __extWs && __extWs.readyState === WebSocket.OPEN) {
+    try {
+      __extWs.send(JSON.stringify({ t: 'ext-action-result', id, result, elapsedMs }));
+      return;
+    } catch { /* fall through to HTTP */ }
+  }
+  await postHub(cfg, '/api/ext/action-result', { id, result });
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return false;
-
-  const wrap = (fn) => {
-    (async () => {
-      try { sendResponse(await fn()); }
-      catch (e) { sendResponse({ ok: false, error: G.redactSecrets(String((e && e.message) || e), 260) }); }
-    })();
-    return true;
-  };
-
-  if (msg.type === 'oub-status') {
-    return wrap(async () => {
-      const cfg = await getCfg();
-      const tab = await getActiveTab();
-      const tabHost = tab && tab.url && /^https?:\/\//i.test(tab.url) ? new URL(tab.url).hostname : '';
-      const inScope = tabHost ? G.isHostInScope(tabHost, cfg.scopeHosts) : false;
-      updateBadgeForTab(tab, cfg);
-      const vaultSummary = {};
-      for (const k of ['A', 'B', 'C']) {
-        const v = cfg.vault[k];
-        vaultSummary[k] = v && v.saved
-          ? { saved: true, host: v.host, capturedAt: v.capturedAt, analysis: v.analysis }
-          : { saved: false };
-      }
-      return {
-        ok: true,
-        paused: !!cfg.paused,
-        activeAccount: cfg.activeAccount,
-        tabHost,
-        inScope,
-        protectedHost: tabHost ? G.isProtectedHost(tabHost) : false,
-        scopeHosts: cfg.scopeHosts,
-        vault: vaultSummary,
-        findingsCount: cfg.findings.length,
-        mcp: {
-          enabled: Boolean(cfg.hub && cfg.hub.enabled),
-          url: (cfg.hub && cfg.hub.url) || 'http://127.0.0.1:7788',
-          hasToken: Boolean(cfg.hub && cfg.hub.token),
-          mode: (cfg.hub && cfg.hub.mode) || 'balanced',
-          allowContent: Boolean(cfg.hub && cfg.hub.allowContent),
-          ws: __mcpWsReady,
-          latencyMs: __mcpWsLatency,
-        },
-        network: __netRing.slice(-50).reverse().map((e) => ({ ...e, respBody: undefined })),
-        console: __consoleRing.slice(-50).reverse(),
-        pendingConfirms: [...__pendingConfirms.values()].map((c) => ({ id: c.id, op: c.op, summary: c.summary, host: c.host, at: c.at })),
-        ai: {
-          preset: cfg.ai.preset,
-          baseUrl: cfg.ai.baseUrl,
-          model: cfg.ai.model,
-          hasKey: Boolean(cfg.ai.apiKey),
-          allowAiJs: !!cfg.ai.allowAiJs,
-          persona: cfg.ai.persona,
-        },
-      };
-    });
-  }
-
-  if (msg.type === 'oub-save-mcp') {
-    return wrap(async () => {
-      const cfg = await getCfg();
-      const url = String(msg.url || cfg.hub.url || 'http://127.0.0.1:7788').trim().replace(/\/+$/, '');
-      if (msg.enabled && !G.isSafeLocalHubUrl(url)) return { ok: false, error: 'MCP bridge URL must be loopback http://127.0.0.1:<port>' };
-      const mode = ['read-only', 'ask', 'balanced', 'auto'].includes(msg.mode) ? msg.mode : (cfg.hub.mode || 'balanced');
-      const nextHub = {
-        enabled: msg.enabled !== undefined ? Boolean(msg.enabled) : Boolean(cfg.hub.enabled),
-        url,
-        token: msg.token !== undefined && msg.token !== '' ? String(msg.token).trim() : (cfg.hub.token || ''),
-        mode,
-        allowContent: msg.allowContent !== undefined ? Boolean(msg.allowContent) : Boolean(cfg.hub.allowContent),
-      };
-      await chrome.storage.local.set({ hub: nextHub });
-      if (__mcpWs && __mcpWs.readyState === WebSocket.OPEN) {
-        try { __mcpWs.send(JSON.stringify({ t: 'ext-policy', mode: nextHub.mode, allowContent: nextHub.allowContent })); } catch { /* ignore */ }
-      }
-      if (nextHub.enabled && nextHub.token) connectMcpWs().catch(() => {});
-      else disconnectMcpWs();
-      return { ok: true, mode: nextHub.mode, allowContent: nextHub.allowContent, ws: __mcpWsReady };
-    });
-  }
-
-  if (msg.type === 'oub-confirm-reply') {
-    sendResponse({ ok: resolveConfirm(msg.id, Boolean(msg.allow)) });
-    return false;
-  }
-
   if (msg.type === 'oub-net-live') {
-    return wrap(async () => {
+    (async () => {
       const cfg = await getCfg();
       const p = msg.payload || {};
       const host = String(p.host || msg.host || '').toLowerCase();
-      if (!host || !G.isHostInScope(host, cfg.scopeHosts)) return { ok: false };
+      if (!host || !isHostInScope(host, cfg)) return;
       const entry = {
         ts: Date.now(),
         tabId: sender && sender.tab ? sender.tab.id : 0,
@@ -1069,197 +1390,694 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         status: Number(p.status) || 0,
         durationMs: Number(p.durationMs) || 0,
         graphqlOp: String(p.graphqlOp || '').slice(0, 80),
+        graphqlKind: String(p.graphqlKind || '').slice(0, 16),
         bodyKeys: Array.isArray(p.bodyKeys) ? p.bodyKeys.slice(0, 20) : [],
+        varKeys: Array.isArray(p.varKeys) ? p.varKeys.slice(0, 20) : [],
         respKeys: Array.isArray(p.respKeys) ? p.respKeys.slice(0, 20) : [],
         lineage: Array.isArray(p.lineage) ? p.lineage.slice(0, 5) : [],
         respBody: typeof p.respBody === 'string' ? p.respBody.slice(0, 1500) : '',
       };
       __netRing.push(entry);
       if (__netRing.length > 140) __netRing.shift();
-      broadcastUi({ type: 'oub-net-update', entry: { ...entry, respBody: undefined } });
-      return { ok: true };
-    });
+      broadcastPanel({ type: 'oub-net-update', entry: { ...entry, respBody: undefined } });
+    })();
+    return false;
   }
-
   if (msg.type === 'oub-console-live') {
-    return wrap(async () => {
+    (async () => {
       const cfg = await getCfg();
       const host = String(msg.host || '').toLowerCase();
-      if (!host || !G.isHostInScope(host, cfg.scopeHosts)) return { ok: false };
+      if (!host || !isHostInScope(host, cfg)) return;
       const entry = {
         ts: Number(msg.ts) || Date.now(),
         tabId: sender && sender.tab ? sender.tab.id : 0,
         host: host.slice(0, 100),
         level: String(msg.level || 'log').slice(0, 16),
-        text: G.redactSecrets(String(msg.text || ''), 320),
+        text: String(msg.text || '').slice(0, 320),
         source: String(msg.source || '').slice(0, 120),
       };
       __consoleRing.push(entry);
       if (__consoleRing.length > 120) __consoleRing.shift();
-      broadcastUi({ type: 'oub-console-update', entry });
-      return { ok: true };
-    });
+      broadcastPanel({ type: 'oub-console-update', entry });
+    })();
+    return false;
   }
-
-  if (msg.type === 'oub-auth-rotated') {
-    return wrap(async () => {
-      const cfg = await getCfg();
-      const host = String(msg.apiHost || msg.pageHost || '').toLowerCase();
-      if (!host || !G.isHostInScope(host, cfg.scopeHosts)) return { ok: false };
-      const jarKey = sender && sender.tab && sender.tab.incognito ? 'incognito' : 'normal';
-      jarHostTokens[jarKey][host] = String(msg.authorization || '').slice(0, 8192);
-      return { ok: true };
-    });
+  if (msg.type === 'oub-confirm-reply') {
+    const ok = resolveSidePanelConfirm(msg.id, Boolean(msg.allow));
+    sendResponse({ ok });
+    return false;
   }
-
-  if (msg.type === 'oub-scope-add') {
-    return wrap(async () => {
-      const cfg = await getCfg();
-      const v = G.validateScopeEntry(msg.entry);
-      if (!v.ok) return v;
-      if (!cfg.scopeHosts.includes(v.entry)) {
-        const next = [...cfg.scopeHosts, v.entry];
-        await chrome.storage.local.set({ scopeHosts: next });
-        logActivity('scope', 'Added scope: ' + v.entry, true);
-        return { ok: true, entry: v.entry, scopeHosts: next };
-      }
-      return { ok: true, entry: v.entry, scopeHosts: cfg.scopeHosts };
-    });
+  if (msg.type === 'oub-mcp-policy-set') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        const patch = {};
+        if (typeof msg.mode === 'string') patch.mode = msg.mode;
+        if (typeof msg.allowContent === 'boolean') patch.allowContent = msg.allowContent;
+        const r = await postHub(cfg, '/api/ext/mcp-policy', patch);
+        if (r && r.ok && r.mcpPolicy) {
+          await chrome.storage.local.set({ mcpPolicy: r.mcpPolicy });
+          broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: r.mcpPolicy });
+        }
+        sendResponse(r || { ok: false, error: 'hub unreachable' });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
   }
-
-  if (msg.type === 'oub-scope-remove') {
-    return wrap(async () => {
-      const cfg = await getCfg();
-      const next = cfg.scopeHosts.filter((x) => x !== msg.entry);
-      await chrome.storage.local.set({ scopeHosts: next });
-      logActivity('scope', 'Removed scope: ' + msg.entry, true);
-      return { ok: true, scopeHosts: next };
-    });
-  }
-
-  if (msg.type === 'oub-scope-add-current') {
-    return wrap(async () => {
-      const tab = await getActiveTab();
-      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'No active http(s) tab' };
-      const host = new URL(tab.url).hostname;
-      const v = G.validateScopeEntry(host);
-      if (!v.ok) return v;
-      const cfg = await getCfg();
-      const next = cfg.scopeHosts.includes(v.entry) ? cfg.scopeHosts : [...cfg.scopeHosts, v.entry];
-      await chrome.storage.local.set({ scopeHosts: next });
-      logActivity('scope', 'Added current tab host: ' + v.entry, true);
-      return { ok: true, entry: v.entry, scopeHosts: next };
-    });
-  }
-
-  if (msg.type === 'oub-vault-save') return wrap(() => saveSlot(msg.account));
-  if (msg.type === 'oub-vault-switch') return wrap(() => switchSlot(msg.account));
-  if (msg.type === 'oub-vault-logout') return wrap(() => logoutActiveTab());
-  if (msg.type === 'oub-vault-export-curl') {
-    return wrap(async () => {
-      const cfg = await getCfg();
-      const entry = cfg.vault[String(msg.account || 'A').toUpperCase()];
-      if (!entry || !entry.saved) return { ok: false, error: 'Slot is empty' };
-      const cookieStr = (entry.cookies || []).map((c) => `${c.name}=${c.value}`).join('; ');
-      const hdrs = [];
-      if (cookieStr) hdrs.push(`-H "Cookie: ${cookieStr.replace(/"/g, '\\"')}"`);
-      if (entry.authorization) hdrs.push(`-H "Authorization: ${String(entry.authorization).replace(/"/g, '\\"')}"`);
-      const curl = `curl -sS ${hdrs.join(' ')} "${entry.origin || 'https://' + entry.host}/"`;
-      return { ok: true, curl };
-    });
-  }
-
-  if (msg.type === 'oub-wipe-all') {
-    return wrap(async () => {
-      __aiHistory.length = 0;
-      __activity.length = 0;
-      await chrome.storage.local.set({ vault: { A: null, B: null, C: null }, findings: [] });
-      logActivity('vault', 'Wiped all local vault slots and findings', true);
-      return { ok: true };
-    });
-  }
-
-  if (msg.type === 'oub-inspect-jwt') return wrap(() => inspectActiveJwts());
-  if (msg.type === 'oub-list-cookies') return wrap(() => listActiveCookies());
-  if (msg.type === 'oub-edit-cookie') return wrap(() => editActiveCookie(msg));
-  if (msg.type === 'oub-findings') {
-    return wrap(async () => {
-      const cfg = await getCfg();
-      return { ok: true, findings: cfg.findings };
-    });
-  }
-  if (msg.type === 'oub-activity') { sendResponse({ entries: __activity.slice(-80) }); return false; }
-
-  if (msg.type === 'oub-save-ai') {
-    return wrap(async () => {
-      const cfg = await getCfg();
-      const v = G.validateAiBaseUrl(msg.baseUrl);
-      if (!v.ok) return v;
-      const nextAi = {
-        preset: String(msg.preset || 'custom').slice(0, 32),
-        baseUrl: v.url,
-        apiKey: msg.apiKey !== undefined ? String(msg.apiKey).trim() : cfg.ai.apiKey,
-        model: String(msg.model || '').trim().slice(0, 120),
-        allowAiJs: !!msg.allowAiJs,
-        persona: String(msg.persona || DEFAULT_CFG.ai.persona).slice(0, 3000),
-      };
-      await chrome.storage.local.set({ ai: nextAi });
-      logActivity('ai', `Saved AI config (${nextAi.preset} / ${nextAi.model || 'default'})`, true);
-      return { ok: true };
-    });
-  }
-
-  if (msg.type === 'oub-local-drive') return wrap(() => driveAction(msg, 'manual'));
-
-  if (msg.type === 'oub-prompt') {
-    return wrap(async () => {
-      const text = String(msg.text || '').trim().slice(0, 3000);
-      if (!text) return { ok: false, error: 'empty' };
-      // Direct slash or drive commands run locally without spending AI tokens.
-      const m = text.match(/^\/?(observe|snapshot|read|shot|screenshot|som|click|type|fill|goto|navigate|js|text|hud|wait|sources|network|lineage|console)\b\s*([\s\S]*)$/i);
-      if (m) {
-        const opMap = { shot: 'screenshot', screenshot: 'screenshot', som: 'screenshot', goto: 'navigate' };
-        const raw = m[1].toLowerCase();
-        const op = opMap[raw] || raw;
-        const arg = String(m[2] || '').trim();
-        const p = { op };
-        if (raw === 'som') p.annotate = true;
-        if (op === 'click' || op === 'text') p.id = arg;
-        else if (op === 'type' || op === 'fill') { const parts = arg.split(/\s+/); p.id = parts.shift() || ''; p.value = parts.join(' '); }
-        else if (op === 'navigate') p.url = arg;
-        else if (op === 'js') p.code = arg;
-        else if (op === 'wait') p.text = arg;
-        return driveAction(p, 'manual');
-      }
-      return runAiChat(text);
-    });
-  }
-
-  // Passive events from page-hook -> content.js (strictly scoped)
-  if (msg.type === 'oub-event') {
-    return wrap(async () => {
-      const cfg = await getCfg();
-      if (cfg.paused) return { ok: false };
-      const host = msg.host || (sender && sender.tab && sender.tab.url ? new URL(sender.tab.url).hostname : '');
-      if (!G.isHostInScope(host, cfg.scopeHosts)) return { ok: false };
-      if (msg.kind === 'auth-header' && msg.value) {
-        const jarKey = sender && sender.tab && sender.tab.incognito ? 'incognito' : 'normal';
-        jarHostTokens[jarKey][host] = String(msg.value);
-      } else if (msg.kind === 'cookie-finding' || msg.kind === 'sink' || msg.kind === 'cookie-sink' || msg.kind === 'cookie-reflect' || msg.kind === 'cache-auth' || msg.kind === 'csrf-hint') {
-        const pay = msg.payload || msg;
-        const sev = msg.kind === 'cookie-sink' || msg.kind === 'cookie-reflect' || msg.kind === 'cache-auth' ? 'high' : (msg.severity || 'medium');
-        await recordFinding(cfg, {
-          severity: sev,
-          kind: msg.subkind || msg.kind,
-          host,
-          path: pay.path || '/',
-          cookieName: pay.cookieName || '',
-          detail: pay.detail || pay.sink || pay.snippet || pay.cacheStatus || 'Passive observation',
+  if (msg.type === 'oub-panel-snapshot') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        const tab = await getActiveTab();
+        let host = '', url = '';
+        if (tab && tab.url) { try { host = new URL(tab.url).hostname; url = String(tab.url).slice(0, 500); } catch { /* ignore */ } }
+        const pendingConfirms = [...__pendingConfirms.values()].map((c) => ({ id: c.id, op: c.op, summary: c.summary, host: c.host, at: c.at }));
+        sendResponse({
+          ok: true,
+          connected: Boolean(cfg.connected),
+          ws: __extWsReady,
+          wsLatencyMs: __wsLatencyMs,
+          paused: Boolean(cfg.paused),
+          account: cfg.account || 'A',
+          activeTarget: cfg.activeTarget || '',
+          instanceId: cfg.instanceId || '',
+          scopeHosts: cfg.scopeHosts || [],
+          burp: cfg.burp || { configured: false, up: false, count: 0 },
+          mcpPolicy: cfg.mcpPolicy || { mode: 'balanced', allowContent: false },
+          vault: cfg.vault || { A: null, B: null },
+          authPlan: cfg.authPlan || null,
+          cookieFindings: cfg.cookieFindings || [],
+          history: cfg.history || [],
+          sinks: cfg.sinks | 0,
+          endpoints: cfg.endpoints | 0,
+          autoSyncs: cfg.autoSyncs | 0,
+          tab: tab ? { id: tab.id, host, url, title: String(tab.title || '').slice(0, 120), slot: tab.incognito ? 'B' : 'A', inScope: isHostInScope(host, cfg), protected: isProtectedHost(host) } : null,
+          activity: __activity.slice(-60),
+          network: __netRing.slice(-50).reverse().map((e) => ({ ...e, respBody: undefined })),
+          console: __consoleRing.slice(-50).reverse(),
+          pendingConfirms,
         });
-      }
-      return { ok: true };
-    });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
   }
-
+  if (msg.type === 'oub-local-drive') {
+    (async () => { try { sendResponse(await localDrive(msg)); } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); } })();
+    return true;
+  }
+  if (msg.type === 'oub-activity') { sendResponse({ entries: __activity.slice(-60) }); return false; }
+  if (msg.type === 'oub-findings') {
+    (async () => { try { const cfg = await getCfg(); sendResponse((await getHub(cfg, '/api/findings/all')) || { ok: false, error: 'no hub' }); } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); } })();
+    return true;
+  }
+  if (msg.type === 'oub-ext-status') {
+    (async () => { try { const cfg = await getCfg(); sendResponse({ ok: true, paused: !!cfg.paused, ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: cfg.mcpPolicy || { mode: 'balanced', allowContent: false }, hubUrl: cfg.hubUrl || '', token: !!cfg.token, activeTarget: cfg.activeTarget || '', burp: cfg.burp || cfg.burpState || '' }); } catch (e) { sendResponse({ ok: false }); } })();
+    return true;
+  }
+  if (msg.type === 'oub-prompt') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        const text = String(msg.text || '').trim().slice(0, 2000);
+        if (!text) { sendResponse({ ok: false, error: 'empty' }); return; }
+        const m = text.match(/^(observe|snapshot|read|shot|screenshot|som|click|type|fill|goto|navigate|js|eval|text|hud|mail|vision|wait|sources|network|lineage|console|jwt|tabs)\b\s*([\s\S]*)$/i);
+        if (m) {
+          const opMap = { shot: 'screenshot', screenshot: 'screenshot', vision: 'screenshot', som: 'screenshot', goto: 'navigate', eval: 'js', tabs: 'tabs-list' };
+          const rawCmd = m[1].toLowerCase();
+          const op = opMap[rawCmd] || rawCmd;
+          const arg = String(m[2] || '').trim();
+          const p = { op };
+          if (rawCmd === 'som') p.annotate = true;
+          if (op === 'click' || op === 'text') p.id = arg;
+          else if (op === 'type' || op === 'fill') { const parts = arg.split(/\s+/); p.id = parts.shift() || ''; p.value = parts.join(' '); }
+          else if (op === 'navigate') p.url = arg;
+          else if (op === 'js') p.code = arg;
+          else if (op === 'wait') p.text = arg;
+          sendResponse(await localDrive(p));
+          return;
+        }
+        const r = await postHub(cfg, '/api/cmd', { line: text });
+        sendResponse(r || { ok: false, error: 'no hub' });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-tabs') {
+    (async () => {
+      try {
+        const all = await chrome.tabs.query({});
+        const tabs = all.filter((t) => t && t.url && /^https?:\/\//i.test(t.url)).map((t) => {
+          let host = '';
+          try { host = new URL(t.url).hostname; } catch { host = ''; }
+          return { id: t.id, title: String(t.title || '').slice(0, 140), url: String(t.url).slice(0, 500), host, active: !!t.active, protected: isProtectedHost(host) };
+        });
+        sendResponse({ ok: true, tabs });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-mail-tab') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        if (cfg.paused) { sendResponse({ ok: false, error: 'Paused (STOP is active); resume before reading mail' }); return; }
+        const tabId = Number(msg.tabId);
+        if (!tabId) { sendResponse({ ok: false, error: 'pick a tab first' }); return; }
+        let tab = null;
+        try { tab = await chrome.tabs.get(tabId); } catch { tab = null; }
+        if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) { sendResponse({ ok: false, error: 'that is not an http(s) tab' }); return; }
+        let host = '';
+        try { host = new URL(tab.url).hostname; } catch { host = ''; }
+        if (isProtectedHost(host)) { sendResponse({ ok: false, error: 'protected personal/platform host (' + host + ') -- mail read blocked by the Scope Guard' }); return; }
+        const r = await chrome.tabs.sendMessage(tabId, { type: 'oub-mail' }).catch(() => null);
+        sendResponse(r || { ok: false, error: 'could not reach the content script on that tab (reload the tab and retry)' });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-site-profile') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        const tab = await getActiveTab();
+        let host = '', url = '';
+        if (tab && tab.url) { try { host = new URL(tab.url).hostname; url = String(tab.url).slice(0, 500); } catch { /* ignore */ } }
+        let cookies = 0;
+        if (host) { try { const list = await chrome.cookies.getAll({ domain: host }); cookies = list.length; } catch { /* ignore */ } }
+        const recent = __activity.filter((e) => e && e.text && host && e.text.indexOf(host) !== -1).slice(-12);
+        sendResponse({
+          ok: true, host, url, cookies, recent,
+          inScope: isHostInScope(host, cfg),
+          protected: isProtectedHost(host),
+          activeTarget: cfg.activeTarget || '',
+        });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-live-hunts') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        const out = (r) => (r && typeof r === 'object') ? (r.output || r.text || r.result || r.error || '') : String(r || '');
+        const tasks = await postHub(cfg, '/api/cmd', { line: 'task-list' });
+        const targets = await postHub(cfg, '/api/cmd', { line: 'targets-active' });
+        sendResponse({ ok: true, tasks: out(tasks), targets: out(targets) });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-skills') {
+    (async () => {
+      try {
+        const res = await fetch(chrome.runtime.getURL('skills.json'));
+        const j = await res.json();
+        sendResponse({ ok: true, skills: Array.isArray(j) ? j : ((j && j.skills) || []) });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-event') {
+    (async () => {
+      const cfg = await getCfg();
+      if (cfg.paused || !cfg.token) return;
+      if (!isHostInScope(msg.host || '', cfg)) return;
+      const jarKey = jarKeyForTab(sender && sender.tab);
+      const acct = accountForJar(cfg, jarKey);
+      const r = await postHub(cfg, '/api/ext/event', {
+        id: cfg.extId,
+        account: acct,
+        kind: msg.kind,
+        host: msg.host || '',
+        payload: msg.payload || {},
+      });
+      if (r && r.ok) {
+        if (typeof r.paused === 'boolean' && r.paused) {
+          await chrome.storage.local.set({ paused: true });
+          return;
+        }
+        const patch = { lastHost: msg.host || cfg.lastHost };
+        if (msg.kind === 'sink' || msg.kind === 'cookie-sink' || msg.kind === 'cookie-reflect') patch.sinks = (cfg.sinks | 0) + 1;
+        if (msg.kind === 'endpoint') patch.endpoints = (cfg.endpoints | 0) + 1;
+        await chrome.storage.local.set(patch);
+      }
+    })();
+    return false;
+  }
+  if (msg.type === 'oub-auth-rotated') {
+    (async () => {
+      const cfg = await getCfg();
+      if (cfg.paused || !cfg.token || !cfg.activeTarget) return;
+      const tab = sender && sender.tab;
+      const jarKey = jarKeyForTab(tab);
+      const apiHost = String(msg.apiHost || msg.pageHost || '').trim().toLowerCase();
+      const val = String(msg.authorization || '').trim();
+      if (!apiHost || !val || val.length > 8192) return;
+      if (!isHostInScope(apiHost, cfg)) return;
+      const map = jarHostTokens[jarKey];
+      if (Object.keys(map).length < 25 || Object.hasOwn(map, apiHost)) map[apiHost] = val;
+      const acct = accountForJar(cfg, jarKey);
+      const slot = cfg.vault && cfg.vault[acct];
+      if (!slot || !slot.saved || !slot.host) return;
+      const pageHost = String(msg.pageHost || '').toLowerCase();
+      if (rootDomainOf(pageHost) !== rootDomainOf(slot.host) && rootDomainOf(apiHost) !== rootDomainOf(slot.host)) return;
+      const storeId = await storeIdForTab(tab);
+      scheduleAutoRefresh(jarKey, storeId, acct, slot.host, slot.origin);
+    })();
+    return false;
+  }
+  if (msg.type === 'oub-sync-session') {
+    (async () => {
+      const cfg = await getCfg();
+      if (!cfg.token) { sendResponse({ ok: false, error: 'Hub not paired yet (restart oub-terminal)' }); return; }
+      const tab = await getActiveTab();
+      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+        sendResponse({ ok: false, error: 'Open a target http(s) tab first' });
+        return;
+      }
+      const jarKey = jarKeyForTab(tab);
+      const storeId = await storeIdForTab(tab);
+      const acct = (typeof msg.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(msg.account.trim()))
+        ? msg.account.trim() : accountForJar(cfg, jarKey);
+      const u = new URL(tab.url);
+      if (!isHostInScope(u.hostname, cfg)) {
+        sendResponse({ ok: false, error: scopeGuardError(u.hostname, cfg) });
+        return;
+      }
+      const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
+      const cookieHeader = cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : '';
+      let authInfo = { authorization: '', extraHeaders: {}, hostTokens: {}, storage: { local: {}, session: {} } };
+      try {
+        authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }) || authInfo;
+      } catch { /* tab may not have content script */ }
+      const mergedHostTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
+      const st = authInfo.storage || { local: {}, session: {} };
+      const hasStorage = Object.keys(st.local || {}).length > 0 || Object.keys(st.session || {}).length > 0;
+      const bestAuth = authInfo.authorization || mergedHostTokens[u.hostname] || Object.values(mergedHostTokens)[0] || '';
+      if (!cookieHeader && !bestAuth && !Object.keys(authInfo.extraHeaders || {}).length && !hasStorage) {
+        sendResponse({ ok: false, error: `No cookies, Bearer token, or storage found on ${u.hostname}` });
+        return;
+      }
+      const r = await postHub(cfg, '/api/ext/session', {
+        id: cfg.extId,
+        account: acct,
+        host: u.hostname,
+        origin: u.origin,
+        label: typeof msg.label === 'string' ? msg.label : (cfg.authPlan ? (acct === 'B' ? cfg.authPlan.roleB : cfg.authPlan.roleA) : ''),
+        cookie: cookieHeader,
+        cookies: cookies.map((c) => ({
+          name: c.name, value: c.value, domain: c.domain, path: c.path,
+          secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: c.expirationDate,
+        })),
+        authorization: bestAuth,
+        extraHeaders: authInfo.extraHeaders || {},
+        hostTokens: mergedHostTokens,
+        storage: st,
+      });
+      if (r && r.ok) {
+        const patch = accountPatch(cfg, jarKey, acct);
+        await chrome.storage.local.set(patch);
+        const fp = await sha256Hex16(`${u.hostname}|${cookieHeader}|${bestAuth}|${Object.keys(mergedHostTokens).sort().join(',')}`);
+        autoLastFp.set(`${jarKey}:${acct}`, fp);
+        await sendHeartbeat();
+      }
+      sendResponse(r || { ok: false, error: 'Hub rejected session sync (check active target scope)' });
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-switch-account') {
+    (async () => {
+      const cfg = await getCfg();
+      if (!cfg.token) { sendResponse({ ok: false, error: 'Hub not paired yet' }); return; }
+      const acct = (typeof msg.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(msg.account.trim()))
+        ? msg.account.trim() : 'A';
+      const loaded = await postHub(cfg, '/api/ext/session/load', { account: acct });
+      if (!loaded || !loaded.ok) {
+        sendResponse(loaded || { ok: false, error: `Account ${acct} not saved yet` });
+        return;
+      }
+      const tab = await getActiveTab();
+      const jarKey = jarKeyForTab(tab);
+      const storeId = await storeIdForTab(tab);
+      const targetOrigin = loaded.origin || `https://${loaded.host}`;
+      if (tab && tab.url && /^https?:\/\//i.test(tab.url)) {
+        await clearHostCookies(tab.url, storeId);
+      }
+      await clearHostCookies(targetOrigin + '/', storeId);
+      const applied = await applySavedCookies(targetOrigin + '/', loaded.cookies || [], storeId);
+      let stApplied = 0;
+      if (tab && tab.id && tab.url && tab.url.includes(loaded.host)) {
+        try {
+          const sr = await chrome.tabs.sendMessage(tab.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } });
+          stApplied = (sr && sr.applied) || 0;
+        } catch { /* ignore */ }
+      }
+      const patch = accountPatch(cfg, jarKey, acct);
+      await chrome.storage.local.set(patch);
+      if (tab && tab.id) {
+        const sameHost = tab.url && tab.url.includes(loaded.host);
+        if (sameHost) await chrome.tabs.reload(tab.id);
+        else await chrome.tabs.update(tab.id, { url: targetOrigin + '/' });
+      }
+      await sendHeartbeat();
+      sendResponse({ ok: true, account: acct, host: loaded.host, applied, stApplied });
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-clear-session') {
+    (async () => {
+      const tab = await getActiveTab();
+      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+        sendResponse({ ok: false, error: 'Open a target http(s) tab first' });
+        return;
+      }
+      const cfg = await getCfg();
+      const jarKey = jarKeyForTab(tab);
+      const storeId = await storeIdForTab(tab);
+      const u = new URL(tab.url);
+      if (!isHostInScope(u.hostname, cfg)) {
+        sendResponse({ ok: false, error: scopeGuardError(u.hostname, cfg) });
+        return;
+      }
+      const removed = await clearHostCookies(tab.url, storeId);
+      jarHostTokens[jarKey] = {};
+      try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-clear-storage' }); } catch { /* ignore */ }
+      try {
+        await postHub(cfg, '/api/ext/session/logout', { id: cfg.extId, account: accountForJar(cfg, jarKey), host: u.hostname, removed });
+      } catch { /* ignore */ }
+      await chrome.tabs.reload(tab.id);
+      setTimeout(() => { snapshotPreLogin(cfg, tab.url, storeId).catch(() => {}); }, 2500);
+      sendResponse({ ok: true, host: u.hostname, removed });
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-capture-prelogin') {
+    (async () => {
+      const cfg = await getCfg();
+      if (!cfg.token) { sendResponse({ ok: false, error: 'Hub not paired yet' }); return; }
+      const tab = await getActiveTab();
+      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+        sendResponse({ ok: false, error: 'Open an in-scope login/target tab first' });
+        return;
+      }
+      const storeId = await storeIdForTab(tab);
+      const preHost = new URL(tab.url).hostname;
+      if (!isHostInScope(preHost, cfg)) {
+        sendResponse({ ok: false, error: scopeGuardError(preHost, cfg) });
+        return;
+      }
+      const r = await snapshotPreLogin(cfg, tab.url, storeId);
+      sendResponse(r || { ok: false, error: 'Pre-login snapshot failed' });
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-save-auth-plan') {
+    (async () => {
+      const cfg = await getCfg();
+      if (!cfg.token) { sendResponse({ ok: false, error: 'Hub not paired yet' }); return; }
+      const r = await postHub(cfg, '/api/ext/auth-plan', msg.plan || {});
+      if (r && r.ok) await sendHeartbeat();
+      sendResponse(r || { ok: false, error: 'Failed to save auth plan' });
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-restore-history') {
+    (async () => {
+      const cfg = await getCfg();
+      if (!cfg.token) { sendResponse({ ok: false, error: 'Hub not paired yet' }); return; }
+      const loaded = await postHub(cfg, '/api/ext/session/restore-history', { id: msg.id });
+      if (!loaded || !loaded.ok) { sendResponse(loaded || { ok: false, error: 'Restore failed' }); return; }
+      const tab = await getActiveTab();
+      const jarKey = jarKeyForTab(tab);
+      const storeId = await storeIdForTab(tab);
+      const targetOrigin = loaded.origin || `https://${loaded.host}`;
+      if (tab && tab.url && /^https?:\/\//i.test(tab.url)) await clearHostCookies(tab.url, storeId);
+      await clearHostCookies(targetOrigin + '/', storeId);
+      const applied = await applySavedCookies(targetOrigin + '/', loaded.cookies || [], storeId);
+      if (tab && tab.id && tab.url && tab.url.includes(loaded.host)) {
+        try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } }); } catch { /* ignore */ }
+      }
+      const patch = jarKey === 'incognito' ? { accountIncognito: loaded.account || 'B' } : { account: loaded.account || 'A' };
+      await chrome.storage.local.set(patch);
+      if (tab && tab.id) {
+        if (tab.url && tab.url.includes(loaded.host)) await chrome.tabs.reload(tab.id);
+        else await chrome.tabs.update(tab.id, { url: targetOrigin + '/' });
+      }
+      await sendHeartbeat();
+      sendResponse({ ok: true, account: loaded.account, host: loaded.host, applied });
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-fill-email-tab') {
+    (async () => {
+      const cfg = await getCfg();
+      const tab = await getActiveTab();
+      if (!tab || !tab.id || !tab.url || !/^https?:\/\//i.test(tab.url)) { sendResponse({ ok: false, error: 'Open an in-scope signup/login page first' }); return; }
+      const h = new URL(tab.url).hostname;
+      if (!isHostInScope(h, cfg)) { sendResponse({ ok: false, error: scopeGuardError(h, cfg) }); return; }
+      try {
+        const r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-fill-email', email: msg.email || '' });
+        sendResponse(r || { ok: false, error: 'No email input found' });
+      } catch {
+        sendResponse({ ok: false, error: 'Open an http(s) signup/login page first' });
+      }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-check-invalidation') {
+    (async () => {
+      const cfg = await getCfg();
+      if (!cfg.token) { sendResponse({ ok: false, error: 'Hub not paired yet' }); return; }
+      if (cfg.paused) { sendResponse({ ok: false, error: 'Extension is paused -- resume first' }); return; }
+      const tab = await getActiveTab();
+      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+        sendResponse({ ok: false, error: 'Open an in-scope target URL to test old token' });
+        return;
+      }
+      const h = new URL(tab.url).hostname;
+      if (!isHostInScope(h, cfg)) {
+        sendResponse({ ok: false, error: scopeGuardError(h, cfg) });
+        return;
+      }
+      const now = Date.now();
+      if (now - lastInvalidationAt < 10000) {
+        const wait = Math.ceil((10000 - (now - lastInvalidationAt)) / 1000);
+        sendResponse({ ok: false, error: `Rate guard: wait ${wait}s before next token test` });
+        return;
+      }
+      lastInvalidationAt = now;
+      const jarKey = jarKeyForTab(tab);
+      const r = await postHub(cfg, '/api/ext/session/check-invalidation', {
+        account: accountForJar(cfg, jarKey),
+        url: tab.url,
+      });
+      sendResponse(r || { ok: false, error: 'Invalidation check failed' });
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-export-auth') {
+    (async () => {
+      const cfg = await getCfg();
+      const tab = await getActiveTab();
+      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+        sendResponse({ ok: false, error: 'Open an http(s) target tab first' });
+        return;
+      }
+      const u = new URL(tab.url);
+      if (!isHostInScope(u.hostname, cfg)) {
+        sendResponse({ ok: false, error: scopeGuardError(u.hostname, cfg) });
+        return;
+      }
+      const jarKey = jarKeyForTab(tab);
+      const storeId = await storeIdForTab(tab);
+      const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
+      const cookieHeader = cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : '';
+      let authInfo = { authorization: '', extraHeaders: {}, hostTokens: {} };
+      try {
+        authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }) || authInfo;
+      } catch { /* ignore */ }
+      const mergedTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
+      const bestAuth = authInfo.authorization || mergedTokens[u.hostname] || Object.values(mergedTokens)[0] || '';
+      const hdrs = [];
+      if (cookieHeader) hdrs.push(['Cookie', cookieHeader]);
+      if (bestAuth) hdrs.push(['Authorization', bestAuth]);
+      for (const [k, v] of Object.entries(authInfo.extraHeaders || {})) {
+        if (k && v && k.toLowerCase() !== 'cookie' && k.toLowerCase() !== 'authorization') hdrs.push([k, String(v)]);
+      }
+      if (!hdrs.length) {
+        sendResponse({ ok: false, error: `No cookies or auth headers on ${u.hostname}` });
+        return;
+      }
+      const fmt = msg.format === 'curl' ? 'curl' : 'headers';
+      const text = fmt === 'curl'
+        ? `curl -sk ${shSingleQuote(tab.url)} ${hdrs.map(([k, v]) => `-H ${shSingleQuote(`${k}: ${v}`)}`).join(' ')}`
+        : hdrs.map(([k, v]) => `${k}: ${v}`).join('\n');
+      sendResponse({ ok: true, format: fmt, count: hdrs.length, cookieCount: cookies.length, text });
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-inspect-jwt') {
+    (async () => {
+      const cfg = await getCfg();
+      const tab = await getActiveTab();
+      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+        sendResponse({ ok: true, jwts: [], host: '', blocked: false });
+        return;
+      }
+      const u = new URL(tab.url);
+      if (!isHostInScope(u.hostname, cfg)) {
+        sendResponse({ ok: true, jwts: [], host: u.hostname, blocked: true });
+        return;
+      }
+      const jarKey = jarKeyForTab(tab);
+      const storeId = await storeIdForTab(tab);
+      const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
+      let authInfo = { authorization: '', hostTokens: {}, storage: { local: {}, session: {} } };
+      try {
+        authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }) || authInfo;
+      } catch { /* ignore */ }
+      const jwts = [];
+      const seen = new Set();
+      const pushJwt = (raw, src) => {
+        const info = inspectJwtToken(raw, src);
+        if (!info) return;
+        const k = `${info.alg}:${info.claims.sub || ''}:${info.claims.exp || ''}:${src}`;
+        if (seen.has(k)) return;
+        seen.add(k);
+        jwts.push(info);
+      };
+      if (authInfo.authorization) pushJwt(authInfo.authorization, 'Authorization');
+      const merged = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
+      for (const [h, tok] of Object.entries(merged)) pushJwt(tok, `Bearer@${h}`);
+      for (const c of cookies) pushJwt(c.value, `cookie:${c.name}`);
+      for (const [k, v] of Object.entries((authInfo.storage && authInfo.storage.local) || {})) pushJwt(v, `localStorage:${k}`);
+      for (const [k, v] of Object.entries((authInfo.storage && authInfo.storage.session) || {})) pushJwt(v, `sessionStorage:${k}`);
+      sendResponse({ ok: true, host: u.hostname, jwts: jwts.slice(0, 8) });
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-live-cookies') {
+    (async () => {
+      const cfg = await getCfg();
+      const tab = await getActiveTab();
+      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+        sendResponse({ ok: true, host: '', origin: '', cookies: [], blocked: false });
+        return;
+      }
+      const u = new URL(tab.url);
+      if (!isHostInScope(u.hostname, cfg)) {
+        sendResponse({ ok: true, host: u.hostname, origin: u.origin, cookies: [], blocked: true });
+        return;
+      }
+      const storeId = await storeIdForTab(tab);
+      const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
+      sendResponse({
+        ok: true,
+        host: u.hostname,
+        origin: u.origin,
+        cookies: cookies.slice(0, 40).map((c) => ({
+          name: c.name, value: c.value, domain: c.domain, path: c.path || '/',
+          httpOnly: Boolean(c.httpOnly), secure: Boolean(c.secure),
+          sameSite: c.sameSite || 'unspecified', expirationDate: c.expirationDate || null,
+        })),
+      });
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-cookie-set') {
+    (async () => {
+      const cfg = await getCfg();
+      const tab = await getActiveTab();
+      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+        sendResponse({ ok: false, error: 'Open an http(s) target tab first' });
+        return;
+      }
+      const u = new URL(tab.url);
+      if (!isHostInScope(u.hostname, cfg)) {
+        sendResponse({ ok: false, error: scopeGuardError(u.hostname, cfg) });
+        return;
+      }
+      const c = msg.cookie || {};
+      const name = String(c.name || '').trim();
+      const value = String(c.value ?? '');
+      if (!name || /[\r\n\x00;\s=]/.test(name) || name.length > 128) {
+        sendResponse({ ok: false, error: 'Invalid cookie name' });
+        return;
+      }
+      if (/[\r\n\x00]/.test(value) || value.length > 4096) {
+        sendResponse({ ok: false, error: 'Cookie value exceeds 4KB or contains control chars' });
+        return;
+      }
+      const hostDomain = String(c.domain || '').trim();
+      const effDomain = hostDomain ? hostDomain.replace(/^\.+/, '') : u.hostname;
+      if (!isHostInScope(effDomain, cfg)) {
+        sendResponse({ ok: false, error: `Scope Guard: cookie domain (${effDomain}) is outside target scope` });
+        return;
+      }
+      const storeId = await storeIdForTab(tab);
+      const secure = Boolean(c.secure);
+      const details = {
+        url: `${secure || u.protocol === 'https:' ? 'https' : 'http'}://${effDomain}${c.path || '/'}`,
+        name,
+        value,
+        path: String(c.path || '/'),
+        secure,
+        httpOnly: Boolean(c.httpOnly),
+        storeId,
+      };
+      if (hostDomain && !name.startsWith('__Host-')) details.domain = hostDomain;
+      if (c.sameSite && ['no_restriction', 'lax', 'strict', 'unspecified'].includes(c.sameSite)) details.sameSite = c.sameSite;
+      if (typeof c.expirationDate === 'number' && c.expirationDate > 0) details.expirationDate = c.expirationDate;
+      try {
+        const res = await chrome.cookies.set(details);
+        if (!res) { sendResponse({ ok: false, error: 'Browser rejected cookie (check Secure/Domain/__Host- rules)' }); return; }
+        sendResponse({ ok: true, name: res.name, domain: res.domain });
+      } catch (e) {
+        sendResponse({ ok: false, error: String((e && e.message) || e) });
+      }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-cookie-delete') {
+    (async () => {
+      const cfg = await getCfg();
+      const tab = await getActiveTab();
+      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+        sendResponse({ ok: false, error: 'Open an http(s) target tab first' });
+        return;
+      }
+      const u = new URL(tab.url);
+      if (!isHostInScope(u.hostname, cfg)) {
+        sendResponse({ ok: false, error: scopeGuardError(u.hostname, cfg) });
+        return;
+      }
+      const storeId = await storeIdForTab(tab);
+      const name = String(msg.name || '').trim();
+      const dom = String(msg.domain || u.hostname).replace(/^\.+/, '');
+      if (!isHostInScope(dom, cfg)) {
+        sendResponse({ ok: false, error: `Scope Guard: cookie domain (${dom}) is outside target scope` });
+        return;
+      }
+      const p = String(msg.path || '/');
+      if (!name) { sendResponse({ ok: false, error: 'Cookie name required' }); return; }
+      const url = `${msg.secure ? 'https' : u.protocol.replace(':', '')}://${dom}${p}`;
+      try {
+        await chrome.cookies.remove({ url, name, storeId });
+        sendResponse({ ok: true, name });
+      } catch (e) {
+        sendResponse({ ok: false, error: String((e && e.message) || e) });
+      }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-heartbeat-now') {
+    sendHeartbeat().then(async () => {
+      const cfg = await getCfg();
+      const tab = await getActiveTab();
+      updateActionBadge(cfg, Boolean(tab && tab.incognito));
+      sendResponse({ ok: true });
+    });
+    return true;
+  }
   return false;
 });
