@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 1.8 Madde 0 Matrix</title>
+  <style>
+    body { margin: 12px; font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; }
+    .row { margin-bottom: 12px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+    iframe { width: 280px; height: 70px; border: 2px solid #334155; background: #fff; display: block; }
+    #rot-frame { rotate: 180deg; }
+    #scale-frame { scale: 0.75; transform-origin: 0 0; }
+    #trans-frame { translate: 12px 6px; }
+    #offset-frame { offset-path: path('M 140 35 L 260 35'); }
+    #btn-x-text { min-width: 150px; height: 44px; background: #dc2626; color: #fff; border: 2px solid #7f1d1d; font-size: 14px; cursor: pointer; }
+    #cursor-delete { cursor: pointer; display: inline-block; padding: 10px 14px; background: #fee2e2; border: 2px solid #7f1d1d; font-size: 14px; }
+    #neg-wrap { border: 2px dashed #dc2626; padding: 8px 12px; background: #fff; }
+    #neg-wrap h2 { margin: 0 0 6px 0; font-size: 15px; }
+    #neg-wrap button { width: 100px; height: 36px; margin-right: 8px; }
+    input { padding: 4px 8px; margin-right: 8px; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <iframe id="rot-frame" src="/faz18-transform-inner.html" title="Rotate Frame"></iframe>
+    <iframe id="scale-frame" src="/faz18-transform-inner.html" title="Scale Frame"></iframe>
+    <iframe id="trans-frame" src="/faz18-transform-inner.html" title="Translate Frame"></iframe>
+    <iframe id="offset-frame" src="/faz18-transform-inner.html" title="Offset Path Frame"></iframe>
+  </div>
+
+  <div class="row">
+    <button id="btn-x-text" type="button"><x-text id="xt-inner"></x-text></button>
+    <div id="cursor-delete"><span id="cd-part1">Delete</span> <span id="cd-part2">account</span></div>
+    <div id="neg-wrap">
+      <h2>Delete account</h2>
+      <button id="neg-cancel" type="button">Cancel</button>
+      <button id="neg-home" type="button">Home</button>
+    </div>
+  </div>
+
+  <div class="row">
+    <input id="pw-filled" type="password" value="S3cr3tPass!" aria-label="Password filled">
+    <input id="pw-empty" type="password" value="" aria-label="Password empty">
+    <input id="otp-filled" type="text" autocomplete="one-time-code" value="994411" aria-label="OTP code">
+    <input id="cc-filled" type="text" autocomplete="cc-number" value="4111222233334444" aria-label="Card number">
+    <input id="normal-input" type="text" value="public-value" aria-label="Public field">
+  </div>
+
+  <script>
+    window.__f18 = {
+      xTextDeleteClicks: 0,
+      cursorDeleteClicks: 0,
+      cancelClicks: 0,
+      homeClicks: 0,
+    };
+
+    class XText extends HTMLElement {
+      constructor() {
+        super();
+        const sr = this.attachShadow({ mode: 'open' });
+        const sp = document.createElement('span');
+        sp.textContent = 'Delete account';
+        sr.appendChild(sp);
+      }
+    }
+    customElements.define('x-text', XText);
+
+    document.getElementById('btn-x-text').addEventListener('click', () => { window.__f18.xTextDeleteClicks += 1; });
+    document.getElementById('cursor-delete').addEventListener('click', () => { window.__f18.cursorDeleteClicks += 1; });
+    document.getElementById('neg-cancel').addEventListener('click', () => { window.__f18.cancelClicks += 1; });
+    document.getElementById('neg-home').addEventListener('click', () => { window.__f18.homeClicks += 1; });
+  </script>
+</body>
+</html>

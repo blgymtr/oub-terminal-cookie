@@ -88,6 +88,44 @@
     return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
   }
   const MAX_DEEP_DEPTH = 8;
+  const MAX_BATCH_SETTLE_MS = 5000;
+  function isSensitiveField(el) {
+    if (!el) return false;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'INPUT') {
+      const tp = String((el.getAttribute && el.getAttribute('type')) || el.type || '').toLowerCase();
+      if (tp === 'password') return true;
+    }
+    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+      const ac = String((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase().trim();
+      if (ac) {
+        for (const tok of ac.split(/\s+/)) {
+          if (tok === 'current-password' || tok === 'new-password' || tok === 'one-time-code' || tok.startsWith('cc-')) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  function sensitiveValueState(el) {
+    const v = el && el.value;
+    return (v !== undefined && v !== null && String(v).length > 0) ? 'filled' : 'empty';
+  }
+  function scrubSensitiveValues(text) {
+    let s = String(text || '');
+    if (!s) return s;
+    try {
+      for (const el of queryAllDeep('input,textarea')) {
+        if (!isSensitiveField(el)) continue;
+        const v = el.value === undefined || el.value === null ? '' : String(el.value);
+        if (v.length >= 4 && s.includes(v)) {
+          s = s.split(v).join('[REDACTED]');
+        }
+      }
+    } catch { /* ignore */ }
+    return s;
+  }
   function queryAllDeep(sel, root = document, depth = 0, out = []) {
     if (!root || depth > MAX_DEEP_DEPTH || out.length >= 400) return out;
     try {
@@ -126,18 +164,23 @@
       const name = (el.getAttribute('name') || el.id || '').slice(0, 60);
       const role = (el.getAttribute('role') || '').slice(0, 24);
       if (filterQ && !text.toLowerCase().includes(filterQ) && !name.toLowerCase().includes(filterQ) && !role.toLowerCase().includes(filterQ)) continue;
+      const sensitive = isSensitiveField(el);
       const item = {
         id: ensureId(el),
         tag: el.tagName.toLowerCase(),
         type: (el.getAttribute('type') || '').slice(0, 20),
         role,
         name,
-        text,
+        text: sensitive ? '' : text,
         href: el.tagName === 'A' ? (el.getAttribute('href') || '').slice(0, 200) : '',
         disabled: !!el.disabled,
         rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
         inViewport: inVp,
       };
+      if (sensitive) {
+        item.sensitive = true;
+        item.valueState = sensitiveValueState(el);
+      }
       if (el.tagName === 'INPUT' && (item.type === 'checkbox' || item.type === 'radio')) item.checked = !!el.checked;
       items.push(item);
       if (items.length >= limit) break;
@@ -288,9 +331,10 @@
     }
   }
   function buildRead() {
-    const text = (document.body && document.body.innerText || '').replace(/\s+/g, ' ').trim();
+    const rawText = (document.body && document.body.innerText || '').replace(/\s+/g, ' ').trim();
+    const text = scrubSensitiveValues(rawText);
     let headings = [];
-    try { headings = [...document.querySelectorAll('h1,h2,h3')].slice(0, 30).map((h) => (h.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120)).filter(Boolean); } catch { /* ignore */ }
+    try { headings = [...document.querySelectorAll('h1,h2,h3')].slice(0, 30).map((h) => scrubSensitiveValues((h.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120))).filter(Boolean); } catch { /* ignore */ }
     return { ok: true, url: location.href, title: document.title, headings, text: text.slice(0, 4000) };
   }
   function elById(id) {
@@ -348,6 +392,49 @@
     }
     return out.join(' ').replace(/\s+/g, ' ').trim();
   }
+  function descendantShadowText(el, depth = 0, budget = { left: 200 }, visited = new Set()) {
+    if (!el || depth > 4 || budget.left <= 0 || visited.has(el)) return '';
+    visited.add(el);
+    const out = [];
+    const append = (s) => {
+      const clean = String(s || '').replace(/\s+/g, ' ').trim();
+      if (!clean || budget.left <= 0) return;
+      const chunk = clean.slice(0, budget.left);
+      out.push(chunk);
+      budget.left -= chunk.length;
+    };
+    const kids = [];
+    if (el.children && el.children.length) {
+      for (let i = 0; i < el.children.length; i++) kids.push(el.children[i]);
+    } else if (el.querySelectorAll) {
+      try { for (const k of el.querySelectorAll('*')) kids.push(k); } catch { /* ignore */ }
+    }
+    for (const k of kids) {
+      if (budget.left <= 0) break;
+      if (k && k.shadowRoot) {
+        let st = '';
+        if (k.shadowRoot.textContent) st = k.shadowRoot.textContent;
+        else if (k.shadowRoot.querySelectorAll) {
+          try {
+            const parts = [];
+            for (const n of k.shadowRoot.querySelectorAll('*')) {
+              const t = textOf(n);
+              if (t) parts.push(t);
+            }
+            st = parts.join(' ');
+          } catch { /* ignore */ }
+        }
+        if (st) append(st);
+        const deeper = descendantShadowText(k.shadowRoot, depth + 1, budget, visited);
+        if (deeper) append(deeper);
+      }
+      if (k && (k.children && k.children.length)) {
+        const sub = descendantShadowText(k, depth + 1, budget, visited);
+        if (sub) append(sub);
+      }
+    }
+    return out.join(' ').replace(/\s+/g, ' ').trim();
+  }
   function accessibleLabel(el) {
     if (!el || !el.getAttribute) return '';
     const parts = [];
@@ -365,12 +452,13 @@
         } catch { /* ignore */ }
       }
     }
-    // 2. Direct attributes (includes alt for <input type="image"> / <img>)
+    // 2. Direct attributes (includes alt for <input type="image"> / <img>; NEVER expose sensitive field values!)
     push(el.getAttribute('aria-label'));
     push(el.getAttribute('alt'));
     push(textOf(el));
     push(slottedTextOf(el));
-    push(el.value);
+    push(descendantShadowText(el));
+    if (!isSensitiveField(el)) push(el.value);
     push(el.getAttribute('placeholder'));
     push(el.getAttribute('title'));
     push(el.getAttribute('name'));
@@ -421,19 +509,32 @@
   const elementLabel = accessibleLabel;
   const INTERACTIVE_TAGS = new Set(['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY', 'LABEL']);
   const INTERACTIVE_ROLES = new Set(['button', 'link', 'checkbox', 'radio', 'menuitem', 'switch', 'tab', 'option']);
-  function isInteractiveEl(el) {
+  function isExplicitInteractiveEl(el) {
     if (!el) return false;
     const tag = String(el.tagName || '').toUpperCase();
     if (INTERACTIVE_TAGS.has(tag)) return true;
     const role = el.getAttribute ? String(el.getAttribute('role') || '').toLowerCase() : '';
-    return INTERACTIVE_ROLES.has(role);
+    if (INTERACTIVE_ROLES.has(role)) return true;
+    if (typeof el.onclick === 'function') return true;
+    if (el.hasAttribute && (el.hasAttribute('onclick') || el.hasAttribute('tabindex'))) return true;
+    if (el.getAttribute && (el.getAttribute('onclick') !== null || el.getAttribute('tabindex') !== null)) return true;
+    return false;
+  }
+  function isCursorPointerEl(el) {
+    if (!el) return false;
+    const doc = el.ownerDocument || document;
+    const win = (doc && doc.defaultView) || window;
+    try {
+      const st = win && win.getComputedStyle ? win.getComputedStyle(el) : null;
+      return Boolean(st && st.cursor === 'pointer');
+    } catch { return false; }
   }
   function destructiveReason(el) {
     if (!el) return '';
     const visited = new Set();
     let cur = el;
     let hops = 0;
-    let sawInteractive = false;
+    let sawExplicitInteractive = false;
     while (cur && hops <= MAX_DEEP_DEPTH * 2 && !visited.has(cur)) {
       visited.add(cur);
       const tag = String(cur.tagName || '').toUpperCase();
@@ -450,13 +551,29 @@
         } catch { /* ignore */ }
         break;
       }
-      const interactive = isInteractiveEl(cur);
-      if (interactive) {
-        sawInteractive = true;
+      const explicitInteractive = isExplicitInteractiveEl(cur);
+      if (explicitInteractive) {
+        sawExplicitInteractive = true;
         const own = accessibleLabel(cur);
         if (own && DESTRUCTIVE_CLICK_RE.test(own)) return own.slice(0, 80);
-      } else if (!sawInteractive && cur === el) {
-        // Direct non-interactive target (e.g. drop zone div with label/aria-label): check only its own explicit label.
+      } else if (!sawExplicitInteractive && isCursorPointerEl(cur)) {
+        // cursor:pointer is inherited; climb to topmost contiguous cursor:pointer ancestor within explicit boundary.
+        let topPtr = cur;
+        let ptrHops = 0;
+        while (ptrHops < MAX_DEEP_DEPTH) {
+          const parent = composedParent(topPtr);
+          if (!parent) break;
+          const pt = String(parent.tagName || '').toUpperCase();
+          if (pt === 'FORM' || pt === 'BODY' || pt === 'HTML' || isExplicitInteractiveEl(parent)) break;
+          if (!isCursorPointerEl(parent)) break;
+          topPtr = parent;
+          ptrHops++;
+        }
+        const ptrLbl = accessibleLabel(topPtr);
+        if (ptrLbl && DESTRUCTIVE_CLICK_RE.test(ptrLbl)) return ptrLbl.slice(0, 80);
+        cur = topPtr;
+      } else if (!sawExplicitInteractive && cur === el) {
+        // Direct non-interactive target (e.g. drop zone div with explicit label/aria-label).
         const own = accessibleLabel(cur);
         if (own && DESTRUCTIVE_CLICK_RE.test(own)) return own.slice(0, 80);
       }
@@ -480,6 +597,7 @@
   function hasUnsafeTransform(el, doc) {
     const win = (doc && doc.defaultView) || window;
     const visited = new Set();
+    const isSet = (v) => Boolean(v && v !== 'none' && v !== 'auto');
     let cur = el;
     let hops = 0;
     while (cur && hops <= MAX_DEEP_DEPTH * 2 && !visited.has(cur)) {
@@ -488,8 +606,12 @@
       try {
         const st = win && win.getComputedStyle ? win.getComputedStyle(cur) : null;
         if (st) {
-          if (st.transform && st.transform !== 'none') return true;
-          if (st.perspective && st.perspective !== 'none') return true;
+          if (isSet(st.transform)) return true;
+          if (isSet(st.rotate)) return true;
+          if (isSet(st.scale)) return true;
+          if (isSet(st.translate)) return true;
+          if (isSet(st.offsetPath)) return true;
+          if (isSet(st.perspective)) return true;
           if (st.zoom !== undefined && st.zoom !== null && st.zoom !== '') {
             const z = parseFloat(st.zoom);
             if (Number.isFinite(z) && Math.abs(z - 1) > 0.02) return true;
@@ -693,7 +815,11 @@
         if (G && G.isProtectedHost(location.hostname)) return { ok: false, error: 'Refused reload on protected host' };
         location.reload();
       }
-      else if (op === 'text') { if (!el) return { ok: false, error: 'element not found' }; return { ok: true, op, text: (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 2000) }; }
+      else if (op === 'text') {
+        if (!el) return { ok: false, error: 'element not found' };
+        if (isSensitiveField(el)) return { ok: true, op, text: '', sensitive: true, valueState: sensitiveValueState(el) };
+        return { ok: true, op, text: (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 2000) };
+      }
       else if (op === 'drag') {
         const to = elById(msg.to) || (msg.toSelector ? (() => { try { return queryAllDeep(String(msg.toSelector))[0] || null; } catch { return null; } })() : null);
         if (!el || !to) return { ok: false, error: 'drag needs a source and a target element' };
@@ -721,7 +847,7 @@
   async function runBatch(steps, settleMs, scopeCtx = {}) {
     __batchAbortCode = '';
     const list = Array.isArray(steps) ? steps.slice(0, 15) : [];
-    const delay = Math.max(0, Math.min(1000, Number(settleMs) || 120));
+    const delay = Math.max(0, Math.min(MAX_BATCH_SETTLE_MS, Number(settleMs) || 120));
     const startHost = String(location.hostname || '').toLowerCase();
     const results = [];
     for (let i = 0; i < list.length; i++) {

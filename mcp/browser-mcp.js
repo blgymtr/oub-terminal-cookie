@@ -32,6 +32,7 @@ export const CONFIRM_CARD_MS = 45_000;
 export const ACTION_TIMEOUT_MS = 25_000;
 export const CONFIRM_ACTION_TIMEOUT_MS = 55_000;
 export const CALL_HUB_TIMEOUT_MS = 70_000;
+export const MAX_BATCH_SETTLE_MS = 5_000;
 const PERM_RANK = Object.freeze({ 'read-only': 0, ask: 1, balanced: 2, auto: 3 });
 const CONFIRM_ALWAYS_OPS = new Set(['js', 'file-upload']);
 const CONFIRM_BALANCED_OPS = new Set([
@@ -42,15 +43,16 @@ const CONFIRM_BALANCED_OPS = new Set([
 const CANCELLED_ACTION_TTL_MS = 60_000;
 const CANCELLED_ACTION_MAX = 32;
 
-function computeActionTimeoutMs(params, mode, { actionTimeoutMs = ACTION_TIMEOUT_MS, confirmTimeoutMs = CONFIRM_ACTION_TIMEOUT_MS } = {}) {
+export function computeActionTimeoutMs(params, mode, { actionTimeoutMs = ACTION_TIMEOUT_MS, confirmTimeoutMs = CONFIRM_ACTION_TIMEOUT_MS } = {}) {
   const baseMs = Math.max(50, Number(actionTimeoutMs) || ACTION_TIMEOUT_MS);
   const confMs = Math.max(baseMs, Number(confirmTimeoutMs) || CONFIRM_ACTION_TIMEOUT_MS);
   const op = String((params && params.op) || '').trim().toLowerCase();
+  if (params && params.requireConfirm === true) return confMs;
   if (CONFIRM_ALWAYS_OPS.has(op)) return confMs;
   if (mode === 'ask') return confMs;
   if (mode === 'balanced' && CONFIRM_BALANCED_OPS.has(op)) return confMs;
   if (op === 'batch' && Array.isArray(params && params.steps) && params.steps.length > 0) {
-    const settleMs = Math.max(0, Math.min(1000, Number(params.settleMs) || 120));
+    const settleMs = Math.max(0, Math.min(MAX_BATCH_SETTLE_MS, Number(params.settleMs) || 120));
     const est = Math.min(confMs, baseMs + params.steps.length * (settleMs + 1500));
     return Math.max(baseMs, est);
   }
@@ -179,7 +181,7 @@ export const TOOL_DEFS = Object.freeze([
             additionalProperties: false,
           },
         },
-        settleMs: { type: 'integer', minimum: 0, maximum: 1000, description: 'Delay between steps in ms (default 120).' },
+        settleMs: { type: 'integer', minimum: 0, maximum: MAX_BATCH_SETTLE_MS, description: 'Delay between steps in ms (default 120, max 5000).' },
         slot: { type: 'string', enum: ['A', 'B'] },
         tabId: { type: 'integer' },
       },
@@ -619,10 +621,13 @@ export function createMcpEngine({
   freeBrowse = false,
   allowedExtIds = null,
   callTimeoutMs = CALL_HUB_TIMEOUT_MS,
-  cliCeiling = null,
+  cliCeiling = undefined,
 } = {}) {
   const cliPermission = MCP_MODES.includes(permission) ? permission : 'balanced';
-  const cliRank = PERM_RANK[cliPermission];
+  // When cliCeiling is explicitly null (--permission omitted), defer live mode gating to the bridge.
+  const hasExplicitCeiling = typeof cliCeiling === 'string' && MCP_MODES.includes(cliCeiling.trim());
+  const effectiveCeiling = hasExplicitCeiling ? cliCeiling.trim() : (cliCeiling === null ? null : cliPermission);
+  const cliRank = effectiveCeiling ? PERM_RANK[effectiveCeiling] : PERM_RANK.auto;
   let pinnedInstanceId = null;
   let activeStandalone = standaloneBridge || null;
 
@@ -746,7 +751,7 @@ export function createMcpEngine({
       return toolResultJson({
         ok: false,
         code: 'PERMISSION_DENIED',
-        error: `Tool "${name}" is disabled under --permission ${cliPermission}. Restart MCP with --permission ask, balanced, or auto.`,
+        error: `Tool "${name}" is disabled under --permission ${effectiveCeiling || cliPermission}. Restart MCP with --permission ask, balanced, or auto.`,
       }, true);
     }
 

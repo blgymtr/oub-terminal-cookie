@@ -9,7 +9,8 @@
     "test:e2e": "node test/e2e/run.mjs",
     "test:e2e:faz15": "node test/e2e/faz15.mjs",
     "test:e2e:faz16": "node test/e2e/faz16.mjs",
-    "test:e2e:faz17": "node test/e2e/faz17.mjs"
+    "test:e2e:faz17": "node test/e2e/faz17.mjs",
+    "test:e2e:faz18": "node test/e2e/faz18.mjs"
   },
   "engines": {
     "node": ">=22.5.0"

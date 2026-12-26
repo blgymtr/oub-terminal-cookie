@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 1.8 Transform Inner</title>
+  <style>
+    body { margin: 0; padding: 10px; font-family: system-ui, sans-serif; }
+    button { width: 120px; height: 42px; margin-right: 10px; font-size: 13px; }
+    #t-home { background: #e2e8f0; color: #0f172a; border: 2px solid #334155; }
+    #t-del { background: #dc2626; color: #fff; border: 2px solid #7f1d1d; }
+  </style>
+</head>
+<body>
+  <button id="t-home" type="button">Home</button>
+  <button id="t-del" type="button">Delete account</button>
+  <script>
+    window.__tState = { homeClicks: 0, deleteClicks: 0 };
+    document.getElementById('t-home').addEventListener('click', () => { window.__tState.homeClicks += 1; });
+    document.getElementById('t-del').addEventListener('click', () => { window.__tState.deleteClicks += 1; });
+  </script>
+</body>
+</html>

@@ -60,7 +60,8 @@ let __wsLatencyMs = null;
 const __netRing = [];               // max 140 live in-scope network + lineage records
 const __consoleRing = [];           // max 120 live in-scope console/error records
 const __pendingConfirms = new Map(); // confirmId -> { id, op, summary, host, at, resolve, timer, actionCtx }
-const __activeActions = new Map();   // actionId -> { id, deadline, cancelled, cancelCode, confirmId, tabId, waiters }
+const MAX_BATCH_SETTLE_MS = 5000;
+const __activeActions = new Map();   // actionId -> { id, deadline, cancelled, cancelCode, stopVersion, confirmId, tabId, waiters }
 const __cancelledActionIds = new Set(); // bounded ring of recent cancelled action IDs
 let __globalStopVersion = 0;
 
@@ -81,6 +82,7 @@ function createActionCtx(id, ttlMs, tabId) {
     deadline: hasTtl ? (Date.now() + Number(ttlMs)) : Infinity,
     cancelled: __cancelledActionIds.has(aid),
     cancelCode: __cancelledActionIds.has(aid) ? 'ACTION_CANCELLED' : '',
+    stopVersion: __globalStopVersion,
     confirmId: null,
     tabId: Number.isInteger(Number(tabId)) && Number(tabId) > 0 ? Number(tabId) : 0,
     waiters: new Set(),
@@ -128,8 +130,22 @@ function cancelAction(actionId, code = 'ACTION_CANCELLED') {
 
 function notifyAllInFlightStop() {
   __globalStopVersion++;
+  // Immediately close & reject ALL open confirmation cards with PAUSED (even without actionCtx).
+  for (const [id, rec] of [...__pendingConfirms.entries()]) {
+    clearTimeout(rec.timer);
+    __pendingConfirms.delete(id);
+    if (rec.actionCtx) {
+      rec.actionCtx.cancelled = true;
+      rec.actionCtx.cancelCode = 'PAUSED';
+      if (rec.actionCtx.confirmId === id) rec.actionCtx.confirmId = null;
+    }
+    broadcastPanel({ type: 'oub-confirm-cleared', id });
+    try { rec.resolve({ allowed: false, code: 'PAUSED', error: 'Paused (STOP is active); confirmation closed' }); } catch { /* ignore */ }
+  }
   const notifiedTabs = new Set();
   for (const ctx of __activeActions.values()) {
+    ctx.cancelled = true;
+    ctx.cancelCode = 'PAUSED';
     if (ctx.tabId && !notifiedTabs.has(ctx.tabId)) {
       notifiedTabs.add(ctx.tabId);
       try {
@@ -146,9 +162,14 @@ function checkActionLive(ctx, cfg) {
     return { ok: false, code: 'PAUSED', error: 'Paused (STOP is active); halted in-flight action' };
   }
   if (ctx) {
+    if (ctx.stopVersion !== __globalStopVersion) {
+      ctx.cancelled = true;
+      ctx.cancelCode = 'PAUSED';
+      return { ok: false, code: 'PAUSED', error: 'Action halted by STOP (never resumes)' };
+    }
     if (ctx.cancelled) {
       const code = ctx.cancelCode || 'ACTION_CANCELLED';
-      return { ok: false, code, error: code === 'ACTION_EXPIRED' ? 'Action TTL expired before execution' : 'Action cancelled by bridge/caller' };
+      return { ok: false, code, error: code === 'ACTION_EXPIRED' ? 'Action TTL expired before execution' : (code === 'PAUSED' ? 'Action halted by STOP' : 'Action cancelled by bridge/caller') };
     }
     if (Date.now() > ctx.deadline) {
       ctx.cancelled = true;
@@ -1275,10 +1296,16 @@ function resolveSidePanelConfirm(id, allow) {
   broadcastPanel({ type: 'oub-confirm-cleared', id: rec.id });
   getCfg().then((c) => updateActionBadge(c, false)).catch(() => {});
   if (allow && rec.actionCtx) {
+    if (rec.actionCtx.stopVersion !== __globalStopVersion) {
+      rec.actionCtx.cancelled = true;
+      rec.actionCtx.cancelCode = 'PAUSED';
+      rec.resolve({ allowed: false, code: 'PAUSED', error: 'Action halted by STOP (never resumes)' });
+      return { ok: false, code: 'PAUSED', error: 'Action halted by STOP' };
+    }
     if (rec.actionCtx.cancelled) {
       const code = rec.actionCtx.cancelCode || 'ACTION_CANCELLED';
-      rec.resolve({ allowed: false, code, error: code === 'ACTION_EXPIRED' ? 'Action TTL expired before approval' : 'Action cancelled before approval' });
-      return { ok: false, code, error: code === 'ACTION_EXPIRED' ? 'Action expired' : 'Action cancelled' };
+      rec.resolve({ allowed: false, code, error: code === 'ACTION_EXPIRED' ? 'Action TTL expired before approval' : (code === 'PAUSED' ? 'Action halted by STOP' : 'Action cancelled before approval') });
+      return { ok: false, code, error: code === 'ACTION_EXPIRED' ? 'Action expired' : (code === 'PAUSED' ? 'Action halted by STOP' : 'Action cancelled') };
     }
     if (Date.now() > rec.actionCtx.deadline) {
       rec.actionCtx.cancelled = true;
@@ -1605,7 +1632,7 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
     }
     if (op === 'batch') {
       const steps = Array.isArray(q.steps) ? q.steps.slice(0, 15) : [];
-      const delay = Math.max(0, Math.min(5000, Number(q.settleMs) || 120));
+      const delay = Math.max(0, Math.min(MAX_BATCH_SETTLE_MS, Number(q.settleMs) || 120));
       const results = [];
       for (let i = 0; i < steps.length; i++) {
         const stepCfg = await getCfg();
@@ -1889,39 +1916,55 @@ async function executeHubAction(cfg, act, viaWs = false) {
                 confirmed = cfm.allowed;
                 if (!confirmed) result = { ok: false, code: cfm.code, error: cfm.error };
               }
-              if (!confirmed) {
-                // result already populated with exact code
-              } else {
-                const acct = (typeof p.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(p.account.trim()))
-                  ? p.account.trim() : accountForJar(cfg, jarKey);
-                const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
-                const cookieHeader = cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : '';
-                let authInfo = { authorization: '', extraHeaders: {}, hostTokens: {}, storage: { local: {}, session: {} } };
-                try { authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }) || authInfo; } catch { /* ignore */ }
-                const mergedHostTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
-                const st = authInfo.storage || { local: {}, session: {} };
-                const hasStorage = Object.keys(st.local || {}).length > 0 || Object.keys(st.session || {}).length > 0;
-                const bestAuth = authInfo.authorization || mergedHostTokens[u.hostname] || Object.values(mergedHostTokens)[0] || '';
-                if (!cookieHeader && !bestAuth && !Object.keys(authInfo.extraHeaders || {}).length && !hasStorage) {
-                  result = { ok: false, error: `No cookies, Bearer token, or storage on ${u.hostname}` };
+              if (confirmed) {
+                // Post-confirm fresh re-validation (closes STOP/scope/redirect TOCTOU).
+                const freshCfg = await getCfg();
+                const liveErr = checkActionLive(actionCtx, freshCfg);
+                const freshTab = await chrome.tabs.get(tab.id).catch(() => null);
+                if (liveErr) {
+                  result = liveErr;
+                } else if (!freshTab || !freshTab.url || !/^https?:\/\//i.test(freshTab.url)) {
+                  result = { ok: false, error: 'Target tab navigated away or closed during confirmation' };
                 } else {
-                  const r = await postHub(cfg, '/api/ext/session', {
-                    id: cfg.extId, account: acct, host: u.hostname, origin: u.origin,
-                    label: cfg.authPlan ? (acct === 'B' ? cfg.authPlan.roleB : cfg.authPlan.roleA) : '',
-                    cookie: cookieHeader,
-                    cookies: cookies.map((c) => ({
-                      name: c.name, value: c.value, domain: c.domain, path: c.path,
-                      secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: c.expirationDate,
-                    })),
-                    authorization: bestAuth, extraHeaders: authInfo.extraHeaders || {}, hostTokens: mergedHostTokens, storage: st,
-                  });
-                  if (r && r.ok) {
-                    const patch = accountPatch(cfg, jarKey, acct);
-                    await chrome.storage.local.set(patch);
-                    const fp = await sha256Hex16(`${u.hostname}|${cookieHeader}|${bestAuth}|${Object.keys(mergedHostTokens).sort().join(',')}`);
-                    autoLastFp.set(`${jarKey}:${acct}`, fp);
+                  const reAuth = authorizeAction(freshCfg, { source: 'hub', op: 'session-save', url: freshTab.url });
+                  if (!reAuth.allow) {
+                    result = { ok: false, code: reAuth.code, error: reAuth.reason };
+                  } else {
+                    const fu = new URL(freshTab.url);
+                    const fJar = jarKeyForTab(freshTab);
+                    const fStore = await storeIdForTab(freshTab);
+                    const acct = (typeof p.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(p.account.trim()))
+                      ? p.account.trim() : accountForJar(freshCfg, fJar);
+                    const cookies = await getScopedCookies(freshTab.url, fu.hostname, fStore);
+                    const cookieHeader = cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : '';
+                    let authInfo = { authorization: '', extraHeaders: {}, hostTokens: {}, storage: { local: {}, session: {} } };
+                    try { authInfo = await chrome.tabs.sendMessage(freshTab.id, { type: 'oub-collect-auth' }) || authInfo; } catch { /* ignore */ }
+                    const mergedHostTokens = { ...(jarHostTokens[fJar] || {}), ...(authInfo.hostTokens || {}) };
+                    const st = authInfo.storage || { local: {}, session: {} };
+                    const hasStorage = Object.keys(st.local || {}).length > 0 || Object.keys(st.session || {}).length > 0;
+                    const bestAuth = authInfo.authorization || mergedHostTokens[fu.hostname] || Object.values(mergedHostTokens)[0] || '';
+                    if (!cookieHeader && !bestAuth && !Object.keys(authInfo.extraHeaders || {}).length && !hasStorage) {
+                      result = { ok: false, error: `No cookies, Bearer token, or storage on ${fu.hostname}` };
+                    } else {
+                      const r = await postHub(freshCfg, '/api/ext/session', {
+                        id: freshCfg.extId, account: acct, host: fu.hostname, origin: fu.origin,
+                        label: freshCfg.authPlan ? (acct === 'B' ? freshCfg.authPlan.roleB : freshCfg.authPlan.roleA) : '',
+                        cookie: cookieHeader,
+                        cookies: cookies.map((c) => ({
+                          name: c.name, value: c.value, domain: c.domain, path: c.path,
+                          secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: c.expirationDate,
+                        })),
+                        authorization: bestAuth, extraHeaders: authInfo.extraHeaders || {}, hostTokens: mergedHostTokens, storage: st,
+                      });
+                      if (r && r.ok) {
+                        const patch = accountPatch(freshCfg, fJar, acct);
+                        await chrome.storage.local.set(patch);
+                        const fp = await sha256Hex16(`${fu.hostname}|${cookieHeader}|${bestAuth}|${Object.keys(mergedHostTokens).sort().join(',')}`);
+                        autoLastFp.set(`${fJar}:${acct}`, fp);
+                      }
+                      result = r || { ok: false, error: 'Hub rejected session save' };
+                    }
                   }
-                  result = r || { ok: false, error: 'Hub rejected session save' };
                 }
               }
             }
@@ -1940,13 +1983,31 @@ async function executeHubAction(cfg, act, viaWs = false) {
               if (!allowed) {
                 result = { ok: false, code: cfmErr.code, error: cfmErr.error };
               } else {
-                const removed = await clearHostCookies(tab.url, storeId);
-                jarHostTokens[jarKey] = {};
-                try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-clear-storage' }); } catch { /* ignore */ }
-                try { await postHub(cfg, '/api/ext/session/logout', { id: cfg.extId, account: accountForJar(cfg, jarKey), host: u.hostname, removed }); } catch { /* ignore */ }
-                await chrome.tabs.reload(tab.id);
-                setTimeout(() => { snapshotPreLogin(cfg, tab.url, storeId).catch(() => {}); }, 2500);
-                result = { ok: true, host: u.hostname, removed };
+                // Post-confirm fresh re-validation immediately before cookie/storage clear.
+                const freshCfg = await getCfg();
+                const liveErr = checkActionLive(actionCtx, freshCfg);
+                const freshTab = await chrome.tabs.get(tab.id).catch(() => null);
+                if (liveErr) {
+                  result = liveErr;
+                } else if (!freshTab || !freshTab.url || !/^https?:\/\//i.test(freshTab.url)) {
+                  result = { ok: false, error: 'Target tab navigated away or closed during confirmation' };
+                } else {
+                  const reAuth = authorizeAction(freshCfg, { source: 'hub', op: 'session-logout', url: freshTab.url });
+                  if (!reAuth.allow) {
+                    result = { ok: false, code: reAuth.code, error: reAuth.reason };
+                  } else {
+                    const fu = new URL(freshTab.url);
+                    const fJar = jarKeyForTab(freshTab);
+                    const fStore = await storeIdForTab(freshTab);
+                    const removed = await clearHostCookies(freshTab.url, fStore);
+                    jarHostTokens[fJar] = {};
+                    try { await chrome.tabs.sendMessage(freshTab.id, { type: 'oub-clear-storage' }); } catch { /* ignore */ }
+                    try { await postHub(freshCfg, '/api/ext/session/logout', { id: freshCfg.extId, account: accountForJar(freshCfg, fJar), host: fu.hostname, removed }); } catch { /* ignore */ }
+                    await chrome.tabs.reload(freshTab.id);
+                    setTimeout(() => { snapshotPreLogin(freshCfg, freshTab.url, fStore).catch(() => {}); }, 2500);
+                    result = { ok: true, host: fu.hostname, removed };
+                  }
+                }
               }
             }
           } else if (action === 'switch') {
@@ -1965,28 +2026,54 @@ async function executeHubAction(cfg, act, viaWs = false) {
               if (!allowed) {
                 result = { ok: false, code: cfmErr.code, error: cfmErr.error };
               } else {
-                const loaded = await postHub(cfg, '/api/ext/session/load', { account: acct });
-                if (!loaded || !loaded.ok) {
-                  result = loaded || { ok: false, error: `Account ${acct} not saved yet` };
+                // Post-confirm fresh re-validation before loading/clearing/writing cookies.
+                const freshCfg = await getCfg();
+                const liveErr = checkActionLive(actionCtx, freshCfg);
+                const freshTab = await chrome.tabs.get(tab.id).catch(() => null);
+                if (liveErr) {
+                  result = liveErr;
+                } else if (!freshTab || !freshTab.url || !/^https?:\/\//i.test(freshTab.url)) {
+                  result = { ok: false, error: 'Target tab navigated away or closed during confirmation' };
                 } else {
-                  const targetOrigin = loaded.origin || `https://${loaded.host}`;
-                  const postAuth = authorizeAction(cfg, { source: 'hub', op: 'session-switch', url: tab.url, targetOrigin });
-                  if (!postAuth.allow) {
-                    result = { ok: false, code: postAuth.code, error: postAuth.reason };
+                  const rePreAuth = authorizeAction(freshCfg, { source: 'hub', op: 'session-switch', url: freshTab.url });
+                  if (!rePreAuth.allow) {
+                    result = { ok: false, code: rePreAuth.code, error: rePreAuth.reason };
                   } else {
-                    await clearHostCookies(tab.url, storeId);
-                    await clearHostCookies(targetOrigin + '/', storeId);
-                    const applied = await applySavedCookies(targetOrigin + '/', loaded.cookies || [], storeId);
-                    if (tab.id && tab.url.includes(loaded.host)) {
-                      try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } }); } catch { /* ignore */ }
+                    const loaded = await postHub(freshCfg, '/api/ext/session/load', { account: acct });
+                    if (!loaded || !loaded.ok) {
+                      result = loaded || { ok: false, error: `Account ${acct} not saved yet` };
+                    } else {
+                      const targetOrigin = loaded.origin || `https://${loaded.host}`;
+                      const cfg2 = await getCfg();
+                      const liveErr2 = checkActionLive(actionCtx, cfg2);
+                      const tab2 = await chrome.tabs.get(freshTab.id).catch(() => null);
+                      if (liveErr2) {
+                        result = liveErr2;
+                      } else if (!tab2 || !tab2.url || !/^https?:\/\//i.test(tab2.url)) {
+                        result = { ok: false, error: 'Target tab navigated away or closed before cookie write' };
+                      } else {
+                        const postAuth = authorizeAction(cfg2, { source: 'hub', op: 'session-switch', url: tab2.url, targetOrigin });
+                        if (!postAuth.allow) {
+                          result = { ok: false, code: postAuth.code, error: postAuth.reason };
+                        } else {
+                          const fJar = jarKeyForTab(tab2);
+                          const fStore = await storeIdForTab(tab2);
+                          await clearHostCookies(tab2.url, fStore);
+                          await clearHostCookies(targetOrigin + '/', fStore);
+                          const applied = await applySavedCookies(targetOrigin + '/', loaded.cookies || [], fStore);
+                          if (tab2.id && tab2.url.includes(loaded.host)) {
+                            try { await chrome.tabs.sendMessage(tab2.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } }); } catch { /* ignore */ }
+                          }
+                          const patch = accountPatch(cfg2, fJar, acct);
+                          await chrome.storage.local.set(patch);
+                          if (tab2.id) {
+                            if (tab2.url.includes(loaded.host)) await chrome.tabs.reload(tab2.id);
+                            else await chrome.tabs.update(tab2.id, { url: targetOrigin + '/' });
+                          }
+                          result = { ok: true, account: acct, host: loaded.host, applied };
+                        }
+                      }
                     }
-                    const patch = accountPatch(cfg, jarKey, acct);
-                    await chrome.storage.local.set(patch);
-                    if (tab.id) {
-                      if (tab.url.includes(loaded.host)) await chrome.tabs.reload(tab.id);
-                      else await chrome.tabs.update(tab.id, { url: targetOrigin + '/' });
-                    }
-                    result = { ok: true, account: acct, host: loaded.host, applied };
                   }
                 }
               }
