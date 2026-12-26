@@ -98,7 +98,16 @@ function isProtectedHost(host) {
   return false;
 }
 
+// Loopback hosts are NEVER driven by remote prompts (prevents self-driving local OUB Hub).
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
+function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\.+/, '');
+  return !h || LOOPBACK_HOSTS.has(h);
+}
+
 // Fail-closed scope guard protecting both researcher (personal sites) and target (out-of-scope hosts).
+// When cfg.freeBrowse is explicitly enabled by the operator, any non-loopback http(s) host is allowed for driving,
+// while PROTECTED_HOSTS still blocks cookie capture/export into tokens.json.
 function isHostInScope(host, cfg) {
   const h = String(host || '').trim().toLowerCase().replace(/^\.+/, '');
   if (!h || isProtectedHost(h)) return false;
@@ -113,6 +122,13 @@ function isHostInScope(host, cfg) {
       return true;
     }
   }
+  return false;
+}
+
+function isDriveAllowed(host, cfg, op = '') {
+  if (isHostInScope(host, cfg)) return true;
+  if (cfg && cfg.freeBrowse === true && !isLoopbackHost(host)) return true;
+  if (isReadablePlatformHost(host) && READ_ONLY_PLATFORM_OPS.has(op)) return true;
   return false;
 }
 
@@ -259,6 +275,7 @@ async function sendHeartbeat() {
         lastHost: host,
         activeTarget: nextTarget,
         scopeHosts: Array.isArray(r.scopeHosts) ? r.scopeHosts : [],
+        freeBrowse: Boolean(r.freeBrowse),
         vault: r.vault && typeof r.vault === 'object' ? r.vault : { A: null, B: null },
         authPlan: r.authPlan && typeof r.authPlan === 'object' ? r.authPlan : null,
         dbTargets: Array.isArray(r.dbTargets) ? r.dbTargets : [],
@@ -564,6 +581,7 @@ async function applyHubStatePayload(cfg, r, host, isIncognito) {
     lastHost: host || cfg.lastHost || '',
     activeTarget: nextTarget,
     scopeHosts: Array.isArray(r.scopeHosts) ? r.scopeHosts : (cfg.scopeHosts || []),
+    freeBrowse: typeof r.freeBrowse === 'boolean' ? r.freeBrowse : Boolean(cfg.freeBrowse),
     vault: r.vault && typeof r.vault === 'object' ? r.vault : (cfg.vault || { A: null, B: null }),
     authPlan: r.authPlan && typeof r.authPlan === 'object' ? r.authPlan : (cfg.authPlan || null),
     dbTargets: Array.isArray(r.dbTargets) ? r.dbTargets : (cfg.dbTargets || []),
@@ -957,7 +975,7 @@ async function runDriveOp(cfg, p, sourceLabel) {
     if (!navUrl || (navUrl.protocol !== 'http:' && navUrl.protocol !== 'https:')) {
       return { ok: false, error: 'tab-new requires an absolute http(s) url' };
     }
-    if (!isHostInScope(navUrl.hostname, cfg) && !isReadablePlatformHost(navUrl.hostname)) return { ok: false, error: scopeGuardError(navUrl.hostname, cfg) };
+    if (!isDriveAllowed(navUrl.hostname, cfg, 'tab-new')) return { ok: false, error: scopeGuardError(navUrl.hostname, cfg) };
     if (q.requireConfirm) {
       const ok = await requestSidePanelConfirm('tab-new', `Open tab ${navUrl.href}`, navUrl.hostname);
       if (!ok) return { ok: false, error: 'Operator denied or timed out tab-new confirmation' };
@@ -978,7 +996,7 @@ async function runDriveOp(cfg, p, sourceLabel) {
     const t = await chrome.tabs.get(tid).catch(() => null);
     if (!t || !t.url || !/^https?:\/\//i.test(t.url)) return { ok: false, error: 'tab not found or non-http(s)' };
     const h = new URL(t.url).hostname;
-    if (!isHostInScope(h, cfg) && !isReadablePlatformHost(h)) return { ok: false, error: scopeGuardError(h, cfg) };
+    if (!isDriveAllowed(h, cfg, 'tab-select')) return { ok: false, error: scopeGuardError(h, cfg) };
     await chrome.tabs.update(tid, { active: true });
     if (t.windowId) await chrome.windows.update(t.windowId, { focused: true }).catch(() => {});
     return { ok: true, op, tabId: tid, url: t.url, host: h, slot: t.incognito ? 'B' : 'A' };
@@ -989,7 +1007,7 @@ async function runDriveOp(cfg, p, sourceLabel) {
     const t = await chrome.tabs.get(tid).catch(() => null);
     if (!t || !t.url || !/^https?:\/\//i.test(t.url)) return { ok: false, error: 'tab not found' };
     const h = new URL(t.url).hostname;
-    if (!isHostInScope(h, cfg)) return { ok: false, error: scopeGuardError(h, cfg) };
+    if (!isDriveAllowed(h, cfg, 'tab-close')) return { ok: false, error: scopeGuardError(h, cfg) };
     if (q.requireConfirm) {
       const ok = await requestSidePanelConfirm('tab-close', `Close tab #${tid} (${h})`, h);
       if (!ok) return { ok: false, error: 'Operator denied or timed out tab-close confirmation' };
@@ -1008,7 +1026,7 @@ async function runDriveOp(cfg, p, sourceLabel) {
     if (!navUrl || (navUrl.protocol !== 'http:' && navUrl.protocol !== 'https:')) {
       return { ok: false, error: 'navigate requires an absolute http(s) url' };
     }
-    if (!navUrl.hostname || (!isHostInScope(navUrl.hostname, cfg) && !isReadablePlatformHost(navUrl.hostname))) {
+    if (!navUrl.hostname || !isDriveAllowed(navUrl.hostname, cfg, 'navigate')) {
       return { ok: false, error: navUrl.hostname ? scopeGuardError(navUrl.hostname, cfg) : 'navigate needs a valid url' };
     }
     if (q.requireConfirm) {
@@ -1022,7 +1040,7 @@ async function runDriveOp(cfg, p, sourceLabel) {
   }
 
   const readOnlyPlatform = isReadablePlatformHost(u.hostname);
-  if (!isHostInScope(u.hostname, cfg) && !(readOnlyPlatform && READ_ONLY_PLATFORM_OPS.has(op))) {
+  if (!isDriveAllowed(u.hostname, cfg, op)) {
     return { ok: false, error: readOnlyPlatform ? `Scope Guard: ${op} is blocked on bounty platform host (${u.hostname}); read-only observe/read/screenshot/navigate only` : scopeGuardError(u.hostname, cfg) };
   }
 
@@ -1160,6 +1178,15 @@ async function runDriveOp(cfg, p, sourceLabel) {
       await chrome.windows.update(tab.windowId, { width, height });
       return { ok: true, op, width, height, windowId: tab.windowId };
     }
+    if (op === 'pdf') {
+      const r = await cdpSend(tab.id, 'Page.printToPDF', {
+        landscape: Boolean(q.landscape),
+        printBackground: q.printBackground !== false,
+        preferCSSPageSize: true,
+      });
+      if (!r || !r.data) return { ok: false, error: 'Page.printToPDF returned no data' };
+      return { ok: true, op, url: tab.url, title: tab.title || '', dataBase64: r.data, bytes: Math.floor((r.data.length * 3) / 4) };
+    }
     if (op === 'hud') return await chrome.tabs.sendMessage(tab.id, { type: 'oub-hud', show: q.show !== false, text: q.text || 'active', ms: q.ms });
     if (op === 'mail') return await chrome.tabs.sendMessage(tab.id, { type: 'oub-mail' });
     return await chrome.tabs.sendMessage(tab.id, {
@@ -1222,6 +1249,7 @@ function activityText(op, p) {
   if (op === 'file-upload') return 'upload ' + (Array.isArray(q.files) ? q.files.length : 0) + ' file(s)';
   if (op === 'dialog') return 'dialog ' + (q.accept === false ? 'dismiss' : 'accept');
   if (op === 'resize') return 'resize ' + (q.width || '') + 'x' + (q.height || '');
+  if (op === 'pdf') return 'save pdf';
   return op;
 }
 

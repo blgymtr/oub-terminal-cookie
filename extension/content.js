@@ -87,6 +87,25 @@
     try { s = getComputedStyle(el); } catch { return true; }
     return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
   }
+  function queryAllDeep(sel, root = document, depth = 0, out = []) {
+    if (!root || depth > 4 || out.length >= 400) return out;
+    try {
+      for (const n of root.querySelectorAll(sel)) {
+        out.push(n);
+        if (out.length >= 400) return out;
+      }
+    } catch { /* ignore invalid selector */ }
+    try {
+      for (const el of root.querySelectorAll('*')) {
+        if (out.length >= 400) return out;
+        if (el.shadowRoot) queryAllDeep(sel, el.shadowRoot, depth + 1, out);
+        if (el.tagName === 'IFRAME') {
+          try { if (el.contentDocument) queryAllDeep(sel, el.contentDocument, depth + 1, out); } catch { /* cross-origin iframe */ }
+        }
+      }
+    } catch { /* ignore */ }
+    return out;
+  }
   function buildSnapshot(opts) {
     const o = opts && typeof opts === 'object' ? opts : {};
     const limit = Math.max(1, Math.min(250, Number(o.limit) || 140));
@@ -96,7 +115,7 @@
     const vh = window.innerHeight || 800;
     const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="switch"],[role="combobox"],[onclick],[contenteditable="true"]';
     let els = [];
-    try { els = [...document.querySelectorAll(sel)].filter(isVisible); } catch { els = []; }
+    try { els = queryAllDeep(sel).filter(isVisible); } catch { els = []; }
     const items = [];
     for (const el of els) {
       const r = el.getBoundingClientRect();
@@ -161,7 +180,7 @@
     if (!q) return null;
     const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[contenteditable="true"]';
     let els = [];
-    try { els = [...document.querySelectorAll(sel)].filter(isVisible); } catch { els = []; }
+    try { els = queryAllDeep(sel).filter(isVisible); } catch { els = []; }
     let partial = null;
     for (const el of els) {
       const lbl = elementLabel(el).toLowerCase();
@@ -259,7 +278,11 @@
   }
   function elById(id) {
     if (!id) return null;
-    try { const q = document.querySelector(`[data-oub-id="${String(id).replace(/["\\]/g, '')}"]`); if (q) return q; } catch { /* ignore */ }
+    try {
+      const safe = String(id).replace(/["\\]/g, '');
+      const hit = queryAllDeep(`[data-oub-id="${safe}"]`)[0];
+      if (hit) return hit;
+    } catch { /* ignore */ }
     return document.getElementById(String(id));
   }
   function setInputValue(node, val) {
@@ -279,7 +302,7 @@
     const op = String(msg.op || '').toLowerCase();
     showHud(op + (msg.id ? ' ' + msg.id : (msg.label ? ' "' + String(msg.label).slice(0, 20) + '"' : '')));
     let el = null;
-    if (msg.selector) { try { el = document.querySelector(String(msg.selector)); } catch { el = null; } }
+    if (msg.selector) { try { el = queryAllDeep(String(msg.selector))[0] || null; } catch { el = null; } }
     if (!el && msg.id) el = elById(msg.id);
     if (!el && msg.label) el = findElementByLabel(msg.label);
     try {

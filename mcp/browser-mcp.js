@@ -48,6 +48,7 @@ export const TOOL_DEFS = Object.freeze([
           description: 'Authorized scope hosts/domains (e.g. ["sonic.com.au", "*.sonichealth.net"]). Used by set-scope and standalone switch.',
         },
         scopeFile: { type: 'string', description: 'Optional local path to a scope.txt file whose host lines will be loaded for set-scope.' },
+        freeBrowse: { type: 'boolean', description: 'When action=set-scope, allow unrestricted browsing across all public http(s) sites (like Playwright MCP; loopback 127.0.0.1 and personal cookie capture remain protected).' },
         clearOverride: { type: 'boolean', description: 'When action=set-scope, clear any temporary override and revert to OUB Hub activeTarget.' },
       },
       additionalProperties: false,
@@ -235,6 +236,22 @@ export const TOOL_DEFS = Object.freeze([
       properties: {
         width: { type: 'integer', minimum: 320, maximum: 3840 },
         height: { type: 'integer', minimum: 240, maximum: 2160 },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_pdf',
+    side: 'read',
+    description: 'Render the active tab to PDF via CDP Page.printToPDF (Playwright browser_pdf_save parity). Pass savePath to write the PDF directly to disk.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        savePath: { type: 'string', description: 'Optional local file path to save the generated PDF (e.g. evidence/page.pdf).' },
+        landscape: { type: 'boolean' },
+        printBackground: { type: 'boolean' },
         slot: { type: 'string', enum: ['A', 'B'] },
         tabId: { type: 'integer' },
       },
@@ -465,11 +482,13 @@ export function createMcpEngine({
   standaloneBridge = null,
   autoStandalone = false,
   standalonePort = 7788,
+  freeBrowse = false,
 } = {}) {
   const cliPermission = MCP_MODES.includes(permission) ? permission : 'auto';
   const cliRank = PERM_RANK[cliPermission];
   let pinnedInstanceId = null;
   let activeStandalone = standaloneBridge || null;
+  let freeBrowseApplied = false;
 
   function resolveConn() {
     if (activeStandalone) return activeStandalone.conn();
@@ -484,8 +503,9 @@ export function createMcpEngine({
   async function ensureFallbackStandalone() {
     if (!autoStandalone || activeStandalone) return Boolean(activeStandalone);
     try {
-      activeStandalone = await startStandaloneBridge({ port: standalonePort, scopeHosts: [], mode: cliPermission });
+      activeStandalone = await startStandaloneBridge({ port: standalonePort, scopeHosts: [], mode: cliPermission, freeBrowse: Boolean(freeBrowse) });
       pinnedInstanceId = activeStandalone.instanceId;
+      freeBrowseApplied = Boolean(freeBrowse);
       process.stderr.write(`[oub-browser-mcp] hub offline; auto-started standalone bridge on 127.0.0.1:${activeStandalone.port}\n`);
       return true;
     } catch {
@@ -563,9 +583,13 @@ export function createMcpEngine({
     }
 
     if (name === 'browser_status') {
+      if (freeBrowse && !freeBrowseApplied) {
+        freeBrowseApplied = true;
+        await callHub({ op: 'target', action: 'set-scope', freeBrowse: true });
+      }
       const r = await callHub({ op: 'status' });
       if (r && r.ok && typeof r.instanceId === 'string') pinnedInstanceId = r.instanceId;
-      return toolResultJson({ ...r, mode: activeStandalone ? 'standalone' : 'hub', cliPermission, cliAllowContent: Boolean(allowContent) }, !r || !r.ok);
+      return toolResultJson({ ...r, mode: activeStandalone ? 'standalone' : 'hub', cliPermission, cliAllowContent: Boolean(allowContent), cliFreeBrowse: Boolean(freeBrowse) }, !r || !r.ok);
     }
 
     if (name === 'browser_target') {
@@ -580,6 +604,7 @@ export function createMcpEngine({
         action,
         target: typeof args.target === 'string' ? args.target.trim() : '',
         scopeHosts: mergedHosts,
+        freeBrowse: typeof args.freeBrowse === 'boolean' ? args.freeBrowse : undefined,
         clearOverride: Boolean(args.clearOverride),
       });
       return toolResultJson({ ...r, mode: activeStandalone ? 'standalone' : 'hub' }, !r || !r.ok);
@@ -706,6 +731,33 @@ export function createMcpEngine({
       return toolResultJson(r, !r || !r.ok);
     }
 
+    if (name === 'browser_pdf') {
+      const r = await callHub({
+        op: 'drive',
+        params: {
+          op: 'pdf',
+          landscape: Boolean(args.landscape),
+          printBackground: args.printBackground !== false,
+          slot: args.slot,
+          tabId: args.tabId,
+        },
+      });
+      if (!r || !r.ok) return toolResultJson(r || { ok: false, error: 'pdf failed' }, true);
+      const savePath = typeof args.savePath === 'string' ? args.savePath.trim() : '';
+      if (savePath && typeof r.dataBase64 === 'string') {
+        try {
+          const abs = path.resolve(savePath);
+          fs.mkdirSync(path.dirname(abs), { recursive: true });
+          const buf = Buffer.from(r.dataBase64, 'base64');
+          fs.writeFileSync(abs, buf);
+          return toolResultJson({ ok: true, op: 'pdf', saved: abs, bytes: buf.length, url: r.url, title: r.title }, false);
+        } catch (e) {
+          return toolResultJson({ ok: false, error: `failed writing PDF: ${redactText(String((e && e.message) || e))}` }, true);
+        }
+      }
+      return toolResultJson({ ok: true, op: 'pdf', url: r.url, title: r.title, bytes: r.bytes || 0, hint: 'Pass savePath to write the PDF binary to disk.' }, false);
+    }
+
     if (name === 'browser_tabs') {
       const map = { list: 'tabs-list', new: 'tab-new', select: 'tab-select', close: 'tab-close' };
       const op = map[String(args.action || 'list')];
@@ -810,7 +862,7 @@ export function createMcpEngine({
 }
 
 // Standalone local bridge (for Cortex / oub-terminal-cookie users running without the full OUB Hub).
-export async function startStandaloneBridge({ port = 7788, scopeHosts = [], target = 'standalone', mode = 'balanced' } = {}) {
+export async function startStandaloneBridge({ port = 7788, scopeHosts = [], target = 'standalone', mode = 'balanced', freeBrowse = false } = {}) {
   const token = crypto.randomBytes(24).toString('base64url');
   const instanceId = `standalone-${crypto.randomBytes(6).toString('hex')}`;
   const extBridge = new ExtBridge();
@@ -818,6 +870,7 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], targ
   let activeTarget = String(target || 'standalone').trim().slice(0, 80) || 'standalone';
   let hosts = normalizeScopeHosts(scopeHosts);
   let paused = false;
+  let unrestricted = Boolean(freeBrowse);
 
   const pushState = () => {
     extBridge.broadcastWs({
@@ -826,6 +879,7 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], targ
       instanceId,
       activeTarget,
       scopeHosts: hosts,
+      freeBrowse: unrestricted,
       mcpPolicy: extBridge.getMcpPolicy(),
       paused,
     });
@@ -852,7 +906,7 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], targ
         if (!e) { answer(400, { ok: false, error: 'bad id' }); return; }
         answer(200, {
           ok: true, instanceId, paused: paused || e.paused, activeTarget,
-          scopeHosts: hosts, vault: { A: null, B: null }, authPlan: null,
+          scopeHosts: hosts, freeBrowse: unrestricted, vault: { A: null, B: null }, authPlan: null,
           dbTargets: [], history: [], cookieFindings: [],
           burp: { configured: false, up: false, count: 0 },
           mcpPolicy: extBridge.getMcpPolicy(),
@@ -872,34 +926,36 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], targ
       if (u.pathname === '/api/mcp/browser') {
         const op = String(body.op || 'status');
         if (op === 'status') {
-          answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, browserLock: false, paused, mcpPolicy: extBridge.getMcpPolicy(), extensions: extBridge.list(), burp: { configured: false, up: false, count: 0 }, vault: { A: null, B: null } });
+          answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, browserLock: false, paused, mcpPolicy: extBridge.getMcpPolicy(), extensions: extBridge.list(), burp: { configured: false, up: false, count: 0 }, vault: { A: null, B: null } });
           return;
         }
         if (op === 'target') {
           const action = String(body.action || 'list').toLowerCase();
           if (action === 'list') {
-            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, paused, targets: [activeTarget], override: null });
+            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused, targets: [activeTarget], override: null });
             return;
           }
           if (action === 'pause' || action === 'resume') {
             paused = action === 'pause';
             extBridge.setPaused('all', paused);
             pushState();
-            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, paused });
+            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused });
             return;
           }
           if (action === 'switch' || action === 'set-scope') {
             if (body.clearOverride) {
               hosts = [];
               activeTarget = 'standalone';
+              unrestricted = false;
               pushState();
-              answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, paused, cleared: true });
+              answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused, cleared: true });
               return;
             }
             const nextTarget = typeof body.target === 'string' && body.target.trim() ? body.target.trim().slice(0, 80) : activeTarget;
             const nextHosts = normalizeScopeHosts(body.scopeHosts);
-            if (!nextHosts.length && action === 'set-scope') {
-              answer(400, { ok: false, code: 'EMPTY_SCOPE', error: 'provide at least one valid domain in scopeHosts or scopeFile' });
+            if (typeof body.freeBrowse === 'boolean') unrestricted = body.freeBrowse;
+            if (!nextHosts.length && !unrestricted && action === 'set-scope') {
+              answer(400, { ok: false, code: 'EMPTY_SCOPE', error: 'provide scopeHosts/scopeFile or set freeBrowse=true' });
               return;
             }
             activeTarget = nextTarget;
@@ -907,7 +963,7 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], targ
             paused = false;
             extBridge.setPaused('all', false);
             pushState();
-            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, paused });
+            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused });
             return;
           }
           answer(400, { ok: false, error: `unknown target action: ${action}` });
@@ -946,7 +1002,7 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], targ
         if (!ent) { clearTimeout(t); ws.close(1008, 'bad id'); return; }
         clearTimeout(t); authed = true; extId = ent.id;
         extBridge.attachSocket(extId, ws);
-        ws.sendJSON({ t: 'ext-hello', ok: true, instanceId, activeTarget, scopeHosts: hosts, mcpPolicy: extBridge.getMcpPolicy(), paused });
+        ws.sendJSON({ t: 'ext-hello', ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, mcpPolicy: extBridge.getMcpPolicy(), paused });
         return;
       }
       if (msg.t === 'ext-action-result') { extBridge.completeAction(msg.id, msg.result); return; }
@@ -1060,7 +1116,7 @@ function attachStdio(engine) {
 }
 
 function parseCliArgs(argv) {
-  const out = { permission: 'auto', allowContent: false, hubUrl: '', runDir: '', standalone: false, autoStandalone: false, port: 7788, scope: [], printConfig: '' };
+  const out = { permission: 'auto', allowContent: false, hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, port: 7788, scope: [], printConfig: '' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--permission' && argv[i + 1]) out.permission = argv[++i];
@@ -1069,6 +1125,7 @@ function parseCliArgs(argv) {
     else if (a === '--run-dir' && argv[i + 1]) out.runDir = argv[++i];
     else if (a === '--standalone') out.standalone = true;
     else if (a === '--auto-standalone') out.autoStandalone = true;
+    else if (a === '--free-browse') out.freeBrowse = true;
     else if (a === '--port' && argv[i + 1]) out.port = Number(argv[++i]) || 7788;
     else if (a === '--scope' && argv[i + 1]) out.scope = String(argv[++i]).split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--print-config') out.printConfig = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : 'opencode';
@@ -1086,7 +1143,7 @@ if (isMain) {
   (async () => {
     let standaloneBridge = null;
     if (opts.standalone) {
-      standaloneBridge = await startStandaloneBridge({ port: opts.port, scopeHosts: opts.scope, mode: opts.permission });
+      standaloneBridge = await startStandaloneBridge({ port: opts.port, scopeHosts: opts.scope, mode: opts.permission, freeBrowse: opts.freeBrowse });
       process.stderr.write(`[oub-browser-mcp] standalone bridge on 127.0.0.1:${standaloneBridge.port} (instance=${standaloneBridge.instanceId})\n`);
     }
     const engine = createMcpEngine({
@@ -1097,6 +1154,7 @@ if (isMain) {
       standaloneBridge,
       autoStandalone: opts.autoStandalone,
       standalonePort: opts.port,
+      freeBrowse: opts.freeBrowse,
     });
     attachStdio(engine);
   })().catch((e) => {
