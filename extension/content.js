@@ -293,10 +293,68 @@
     node.dispatchEvent(new Event('input', { bubbles: true }));
     node.dispatchEvent(new Event('change', { bubbles: true }));
   }
-  const DESTRUCTIVE_CLICK_RE = /\b(delete\s+(?:my\s+)?account|close\s+(?:my\s+)?account|deactivate\s+account|delete\s+(?:org|organization|workspace|team|project|all)|wipe\s+all|purge\s+all|permanently\s+delete|terminate\s+account|confirm\s+purchase|place\s+order|complete\s+order|pay\s+now|send\s+payment|wire\s+transfer|transfer\s+funds|withdraw\s+all|revoke\s+all)\b/i;
+  const G = typeof globalThis !== 'undefined' && globalThis.OubGuards ? globalThis.OubGuards : null;
+  const DESTRUCTIVE_CLICK_RE = (G && G.DESTRUCTIVE_CLICK_RE) || /\b(delete\s+(?:my\s+)?account|remove\s+(?:my\s+)?account|close\s+(?:my\s+)?account|deactivate\s+(?:my\s+)?account|delete\s+(?:org|organization|workspace|team|project|all|repository|repo|database|cluster|bucket)|erase\s+(?:all|account|data|workspace|org|organization|project)|wipe\s+all|purge\s+all|reset\s+all|factory\s+reset|permanently\s+delete|confirm\s+delete|destroy\s+(?:all|workspace|account|cluster|database|project)|terminate\s+account|confirm\s+purchase|place\s+order|complete\s+order|buy\s+now|checkout|pay\s+now|send\s+payment|wire\s+transfer|transfer\s+(?:funds|money|ownership)|withdraw\s+all|revoke\s+all|cancel\s+subscription|drop\s+(?:table|database|schema|collection|all))\b/i;
   function elementLabel(el) {
-    return [el.innerText, el.value, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('name')]
-      .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+    if (!el || !el.getAttribute) return '';
+    const parts = [
+      el.innerText,
+      el.value,
+      el.getAttribute('aria-label'),
+      el.getAttribute('title'),
+      el.getAttribute('name'),
+      el.getAttribute('formaction'),
+    ];
+    if (el.id) {
+      try {
+        const lblFor = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (lblFor && lblFor.innerText) parts.push(lblFor.innerText);
+      } catch { /* ignore */ }
+    }
+    try {
+      const wrapLabel = el.closest && el.closest('label');
+      if (wrapLabel && wrapLabel.innerText) parts.push(wrapLabel.innerText);
+    } catch { /* ignore */ }
+    return parts.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+  }
+  function destructiveReason(el) {
+    if (!el) return '';
+    const own = elementLabel(el);
+    if (DESTRUCTIVE_CLICK_RE.test(own)) return own.slice(0, 80);
+    try {
+      const form = el.form || (el.closest && el.closest('form'));
+      if (form) {
+        const formMeta = [
+          form.getAttribute('action'),
+          form.getAttribute('aria-label'),
+          form.getAttribute('name'),
+          form.id,
+        ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+        if (formMeta && DESTRUCTIVE_CLICK_RE.test(formMeta)) return formMeta.slice(0, 80);
+      }
+    } catch { /* ignore */ }
+    return '';
+  }
+  function deepElementFromPoint(x, y) {
+    let cur = document.elementFromPoint(x, y);
+    let depth = 0;
+    while (cur && cur.shadowRoot && depth < 5) {
+      const inner = cur.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === cur) break;
+      cur = inner;
+      depth++;
+    }
+    return cur;
+  }
+  function isHostAllowedForContent(rawUrl, msg) {
+    if (!G) return /^https?:\/\//i.test(String(rawUrl || ''));
+    const nav = G.validateNavUrl(rawUrl);
+    if (!nav.ok) return false;
+    if (G.isProtectedHost(nav.host)) return false;
+    const scopeHosts = Array.isArray(msg && msg.scopeHosts) ? msg.scopeHosts : null;
+    if (!scopeHosts) return true;
+    if (G.isHostInScope(nav.host, scopeHosts)) return true;
+    return Boolean(msg && msg.freeBrowse === true && !G.isProtectedHost(nav.host));
   }
   function performAct(msg) {
     const op = String(msg.op || '').toLowerCase();
@@ -308,16 +366,39 @@
     try {
       if (op === 'click') {
         if (!el) return { ok: false, error: 'element not found' };
-        const lbl = elementLabel(el);
-        if (DESTRUCTIVE_CLICK_RE.test(lbl)) {
-          return { ok: false, error: `Refused destructive/financial click ("${lbl.slice(0, 60)}") -- requires explicit human action` };
+        const dReason = destructiveReason(el);
+        if (dReason) {
+          return { ok: false, error: `Refused destructive/financial click ("${dReason.slice(0, 60)}") -- requires explicit human action` };
         }
         el.scrollIntoView({ block: 'center' });
         el.click();
       }
       else if (op === 'type' || op === 'fill') { if (!el) return { ok: false, error: 'element not found' }; setInputValue(el, String(msg.value == null ? '' : msg.value)); }
       else if (op === 'select') { if (!el) return { ok: false, error: 'element not found' }; el.value = String(msg.value == null ? '' : msg.value); el.dispatchEvent(new Event('change', { bubbles: true })); }
-      else if (op === 'press') { const node = el || document.activeElement || document.body; node.dispatchEvent(new KeyboardEvent('keydown', { key: String(msg.key || 'Enter'), bubbles: true })); node.dispatchEvent(new KeyboardEvent('keyup', { key: String(msg.key || 'Enter'), bubbles: true })); }
+      else if (op === 'press') {
+        const key = String(msg.key || 'Enter');
+        const node = el || document.activeElement || document.body;
+        if (key === 'Enter' || key === ' ') {
+          const dReason = destructiveReason(node);
+          if (dReason) {
+            return { ok: false, error: `Refused destructive/financial key press (${key} on "${dReason.slice(0, 60)}") -- requires explicit human action` };
+          }
+          try {
+            const form = node.form || (node.closest && node.closest('form'));
+            if (form) {
+              const submits = form.querySelectorAll('button[type="submit"],button:not([type]),input[type="submit"]');
+              for (const sb of submits) {
+                const sr = destructiveReason(sb);
+                if (sr) {
+                  return { ok: false, error: `Refused destructive/financial form submit via ${key} ("${sr.slice(0, 60)}") -- requires explicit human action` };
+                }
+              }
+            }
+          } catch { /* ignore */ }
+        }
+        node.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+        node.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+      }
       else if (op === 'hover') { if (!el) return { ok: false, error: 'element not found' }; el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); }
       else if (op === 'scroll') { window.scrollBy(0, Number(msg.deltaY) || 500); }
       else if (op === 'rightclick') { if (!el) return { ok: false, error: 'element not found' }; el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); }
@@ -325,16 +406,34 @@
       else if (op === 'clear') { if (!el) return { ok: false, error: 'element not found' }; setInputValue(el, ''); }
       else if (op === 'check' || op === 'uncheck') {
         if (!el) return { ok: false, error: 'element not found' };
+        const dReason = destructiveReason(el);
+        if (dReason) {
+          return { ok: false, error: `Refused destructive/financial ${op} ("${dReason.slice(0, 60)}") -- requires explicit human action` };
+        }
         const want = op === 'check';
         if (Boolean(el.checked) !== want) el.click();
       }
-      else if (op === 'back') { history.back(); }
-      else if (op === 'forward') { history.forward(); }
-      else if (op === 'reload') { location.reload(); }
+      else if (op === 'back') {
+        if (G && G.isProtectedHost(location.hostname)) return { ok: false, error: 'Refused history back on protected host' };
+        history.back();
+      }
+      else if (op === 'forward') {
+        if (G && G.isProtectedHost(location.hostname)) return { ok: false, error: 'Refused history forward on protected host' };
+        history.forward();
+      }
+      else if (op === 'reload') {
+        if (G && G.isProtectedHost(location.hostname)) return { ok: false, error: 'Refused reload on protected host' };
+        location.reload();
+      }
       else if (op === 'text') { if (!el) return { ok: false, error: 'element not found' }; return { ok: true, op, text: (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 2000) }; }
       else if (op === 'drag') {
         const to = elById(msg.to) || (msg.toSelector ? (() => { try { return document.querySelector(String(msg.toSelector)); } catch { return null; } })() : null);
         if (!el || !to) return { ok: false, error: 'drag needs a source and a target element' };
+        const dSrc = destructiveReason(el);
+        const dDst = destructiveReason(to);
+        if (dSrc || dDst) {
+          return { ok: false, error: `Refused destructive/financial drag ("${(dDst || dSrc).slice(0, 60)}") -- requires explicit human action` };
+        }
         const r1 = el.getBoundingClientRect(); const r2 = to.getBoundingClientRect();
         const fire = (node, type, x, y) => node.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y }));
         fire(el, 'mousedown', r1.left + r1.width / 2, r1.top + r1.height / 2);
@@ -344,26 +443,39 @@
       else if (op === 'navigate') {
         const u = String(msg.url || '');
         if (!/^https?:\/\//i.test(u)) return { ok: false, error: 'navigate requires an http(s) url' };
+        if (!isHostAllowedForContent(u, msg)) return { ok: false, error: 'Scope Guard: navigate destination blocked' };
         location.href = u;
       }
       else return { ok: false, error: 'unknown op ' + op };
     } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
     return { ok: true, op, ui: msg.skipSnapshot ? undefined : buildSnapshot({ limit: 80 }) };
   }
-  async function runBatch(steps, settleMs) {
+  async function runBatch(steps, settleMs, scopeCtx = {}) {
     const list = Array.isArray(steps) ? steps.slice(0, 15) : [];
     const delay = Math.max(0, Math.min(1000, Number(settleMs) || 120));
+    const startHost = String(location.hostname || '').toLowerCase();
     const results = [];
     for (let i = 0; i < list.length; i++) {
+      const curHost = String(location.hostname || '').toLowerCase();
+      if (curHost !== startHost) {
+        if (!isHostAllowedForContent(location.href, scopeCtx)) {
+          results.push({ index: i, ok: false, error: `batch halted: navigated out of scope (${curHost})` });
+          return { ok: false, failedIndex: i, completed: i, total: list.length, error: `batch halted: host changed to ${curHost}`, results, ui: buildSnapshot({ limit: 100 }) };
+        }
+      }
       const st = list[i];
       if (!st || typeof st !== 'object') {
         results.push({ index: i, ok: false, error: 'invalid step object' });
         return { ok: false, failedIndex: i, completed: i, total: list.length, results, ui: buildSnapshot({ limit: 100 }) };
       }
       const op = String(st.op || '').toLowerCase();
+      if (op === 'js' || op === 'trusted-click' || op === 'trusted-type' || op === 'file-upload') {
+        results.push({ index: i, op, ok: false, error: `${op} is not allowed inside batch` });
+        return { ok: false, failedIndex: i, completed: i, total: list.length, error: `${op} is not allowed inside batch`, results, ui: buildSnapshot({ limit: 100 }) };
+      }
       let res;
       if (op === 'wait') res = await waitForCondition(st);
-      else res = performAct({ ...st, skipSnapshot: true });
+      else res = performAct({ ...st, scopeHosts: scopeCtx.scopeHosts, freeBrowse: scopeCtx.freeBrowse, skipSnapshot: true });
       results.push({ index: i, op, ok: Boolean(res && res.ok), error: res && !res.ok ? res.error : undefined });
       if (!res || !res.ok) {
         return { ok: false, failedIndex: i, completed: i, total: list.length, error: (res && res.error) || 'step failed', results, ui: buildSnapshot({ limit: 100 }) };
@@ -420,7 +532,13 @@
     if (msg.type === 'oub-som-show') { sendResponse(showSomOverlay(msg.limit)); return false; }
     if (msg.type === 'oub-som-hide') { hideSomOverlay(); sendResponse({ ok: true }); return false; }
     if (msg.type === 'oub-wait') { waitForCondition(msg).then((r) => sendResponse(r)); return true; }
-    if (msg.type === 'oub-batch') { runBatch(msg.steps, msg.settleMs).then((r) => sendResponse(r)); return true; }
+    if (msg.type === 'oub-batch') { runBatch(msg.steps, msg.settleMs, { scopeHosts: msg.scopeHosts, freeBrowse: msg.freeBrowse }).then((r) => sendResponse(r)); return true; }
+    if (msg.type === 'oub-point-check') {
+      const el = deepElementFromPoint(Number(msg.x) || 0, Number(msg.y) || 0);
+      const dReason = destructiveReason(el);
+      sendResponse({ ok: true, destructive: Boolean(dReason), label: dReason || '' });
+      return false;
+    }
     if (msg.type === 'oub-act') { sendResponse(performAct(msg)); return false; }
     if (msg.type === 'oub-collect-auth') {
       const reqId = Math.random().toString(36).slice(2, 10);

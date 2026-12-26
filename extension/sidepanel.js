@@ -526,6 +526,7 @@
   stopBtn.addEventListener('click', async () => {
     const next = !paused;
     await chrome.storage.local.set({ paused: next });
+    send({ type: 'oub-set-paused', paused: next });
     setPausedUi(next);
     addFeedRow(next ? 'STOP activated -- all driving paused' : 'Resumed', true, Date.now());
     setStatus(next ? 'STOP active' : 'Ready');

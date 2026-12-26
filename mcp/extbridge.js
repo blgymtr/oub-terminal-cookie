@@ -38,15 +38,45 @@ export class ExtBridge {
       if (typeof patch.allowContent === 'boolean') this._mcpPolicy.allowContent = patch.allowContent;
     }
     const cur = this.getMcpPolicy();
-    for (const ws of this._sockets.values()) {
-      try { if (!ws.closed) ws.sendJSON({ t: 'ext-policy', mcpPolicy: cur }); } catch { /* ignore */ }
-    }
+    this.broadcastWs({ t: 'ext-policy', mcpPolicy: cur });
     return cur;
   }
 
-  attachSocket(id, ws) {
+  broadcastWs(obj) {
+    let sent = 0;
+    for (const ws of this._sockets.values()) {
+      try {
+        if (ws && !ws.closed) {
+          ws.sendJSON(obj);
+          sent++;
+        }
+      } catch { /* ignore */ }
+    }
+    return sent;
+  }
+
+  setPaused(target = 'all', paused = true) {
+    const val = Boolean(paused);
+    if (!target || target === 'all') {
+      this._globalPaused = val;
+      for (const e of this._exts.values()) e.paused = val;
+    } else {
+      const id = String(target);
+      const e = this._exts.get(id);
+      if (e) e.paused = val;
+    }
+    return this._globalPaused;
+  }
+
+  isPaused() {
+    return Boolean(this._globalPaused);
+  }
+
+  attachSocket(id, ws, { replace = false } = {}) {
     if (!id || !ws) return false;
     const prev = this._sockets.get(id);
+    // Refuse silently hijacking an already-connected live extId from another socket.
+    if (prev && prev !== ws && !prev.closed && !replace) return false;
     if (prev && prev !== ws) { try { prev.close(1000, 'replaced'); } catch { /* ignore */ } }
     this._sockets.set(id, ws);
     const ent = this._exts.get(id);

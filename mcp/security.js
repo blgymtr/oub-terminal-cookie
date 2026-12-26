@@ -43,32 +43,50 @@ export function parseCookies(header) {
 export class Guard {
   // extraHosts: Tailscale addresses the hub also listens on. Each one is allowed as Host and
   // Origin with this exact port, and nothing else: no names, no other 100.x addresses.
-  constructor({ port, token, cliToken, paneToken, paneIdByToken = null, extraHosts = [] }) {
+  constructor({ port, token, cliToken, paneToken, paneIdByToken = null, extraHosts = [], allowedExtIds = null }) {
     this.port = port;
     this.token = token;
     this.cliToken = cliToken;
     this.paneToken = paneToken;
     this.paneIdByToken = paneIdByToken;
+    this.allowedExtIds = Array.isArray(allowedExtIds) && allowedExtIds.length
+      ? new Set(allowedExtIds.map((id) => String(id).trim().toLowerCase()).filter(Boolean))
+      : null;
     this.cookieName = `qmux_${port}`;
-    const names = ['127.0.0.1', 'localhost'];
+    const names = ['127.0.0.1', 'localhost', '[::1]'];
+    this.allowedPeers = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
     for (const h of extraHosts) {
       if (!isTailscaleAddress(h)) throw new Error(`extra host is not a Tailscale address: ${h}`);
       if (!names.includes(h)) names.push(h);
+      this.allowedPeers.add(h);
+      this.allowedPeers.add(`::ffff:${h}`);
     }
     this.names = names;
     this.hosts = new Set(names.map((h) => `${h}:${port}`));
     this.origins = new Set(names.map((h) => `http://${h}:${port}`));
   }
 
+  _isAllowedExtOrigin(origin) {
+    if (typeof origin !== 'string') return false;
+    const m = /^(?:chrome|moz)-extension:\/\/([a-z0-9-]{16,64})$/i.exec(origin);
+    if (!m) return false;
+    if (this.allowedExtIds && !this.allowedExtIds.has(m[1].toLowerCase())) return false;
+    return true;
+  }
+
   // Returns { ok: true, via } or { ok: false, status, reason }.
   check(req, url) {
+    const peer = req.socket && req.socket.remoteAddress;
+    if (peer !== undefined && !this.allowedPeers.has(peer)) {
+      return { ok: false, status: 403, reason: 'bad peer' };
+    }
     const host = req.headers.host;
     if (!host || !this.hosts.has(host.toLowerCase())) {
       return { ok: false, status: 403, reason: 'bad host' };
     }
     const origin = req.headers.origin;
-    const isExtOrigin = url && typeof url.pathname === 'string' && url.pathname.startsWith('/api/ext/')
-      && typeof origin === 'string' && /^(?:chrome|moz)-extension:\/\/[a-z0-9-]{16,64}$/i.test(origin);
+    const isExtRoute = Boolean(url && typeof url.pathname === 'string' && (url.pathname.startsWith('/api/ext/') || url.pathname === '/ext-ws'));
+    const isExtOrigin = isExtRoute && this._isAllowedExtOrigin(origin);
     if (origin !== undefined && !this.origins.has(origin.toLowerCase()) && !isExtOrigin) {
       return { ok: false, status: 403, reason: 'bad origin' };
     }
@@ -90,10 +108,13 @@ export class Guard {
       const owned = typeof this.paneIdByToken === 'function' ? this.paneIdByToken(key) : null;
       if (owned) return { ok: true, via: 'header', operator: false, pane: owned };
     }
+    const isApiOrWs = Boolean(url && typeof url.pathname === 'string' && (url.pathname.startsWith('/api/') || url.pathname === '/ext-ws'));
     const cookie = parseCookies(req.headers.cookie)[this.cookieName];
     if (cookie !== undefined && safeEqual(cookie, this.token)) return { ok: true, via: 'cookie', operator: true };
-    const q = url.searchParams.get('t');
-    if (q !== null && safeEqual(q, this.token)) return { ok: true, via: 'query', operator: true };
+    if (!isApiOrWs) {
+      const q = url.searchParams.get('t');
+      if (q !== null && safeEqual(q, this.token)) return { ok: true, via: 'query', operator: true };
+    }
     return { ok: false, status: 401, reason: 'missing or invalid token' };
   }
 

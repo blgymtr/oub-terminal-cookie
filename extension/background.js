@@ -5,9 +5,13 @@
 // - Live auto-sync on cookie rotation (chrome.cookies.onChanged, 1.5s debounce + fingerprint diff)
 // - Host-mapped cross-domain Authorization Bearer following (e.g. app.target.com -> api.target.com)
 // - Simultaneous Normal (Account A) + Incognito (Account B) cookie jar isolation ("incognito": "spanning")
+importScripts('guards.js');
+const OubG = self.OubGuards;
+
 const DEFAULT_CFG = {
   hubUrl: 'http://127.0.0.1:7777',
   token: '',
+  policyToken: '',
   account: 'A',
   accountPinned: false,
   accountIncognito: 'B',
@@ -19,13 +23,14 @@ const DEFAULT_CFG = {
   lastHost: '',
   activeTarget: '',
   scopeHosts: [],
+  freeBrowse: false,
   vault: { A: null, B: null },
   authPlan: null,
   dbTargets: [],
   history: [],
   cookieFindings: [],
   burp: { configured: false, up: false, count: 0 },
-  mcpPolicy: { mode: 'balanced', allowContent: false },
+  mcpPolicy: { mode: 'balanced', allowContent: false, allowEval: false },
   instanceId: '',
   connected: false,
 };
@@ -56,86 +61,38 @@ function openPanelOnActionClick() {
 }
 openPanelOnActionClick();
 
-// Hardcoded personal / bounty-platform / local hosts: NEVER capture, edit, export, or touch cookies here.
-const PROTECTED_HOSTS = new Set([
-  'localhost', '127.0.0.1', '::1',
-  'yeswehack.com', 'bugcrowd.com', 'hackerone.com', 'intigriti.com', 'immunefi.com',
-  'accounts.google.com', 'mail.google.com', 'github.com', 'gitlab.com',
-  'claude.ai', 'chatgpt.com', 'openai.com', 'anthropic.com', 'discord.com',
-  'paypal.com', '1password.com', 'bitwarden.com',
-]);
+// Track last observed host per tab to flag out-of-scope redirects.
+const __tabLastHost = new Map();
 
-// Bounty-platform hosts allowed strictly for READ-ONLY browsing (policy/scope reading via observe/read/screenshot).
-// Cookies, eval, clicks, fills, and auto-submit remain strictly blocked on these hosts.
-const READ_ONLY_PLATFORM_HOSTS = new Set([
-  'yeswehack.com', 'bugcrowd.com', 'hackerone.com', 'intigriti.com', 'immunefi.com',
-]);
-const READ_ONLY_PLATFORM_OPS = new Set([
-  'observe', 'snapshot', 'read', 'text', 'screenshot', 'wait', 'tab-new', 'tab-select', 'navigate', 'tabs-list',
-]);
-
-function isReadablePlatformHost(host) {
-  const h = String(host || '').trim().toLowerCase().replace(/^\.+/, '');
-  if (!h) return false;
-  if (READ_ONLY_PLATFORM_HOSTS.has(h)) return true;
-  for (const p of READ_ONLY_PLATFORM_HOSTS) {
-    if (h.endsWith(`.${p}`)) return true;
-  }
-  return false;
-}
-
-function isSafeLocalHubUrl(url) {
-  return /^http:\/\/127\.0\.0\.1:(?:[1-9]\d{3,4})$/.test(String(url || '').replace(/\/+$/, ''));
-}
-
-function isProtectedHost(host) {
-  const h = String(host || '').trim().toLowerCase().replace(/^\.+/, '');
-  if (!h) return true;
-  if (PROTECTED_HOSTS.has(h)) return true;
-  for (const p of PROTECTED_HOSTS) {
-    if (p.includes('.') && h.endsWith(`.${p}`)) return true;
-  }
-  return false;
-}
-
-// Loopback hosts are NEVER driven by remote prompts (prevents self-driving local OUB Hub).
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
-function isLoopbackHost(host) {
-  const h = String(host || '').trim().toLowerCase().replace(/^\.+/, '');
-  return !h || LOOPBACK_HOSTS.has(h);
-}
+// Guard helpers delegated strictly to extension/guards.js (single source of truth).
+const isReadablePlatformHost = (host) => OubG.isReadablePlatformHost(host);
+const isSafeLocalHubUrl = (url) => OubG.isSafeLocalHubUrl(url);
+const isProtectedHost = (host) => OubG.isProtectedHost(host);
 
 // Fail-closed scope guard protecting both researcher (personal sites) and target (out-of-scope hosts).
-// When cfg.freeBrowse is explicitly enabled by the operator, any non-loopback http(s) host is allowed for driving,
-// while PROTECTED_HOSTS still blocks cookie capture/export into tokens.json.
 function isHostInScope(host, cfg) {
-  const h = String(host || '').trim().toLowerCase().replace(/^\.+/, '');
-  if (!h || isProtectedHost(h)) return false;
   if (!cfg || !cfg.activeTarget || !Array.isArray(cfg.scopeHosts) || !cfg.scopeHosts.length) return false;
-  for (const raw of cfg.scopeHosts) {
-    const s = String(raw || '').trim().toLowerCase();
-    if (!s) continue;
-    if (s.startsWith('*.')) {
-      const base = s.slice(2);
-      if (base && (h === base || h.endsWith(`.${base}`))) return true;
-    } else if (h === s || h.endsWith(`.${s}`)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isDriveAllowed(host, cfg, op = '') {
-  if (isHostInScope(host, cfg)) return true;
-  if (cfg && cfg.freeBrowse === true && !isLoopbackHost(host)) return true;
-  if (isReadablePlatformHost(host) && READ_ONLY_PLATFORM_OPS.has(op)) return true;
-  return false;
+  return OubG.isHostInScope(host, cfg.scopeHosts);
 }
 
 function scopeGuardError(host, cfg) {
   if (!cfg || !cfg.activeTarget) return 'Scope Guard: select an active target in oub-terminal first';
-  if (isProtectedHost(host)) return `Scope Guard: protected personal/platform host (${host}) blocked`;
-  return `Scope Guard: ${host || 'host'} is outside active target (${cfg.activeTarget}) scope`;
+  return OubG.scopeGuardError(host, cfg.scopeHosts);
+}
+
+function normalizeLocalPolicy(remote, local) {
+  const loc = local && typeof local === 'object' ? local : {};
+  const rem = remote && typeof remote === 'object' ? remote : {};
+  const allowedModes = new Set(['read-only', 'ask', 'balanced', 'auto']);
+  const mode = allowedModes.has(rem.mode) ? rem.mode : (allowedModes.has(loc.mode) ? loc.mode : 'balanced');
+  // allowEval is strictly human Side Panel local policy; remote hub/bridge can NEVER turn it on.
+  const allowEval = loc.allowEval === true;
+  const allowContent = typeof rem.allowContent === 'boolean' ? Boolean(rem.allowContent && loc.allowContent === true) : (loc.allowContent === true);
+  return { mode, allowContent, allowEval };
+}
+
+function authorizeAction(cfg, req) {
+  return OubG.authorizeAction(cfg, req);
 }
 
 async function loadAutoConfig() {
@@ -282,7 +239,7 @@ async function sendHeartbeat() {
         history: Array.isArray(r.history) ? r.history : [],
         cookieFindings: Array.isArray(r.cookieFindings) ? r.cookieFindings : [],
         burp: r.burp && typeof r.burp === 'object' ? r.burp : { configured: false, up: false, count: 0 },
-        mcpPolicy: r.mcpPolicy && typeof r.mcpPolicy === 'object' ? r.mcpPolicy : (cfg.mcpPolicy || { mode: 'balanced', allowContent: false }),
+        mcpPolicy: normalizeLocalPolicy(r.mcpPolicy, cfg.mcpPolicy),
         instanceId: typeof r.instanceId === 'string' ? r.instanceId : (cfg.instanceId || ''),
       };
       if (targetChanged) {
@@ -294,7 +251,8 @@ async function sendHeartbeat() {
         __netRing.length = 0;
         __consoleRing.length = 0;
       }
-      if (typeof r.paused === 'boolean' && r.paused !== cfg.paused) updates.paused = r.paused;
+      // STOP persistence: remote hub/bridge may engage paused=true, NEVER clear local paused=true!
+      if (r.paused === true && !cfg.paused) updates.paused = true;
       await chrome.storage.local.set(updates);
       const mergedCfg = { ...cfg, ...updates };
       updateActionBadge(mergedCfg, jarKey === 'incognito');
@@ -588,7 +546,7 @@ async function applyHubStatePayload(cfg, r, host, isIncognito) {
     history: Array.isArray(r.history) ? r.history : (cfg.history || []),
     cookieFindings: Array.isArray(r.cookieFindings) ? r.cookieFindings : (cfg.cookieFindings || []),
     burp: r.burp && typeof r.burp === 'object' ? r.burp : (cfg.burp || { configured: false, up: false, count: 0 }),
-    mcpPolicy: r.mcpPolicy && typeof r.mcpPolicy === 'object' ? r.mcpPolicy : (cfg.mcpPolicy || { mode: 'balanced', allowContent: false }),
+    mcpPolicy: normalizeLocalPolicy(r.mcpPolicy, cfg.mcpPolicy),
     instanceId: typeof r.instanceId === 'string' ? r.instanceId : (cfg.instanceId || ''),
   };
   if (targetChanged) {
@@ -600,7 +558,8 @@ async function applyHubStatePayload(cfg, r, host, isIncognito) {
     __netRing.length = 0;
     __consoleRing.length = 0;
   }
-  if (typeof r.paused === 'boolean' && r.paused !== cfg.paused) updates.paused = r.paused;
+  // STOP persistence: remote hub/bridge may engage paused=true, NEVER clear local paused=true!
+  if (r.paused === true && !cfg.paused) updates.paused = true;
   await chrome.storage.local.set(updates);
   const merged = { ...cfg, ...updates };
   updateActionBadge(merged, Boolean(isIncognito));
@@ -677,18 +636,22 @@ async function connectExtWs(cfgIn) {
     }
     if (msg.t === 'ext-pong') {
       if (typeof msg.ts === 'number') __wsLatencyMs = Math.max(0, Date.now() - msg.ts);
+      const cur = await getCfg();
       const patch = {};
-      if (msg.mcpPolicy && typeof msg.mcpPolicy === 'object') patch.mcpPolicy = msg.mcpPolicy;
+      if (msg.mcpPolicy && typeof msg.mcpPolicy === 'object') patch.mcpPolicy = normalizeLocalPolicy(msg.mcpPolicy, cur.mcpPolicy);
       if (typeof msg.activeTarget === 'string') patch.activeTarget = msg.activeTarget;
-      if (typeof msg.paused === 'boolean') patch.paused = msg.paused;
+      // Only let remote pause=true engage STOP; never clear local paused=true.
+      if (msg.paused === true && !cur.paused) patch.paused = true;
       if (msg.burp && typeof msg.burp === 'object') patch.burp = msg.burp;
       if (Object.keys(patch).length) await chrome.storage.local.set(patch);
       broadcastPanel({ type: 'oub-state-update', ws: true, wsLatencyMs: __wsLatencyMs, ...patch });
       return;
     }
     if (msg.t === 'ext-policy' && msg.mcpPolicy) {
-      await chrome.storage.local.set({ mcpPolicy: msg.mcpPolicy });
-      broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: msg.mcpPolicy });
+      const cur = await getCfg();
+      const nextPolicy = normalizeLocalPolicy(msg.mcpPolicy, cur.mcpPolicy);
+      await chrome.storage.local.set({ mcpPolicy: nextPolicy });
+      broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: nextPolicy });
       return;
     }
     if (msg.t === 'ext-action' && msg.id && msg.action) {
@@ -770,8 +733,27 @@ async function cdpAttach(tabId) {
 }
 if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
+    __tabLastHost.delete(tabId);
     const prev = __cdpTimers.get(tabId);
     if (prev) { clearTimeout(prev); __cdpTimers.delete(tabId); }
+  });
+}
+if (chrome.tabs && chrome.tabs.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (!changeInfo || (!changeInfo.url && changeInfo.status !== 'complete')) return;
+    const rawUrl = changeInfo.url || (tab && tab.url) || '';
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return;
+    let nextHost = '';
+    try { nextHost = OubG.normalizeHost(new URL(rawUrl).hostname); } catch { return; }
+    const prevHost = __tabLastHost.get(tabId) || '';
+    __tabLastHost.set(tabId, nextHost);
+    if (!prevHost || prevHost === nextHost) return;
+    getCfg().then((cfg) => {
+      if (isHostInScope(prevHost, cfg) && (isProtectedHost(nextHost) || !isHostInScope(nextHost, cfg))) {
+        logActivity('scope', `redirect left scope: ${prevHost} -> ${nextHost}`, false);
+        broadcastPanel({ type: 'oub-scope-redirect', tabId, from: prevHost, to: nextHost, protected: isProtectedHost(nextHost) });
+      }
+    }).catch(() => {});
   });
 }
 
@@ -892,7 +874,7 @@ function resolveSidePanelConfirm(id, allow) {
   return true;
 }
 
-function queryNetRing(p, tabId) {
+function queryNetRing(p, tabId, cfgPolicy = null) {
   const hostF = typeof p.host === 'string' ? p.host.trim().toLowerCase() : '';
   const methodF = typeof p.method === 'string' ? p.method.trim().toUpperCase() : '';
   const pathF = typeof p.pathContains === 'string' ? p.pathContains.trim().toLowerCase() : '';
@@ -900,7 +882,8 @@ function queryNetRing(p, tabId) {
   const graphqlOnly = Boolean(p.graphqlOnly);
   const limit = Math.max(1, Math.min(80, Number(p.limit) || 30));
   const offset = Math.max(0, Number(p.offset) || 0);
-  const allowContent = Boolean(p.allowContent);
+  // Strict AND-gate: caller allowContent AND local operator policy allowContent.
+  const allowContent = Boolean(p.allowContent === true && cfgPolicy && cfgPolicy.allowContent === true);
   const filtered = [];
   for (let i = __netRing.length - 1; i >= 0; i--) {
     const e = __netRing[i];
@@ -942,118 +925,155 @@ function queryConsoleRing(p, tabId) {
 
 // Unified drive runner used by both Side Panel localDrive and Hub/MCP dispatched actions.
 async function runDriveOp(cfg, p, sourceLabel) {
-  if (cfg.paused) return { ok: false, error: 'Paused (STOP is active); resume in OUB Browser Link before driving' };
   const q = p && typeof p === 'object' ? p : {};
   const op = String(q.op || 'snapshot').trim().toLowerCase();
+  const source = sourceLabel === 'panel' ? 'panel' : (sourceLabel === 'local' ? 'panel' : 'hub');
   const fuseErr = checkDriveRateFuse(op);
   if (fuseErr) return { ok: false, error: fuseErr };
 
   // Tab management ops (can operate across tabs without requiring an active http tab first)
   if (op === 'tabs-list') {
+    const auth = authorizeAction(cfg, { source, op });
+    if (!auth.allow) return { ok: false, code: auth.code, error: auth.reason };
     const all = await chrome.tabs.query({});
     const tabs = all.filter((t) => t && t.url && /^https?:\/\//i.test(t.url)).map((t) => {
       let host = '';
-      try { host = new URL(t.url).hostname; } catch { host = ''; }
+      try { host = OubG.normalizeHost(new URL(t.url).hostname); } catch { host = ''; }
+      const prot = isProtectedHost(host);
       return {
         id: t.id,
         windowId: t.windowId,
         slot: t.incognito ? 'B' : 'A',
         incognito: Boolean(t.incognito),
         active: Boolean(t.active),
-        title: String(t.title || '').slice(0, 120),
-        url: String(t.url).slice(0, 400),
-        host,
+        title: prot ? '[protected host]' : String(t.title || '').slice(0, 120),
+        url: prot ? '[redacted-protected]' : String(t.url).slice(0, 400),
+        host: prot ? '[protected]' : host,
         inScope: isHostInScope(host, cfg),
-        protected: isProtectedHost(host),
+        protected: prot,
       };
     });
     return { ok: true, op, count: tabs.length, tabs };
   }
   if (op === 'tab-new') {
-    let navUrl = null;
-    try { navUrl = new URL(String(q.url || '')); } catch { navUrl = null; }
-    if (!navUrl || (navUrl.protocol !== 'http:' && navUrl.protocol !== 'https:')) {
-      return { ok: false, error: 'tab-new requires an absolute http(s) url' };
-    }
-    if (!isDriveAllowed(navUrl.hostname, cfg, 'tab-new')) return { ok: false, error: scopeGuardError(navUrl.hostname, cfg) };
-    if (q.requireConfirm) {
-      const ok = await requestSidePanelConfirm('tab-new', `Open tab ${navUrl.href}`, navUrl.hostname);
+    const nav = OubG.validateNavUrl(q.url);
+    if (!nav.ok) return { ok: false, error: 'tab-new requires an absolute http(s) url' };
+    const auth = authorizeAction(cfg, { source, op, url: nav.url, frameUrl: q.frameUrl, requireConfirm: q.requireConfirm === true });
+    if (!auth.allow) return { ok: false, code: auth.code, error: auth.reason };
+    if (auth.needsConfirm) {
+      const ok = await requestSidePanelConfirm('tab-new', `Open tab ${nav.url}`, nav.host);
       if (!ok) return { ok: false, error: 'Operator denied or timed out tab-new confirmation' };
+      const freshCfg = await getCfg();
+      const auth2 = authorizeAction(freshCfg, { source, op, url: nav.url, frameUrl: q.frameUrl });
+      if (!auth2.allow) return { ok: false, code: auth2.code, error: auth2.reason };
     }
     const wantIncog = String(q.slot || '').toUpperCase() === 'B';
-    const createOpts = { url: navUrl.href, active: q.active !== false };
+    const createOpts = { url: nav.url, active: q.active !== false };
     if (wantIncog) {
       const wins = await chrome.windows.getAll({});
       const incWin = wins.find((w) => w.incognito);
       if (incWin) createOpts.windowId = incWin.id;
     }
     const created = await chrome.tabs.create(createOpts);
-    return { ok: true, op, tabId: created.id, url: navUrl.href, slot: created.incognito ? 'B' : 'A' };
+    return { ok: true, op, tabId: created.id, url: nav.url, slot: created.incognito ? 'B' : 'A' };
   }
   if (op === 'tab-select') {
     const tid = Number(q.tabId);
     if (!Number.isInteger(tid) || tid <= 0) return { ok: false, error: 'tab-select requires valid tabId' };
     const t = await chrome.tabs.get(tid).catch(() => null);
     if (!t || !t.url || !/^https?:\/\//i.test(t.url)) return { ok: false, error: 'tab not found or non-http(s)' };
-    const h = new URL(t.url).hostname;
-    if (!isDriveAllowed(h, cfg, 'tab-select')) return { ok: false, error: scopeGuardError(h, cfg) };
+    const auth = authorizeAction(cfg, { source, op, url: t.url, frameUrl: q.frameUrl });
+    if (!auth.allow) return { ok: false, code: auth.code, error: auth.reason };
     await chrome.tabs.update(tid, { active: true });
     if (t.windowId) await chrome.windows.update(t.windowId, { focused: true }).catch(() => {});
-    return { ok: true, op, tabId: tid, url: t.url, host: h, slot: t.incognito ? 'B' : 'A' };
+    return { ok: true, op, tabId: tid, url: t.url, host: auth.host, slot: t.incognito ? 'B' : 'A' };
   }
   if (op === 'tab-close') {
     const tid = Number(q.tabId);
     if (!Number.isInteger(tid) || tid <= 0) return { ok: false, error: 'tab-close requires valid tabId' };
     const t = await chrome.tabs.get(tid).catch(() => null);
     if (!t || !t.url || !/^https?:\/\//i.test(t.url)) return { ok: false, error: 'tab not found' };
-    const h = new URL(t.url).hostname;
-    if (!isDriveAllowed(h, cfg, 'tab-close')) return { ok: false, error: scopeGuardError(h, cfg) };
-    if (q.requireConfirm) {
-      const ok = await requestSidePanelConfirm('tab-close', `Close tab #${tid} (${h})`, h);
+    const auth = authorizeAction(cfg, { source, op, url: t.url, frameUrl: q.frameUrl, requireConfirm: q.requireConfirm === true });
+    if (!auth.allow) return { ok: false, code: auth.code, error: auth.reason };
+    if (auth.needsConfirm) {
+      const ok = await requestSidePanelConfirm('tab-close', `Close tab #${tid} (${auth.host})`, auth.host);
       if (!ok) return { ok: false, error: 'Operator denied or timed out tab-close confirmation' };
+      const freshTab = await chrome.tabs.get(tid).catch(() => null);
+      const freshCfg = await getCfg();
+      if (!freshTab || !freshTab.url) return { ok: false, error: 'tab no longer available' };
+      const auth2 = authorizeAction(freshCfg, { source, op, url: freshTab.url, frameUrl: q.frameUrl });
+      if (!auth2.allow) return { ok: false, code: auth2.code, error: auth2.reason };
     }
     await chrome.tabs.remove(tid);
     return { ok: true, op, closedTabId: tid };
   }
 
-  const tab = await resolveTargetTab(q);
+  let tab = await resolveTargetTab(q);
   if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'No active http(s) tab matching target/slot' };
-  const u = new URL(tab.url);
 
   if (op === 'navigate') {
-    let navUrl = null;
-    try { navUrl = new URL(String(q.url || '')); } catch { navUrl = null; }
-    if (!navUrl || (navUrl.protocol !== 'http:' && navUrl.protocol !== 'https:')) {
-      return { ok: false, error: 'navigate requires an absolute http(s) url' };
-    }
-    if (!navUrl.hostname || !isDriveAllowed(navUrl.hostname, cfg, 'navigate')) {
-      return { ok: false, error: navUrl.hostname ? scopeGuardError(navUrl.hostname, cfg) : 'navigate needs a valid url' };
-    }
-    if (q.requireConfirm) {
-      const ok = await requestSidePanelConfirm('navigate', `Navigate to ${navUrl.href}`, navUrl.hostname);
+    const nav = OubG.validateNavUrl(q.url);
+    if (!nav.ok) return { ok: false, error: 'navigate requires an absolute http(s) url' };
+    const auth = authorizeAction(cfg, { source, op, url: nav.url, frameUrl: q.frameUrl, requireConfirm: q.requireConfirm === true });
+    if (!auth.allow) return { ok: false, code: auth.code, error: auth.reason };
+    if (auth.needsConfirm) {
+      const ok = await requestSidePanelConfirm('navigate', `Navigate to ${nav.url}`, nav.host);
       if (!ok) return { ok: false, error: 'Operator denied or timed out navigate confirmation' };
+      const freshCfg = await getCfg();
+      const auth2 = authorizeAction(freshCfg, { source, op, url: nav.url, frameUrl: q.frameUrl });
+      if (!auth2.allow) return { ok: false, code: auth2.code, error: auth2.reason };
     }
     try {
-      await chrome.tabs.update(tab.id, { url: navUrl.href });
-      return { ok: true, op, tabId: tab.id, url: navUrl.href };
+      await chrome.tabs.update(tab.id, { url: nav.url });
+      return { ok: true, op, tabId: tab.id, url: nav.url };
     } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
   }
 
-  const readOnlyPlatform = isReadablePlatformHost(u.hostname);
-  if (!isDriveAllowed(u.hostname, cfg, op)) {
-    return { ok: false, error: readOnlyPlatform ? `Scope Guard: ${op} is blocked on bounty platform host (${u.hostname}); read-only observe/read/screenshot/navigate only` : scopeGuardError(u.hostname, cfg) };
+  // Re-read tab URL immediately before authorization & execution.
+  tab = await chrome.tabs.get(tab.id).catch(() => null);
+  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'Target tab is no longer an active http(s) tab' };
+  let auth = authorizeAction(cfg, {
+    source,
+    op,
+    url: tab.url,
+    frameUrl: q.frameUrl,
+    steps: q.steps,
+    allowContent: q.allowContent === true,
+    requireConfirm: q.requireConfirm === true,
+  });
+  if (!auth.allow) return { ok: false, code: auth.code, error: auth.reason };
+
+  if (auth.needsConfirm) {
+    const ok = await requestSidePanelConfirm(op, activityText(op, q), auth.host);
+    if (!ok) return { ok: false, error: `Operator denied or timed out confirmation for ${op}` };
+    // Re-read tab URL and re-authorize after human confirmation (closes TOCTOU/redirect race).
+    const freshTab = await chrome.tabs.get(tab.id).catch(() => null);
+    const freshCfg = await getCfg();
+    if (!freshTab || !freshTab.url || !/^https?:\/\//i.test(freshTab.url)) {
+      return { ok: false, error: 'Target tab navigated away or closed during confirmation' };
+    }
+    const authAfter = authorizeAction(freshCfg, {
+      source,
+      op,
+      url: freshTab.url,
+      frameUrl: q.frameUrl,
+      steps: q.steps,
+      allowContent: q.allowContent === true,
+    });
+    if (!authAfter.allow) return { ok: false, code: authAfter.code, error: authAfter.reason };
+    tab = freshTab;
+    cfg = freshCfg;
+    auth = authAfter;
   }
 
-  if (q.requireConfirm) {
-    const ok = await requestSidePanelConfirm(op, activityText(op, q), u.hostname);
-    if (!ok) return { ok: false, error: `Operator denied or timed out confirmation for ${op}` };
-  }
+  const u = new URL(tab.url);
+  const effectiveAllowContent = auth.allowContent;
 
   try {
     if (op === 'observe') {
       const snap = await chrome.tabs.sendMessage(tab.id, { type: 'oub-snapshot', limit: q.limit || 120, viewportOnly: Boolean(q.viewportOnly), filter: q.filter || '' });
       const rd = await chrome.tabs.sendMessage(tab.id, { type: 'oub-read' }).catch(() => null);
-      const net = queryNetRing({ limit: 8, allowContent: Boolean(q.allowContent) }, tab.id);
+      const net = queryNetRing({ limit: 8, allowContent: effectiveAllowContent }, tab.id, cfg.mcpPolicy);
       const con = queryConsoleRing({ limit: 6 }, tab.id);
       const out = {
         ok: true,
@@ -1064,7 +1084,7 @@ async function runDriveOp(cfg, p, sourceLabel) {
         title: (snap && snap.title) || tab.title || '',
         viewport: snap && snap.viewport ? snap.viewport : null,
         headings: rd && Array.isArray(rd.headings) ? rd.headings.slice(0, 12) : [],
-        textSummary: rd && typeof rd.text === 'string' ? rd.text.slice(0, q.allowContent ? 2400 : 800) : '',
+        textSummary: rd && typeof rd.text === 'string' ? rd.text.slice(0, effectiveAllowContent ? 2400 : 800) : '',
         elementCount: snap ? (snap.count | 0) : 0,
         items: snap && Array.isArray(snap.items) ? snap.items : [],
         recentNetwork: net.entries,
@@ -1081,9 +1101,9 @@ async function runDriveOp(cfg, p, sourceLabel) {
     if (op === 'screenshot') return await screenshotDataUrl(tab, { format: q.format, quality: q.quality, annotate: Boolean(q.annotate), limit: q.limit });
     if (op === 'sources') return await chrome.tabs.sendMessage(tab.id, { type: 'oub-sources' });
     if (op === 'wait') return await chrome.tabs.sendMessage(tab.id, { type: 'oub-wait', selector: q.selector, goneSelector: q.goneSelector, text: q.text, urlContains: q.urlContains, idleMs: q.idleMs, timeoutMs: q.timeoutMs });
-    if (op === 'network') return queryNetRing(q, tab.id);
+    if (op === 'network') return queryNetRing({ ...q, allowContent: effectiveAllowContent }, tab.id, cfg.mcpPolicy);
     if (op === 'lineage') {
-      const nr = queryNetRing({ ...q, limit: q.limit || 25 }, tab.id);
+      const nr = queryNetRing({ ...q, limit: q.limit || 25, allowContent: effectiveAllowContent }, tab.id, cfg.mcpPolicy);
       return {
         ok: true,
         op: 'lineage',
@@ -1121,29 +1141,28 @@ async function runDriveOp(cfg, p, sourceLabel) {
     }
     if (op === 'batch') {
       const steps = Array.isArray(q.steps) ? q.steps : [];
-      if (!steps.length || steps.length > 15) return { ok: false, error: 'batch requires 1..15 steps' };
-      for (const st of steps) {
-        if (!st || typeof st !== 'object') return { ok: false, error: 'invalid batch step' };
-        const sop = String(st.op || '').toLowerCase();
-        if (sop === 'js' || sop === 'trusted-click' || sop === 'trusted-type') {
-          return { ok: false, error: `${sop} is not allowed inside batch (call directly)` };
-        }
-        if (sop === 'navigate') {
-          let nu = null;
-          try { nu = new URL(String(st.url || '')); } catch { nu = null; }
-          if (!nu || (nu.protocol !== 'http:' && nu.protocol !== 'https:') || !isHostInScope(nu.hostname, cfg)) {
-            return { ok: false, error: nu && nu.hostname ? scopeGuardError(nu.hostname, cfg) : 'invalid batch navigate url' };
-          }
-        }
-      }
-      return await chrome.tabs.sendMessage(tab.id, { type: 'oub-batch', steps, settleMs: q.settleMs });
+      return await chrome.tabs.sendMessage(tab.id, {
+        type: 'oub-batch',
+        steps,
+        settleMs: q.settleMs,
+        scopeHosts: Array.isArray(cfg.scopeHosts) ? cfg.scopeHosts : [],
+        freeBrowse: cfg.freeBrowse === true,
+      });
     }
     if (op === 'js') {
       const code = String(q.code || '');
       if (!code) return { ok: false, error: 'js needs code' };
       return await cdpEvaluate(tab.id, code);
     }
-    if (op === 'trusted-click') return await cdpTrustedClick(tab.id, Number(q.x) || 0, Number(q.y) || 0);
+    if (op === 'trusted-click') {
+      const x = Number(q.x) || 0;
+      const y = Number(q.y) || 0;
+      const ptCheck = await chrome.tabs.sendMessage(tab.id, { type: 'oub-point-check', x, y }).catch(() => null);
+      if (ptCheck && ptCheck.destructive) {
+        return { ok: false, code: 'DESTRUCTIVE_BLOCKED', error: `Refused destructive/financial trusted-click ("${String(ptCheck.label || '').slice(0, 60)}") -- requires explicit human action` };
+      }
+      return await cdpTrustedClick(tab.id, x, y);
+    }
     if (op === 'trusted-type') return await cdpTypeText(tab.id, q.value);
     if (op === 'file-upload') {
       const files = Array.isArray(q.files) ? q.files.map((f) => String(f || '').trim()).filter(Boolean).slice(0, 10) : [];
@@ -1200,6 +1219,8 @@ async function runDriveOp(cfg, p, sourceLabel) {
       deltaY: q.deltaY,
       to: q.to || '',
       toSelector: q.toSelector || '',
+      scopeHosts: Array.isArray(cfg.scopeHosts) ? cfg.scopeHosts : [],
+      freeBrowse: cfg.freeBrowse === true,
     });
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) };
@@ -1263,126 +1284,154 @@ async function executeHubAction(cfg, act, viaWs = false) {
   let result = { ok: false, error: `unknown action ${action}` };
   try {
     if (action === 'set-account') {
-      const acct = (typeof p.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(p.account.trim())) ? p.account.trim() : '';
-      if (!acct) {
-        result = { ok: false, error: 'set-account needs a valid account slot' };
+      const auth = authorizeAction(cfg, { source: 'hub', op: 'set-account' });
+      if (!auth.allow) {
+        result = { ok: false, code: auth.code, error: auth.reason };
       } else {
-        const pin = p.pin !== false;
-        await chrome.storage.local.set({ account: acct, accountPinned: pin });
-        result = { ok: true, account: acct, pinned: pin };
+        const acct = (typeof p.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(p.account.trim())) ? p.account.trim() : '';
+        if (!acct) {
+          result = { ok: false, error: 'set-account needs a valid account slot' };
+        } else {
+          const pin = p.pin !== false;
+          await chrome.storage.local.set({ account: acct, accountPinned: pin });
+          result = { ok: true, account: acct, pinned: pin };
+        }
       }
+    } else if (action === 'set-scope' || action === 'freebrowse' || action === 'switch-target' || action === 'resume' || action === 'set-policy') {
+      const auth = authorizeAction(cfg, { source: 'hub', op: action, scopeHosts: p.scopeHosts, freeBrowse: p.freeBrowse });
+      result = auth.allow ? { ok: true, narrowed: true } : { ok: false, code: auth.code, pendingApproval: Boolean(auth.pendingApproval), error: auth.reason };
     } else if (action === 'drive') {
       const op = String(p.op || 'snapshot');
       result = await runDriveOp(cfg, p, 'hub');
       logActivity('mcp', activityText(op, p) + (result && result.ok ? '' : ' -- ' + ((result && result.error) || 'failed')), !!(result && result.ok));
     } else {
-      const tab = await resolveTargetTab(p);
+      let tab = await resolveTargetTab(p);
       if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
         result = { ok: false, error: 'No active http(s) tab in Agent Chrome' };
       } else {
-        const u = new URL(tab.url);
-        const jarKey = jarKeyForTab(tab);
-        const storeId = await storeIdForTab(tab);
-        if (action === 'save') {
-          if (!isHostInScope(u.hostname, cfg)) {
-            result = { ok: false, error: scopeGuardError(u.hostname, cfg) };
-          } else {
-            if (p.requireConfirm) {
-              const ok = await requestSidePanelConfirm('session-save', `Save session slot ${p.account || accountForJar(cfg, jarKey)}`, u.hostname);
-              if (!ok) { result = { ok: false, error: 'Operator denied session-save confirmation' }; }
-            }
-            if (result.error !== 'Operator denied session-save confirmation') {
-              const acct = (typeof p.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(p.account.trim()))
-                ? p.account.trim() : accountForJar(cfg, jarKey);
-              const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
-              const cookieHeader = cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : '';
-              let authInfo = { authorization: '', extraHeaders: {}, hostTokens: {}, storage: { local: {}, session: {} } };
-              try { authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }) || authInfo; } catch { /* ignore */ }
-              const mergedHostTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
-              const st = authInfo.storage || { local: {}, session: {} };
-              const hasStorage = Object.keys(st.local || {}).length > 0 || Object.keys(st.session || {}).length > 0;
-              const bestAuth = authInfo.authorization || mergedHostTokens[u.hostname] || Object.values(mergedHostTokens)[0] || '';
-              if (!cookieHeader && !bestAuth && !Object.keys(authInfo.extraHeaders || {}).length && !hasStorage) {
-                result = { ok: false, error: `No cookies, Bearer token, or storage on ${u.hostname}` };
+        tab = await chrome.tabs.get(tab.id).catch(() => null);
+        if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+          result = { ok: false, error: 'No active http(s) tab in Agent Chrome' };
+        } else {
+          const u = new URL(tab.url);
+          const jarKey = jarKeyForTab(tab);
+          const storeId = await storeIdForTab(tab);
+          if (action === 'save') {
+            const auth = authorizeAction(cfg, { source: 'hub', op: 'session-save', url: tab.url, requireConfirm: p.requireConfirm === true });
+            if (!auth.allow) {
+              result = { ok: false, code: auth.code, error: auth.reason };
+            } else {
+              let confirmed = true;
+              if (auth.needsConfirm) {
+                confirmed = await requestSidePanelConfirm('session-save', `Save session slot ${p.account || accountForJar(cfg, jarKey)}`, u.hostname);
+              }
+              if (!confirmed) {
+                result = { ok: false, error: 'Operator denied session-save confirmation' };
               } else {
-                const r = await postHub(cfg, '/api/ext/session', {
-                  id: cfg.extId, account: acct, host: u.hostname, origin: u.origin,
-                  label: cfg.authPlan ? (acct === 'B' ? cfg.authPlan.roleB : cfg.authPlan.roleA) : '',
-                  cookie: cookieHeader,
-                  cookies: cookies.map((c) => ({
-                    name: c.name, value: c.value, domain: c.domain, path: c.path,
-                    secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: c.expirationDate,
-                  })),
-                  authorization: bestAuth, extraHeaders: authInfo.extraHeaders || {}, hostTokens: mergedHostTokens, storage: st,
-                });
-                if (r && r.ok) {
-                  const patch = accountPatch(cfg, jarKey, acct);
-                  await chrome.storage.local.set(patch);
-                  const fp = await sha256Hex16(`${u.hostname}|${cookieHeader}|${bestAuth}|${Object.keys(mergedHostTokens).sort().join(',')}`);
-                  autoLastFp.set(`${jarKey}:${acct}`, fp);
+                const acct = (typeof p.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(p.account.trim()))
+                  ? p.account.trim() : accountForJar(cfg, jarKey);
+                const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
+                const cookieHeader = cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : '';
+                let authInfo = { authorization: '', extraHeaders: {}, hostTokens: {}, storage: { local: {}, session: {} } };
+                try { authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }) || authInfo; } catch { /* ignore */ }
+                const mergedHostTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
+                const st = authInfo.storage || { local: {}, session: {} };
+                const hasStorage = Object.keys(st.local || {}).length > 0 || Object.keys(st.session || {}).length > 0;
+                const bestAuth = authInfo.authorization || mergedHostTokens[u.hostname] || Object.values(mergedHostTokens)[0] || '';
+                if (!cookieHeader && !bestAuth && !Object.keys(authInfo.extraHeaders || {}).length && !hasStorage) {
+                  result = { ok: false, error: `No cookies, Bearer token, or storage on ${u.hostname}` };
+                } else {
+                  const r = await postHub(cfg, '/api/ext/session', {
+                    id: cfg.extId, account: acct, host: u.hostname, origin: u.origin,
+                    label: cfg.authPlan ? (acct === 'B' ? cfg.authPlan.roleB : cfg.authPlan.roleA) : '',
+                    cookie: cookieHeader,
+                    cookies: cookies.map((c) => ({
+                      name: c.name, value: c.value, domain: c.domain, path: c.path,
+                      secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: c.expirationDate,
+                    })),
+                    authorization: bestAuth, extraHeaders: authInfo.extraHeaders || {}, hostTokens: mergedHostTokens, storage: st,
+                  });
+                  if (r && r.ok) {
+                    const patch = accountPatch(cfg, jarKey, acct);
+                    await chrome.storage.local.set(patch);
+                    const fp = await sha256Hex16(`${u.hostname}|${cookieHeader}|${bestAuth}|${Object.keys(mergedHostTokens).sort().join(',')}`);
+                    autoLastFp.set(`${jarKey}:${acct}`, fp);
+                  }
+                  result = r || { ok: false, error: 'Hub rejected session save' };
                 }
-                result = r || { ok: false, error: 'Hub rejected session save' };
               }
             }
-          }
-        } else if (action === 'logout') {
-          if (!isHostInScope(u.hostname, cfg)) {
-            result = { ok: false, error: scopeGuardError(u.hostname, cfg) };
-          } else {
-            let allowed = true;
-            if (p.requireConfirm) allowed = await requestSidePanelConfirm('session-logout', `Clear session on ${u.hostname}`, u.hostname);
-            if (!allowed) {
-              result = { ok: false, error: 'Operator denied session-logout confirmation' };
+          } else if (action === 'logout') {
+            const auth = authorizeAction(cfg, { source: 'hub', op: 'session-logout', url: tab.url, requireConfirm: p.requireConfirm === true });
+            if (!auth.allow) {
+              result = { ok: false, code: auth.code, error: auth.reason };
             } else {
-              const removed = await clearHostCookies(tab.url, storeId);
-              jarHostTokens[jarKey] = {};
-              try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-clear-storage' }); } catch { /* ignore */ }
-              try { await postHub(cfg, '/api/ext/session/logout', { id: cfg.extId, account: accountForJar(cfg, jarKey), host: u.hostname, removed }); } catch { /* ignore */ }
-              await chrome.tabs.reload(tab.id);
-              setTimeout(() => { snapshotPreLogin(cfg, tab.url, storeId).catch(() => {}); }, 2500);
-              result = { ok: true, host: u.hostname, removed };
+              let allowed = true;
+              if (auth.needsConfirm) allowed = await requestSidePanelConfirm('session-logout', `Clear session on ${u.hostname}`, u.hostname);
+              if (!allowed) {
+                result = { ok: false, error: 'Operator denied session-logout confirmation' };
+              } else {
+                const removed = await clearHostCookies(tab.url, storeId);
+                jarHostTokens[jarKey] = {};
+                try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-clear-storage' }); } catch { /* ignore */ }
+                try { await postHub(cfg, '/api/ext/session/logout', { id: cfg.extId, account: accountForJar(cfg, jarKey), host: u.hostname, removed }); } catch { /* ignore */ }
+                await chrome.tabs.reload(tab.id);
+                setTimeout(() => { snapshotPreLogin(cfg, tab.url, storeId).catch(() => {}); }, 2500);
+                result = { ok: true, host: u.hostname, removed };
+              }
             }
-          }
-        } else if (action === 'switch') {
-          const acct = (typeof p.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(p.account.trim())) ? p.account.trim() : 'A';
-          let allowed = true;
-          if (p.requireConfirm) allowed = await requestSidePanelConfirm('session-switch', `Switch active tab to Account ${acct}`, u.hostname);
-          if (!allowed) {
-            result = { ok: false, error: 'Operator denied session-switch confirmation' };
-          } else {
-            const loaded = await postHub(cfg, '/api/ext/session/load', { account: acct });
-            if (!loaded || !loaded.ok) {
-              result = loaded || { ok: false, error: `Account ${acct} not saved yet` };
+          } else if (action === 'switch') {
+            const acct = (typeof p.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(p.account.trim())) ? p.account.trim() : 'A';
+            const preAuth = authorizeAction(cfg, { source: 'hub', op: 'session-switch', url: tab.url, requireConfirm: p.requireConfirm === true });
+            if (!preAuth.allow) {
+              result = { ok: false, code: preAuth.code, error: preAuth.reason };
             } else {
-              const targetOrigin = loaded.origin || `https://${loaded.host}`;
-              if (isHostInScope(u.hostname, cfg)) await clearHostCookies(tab.url, storeId);
-              await clearHostCookies(targetOrigin + '/', storeId);
-              const applied = await applySavedCookies(targetOrigin + '/', loaded.cookies || [], storeId);
-              if (tab.id && tab.url.includes(loaded.host)) {
-                try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } }); } catch { /* ignore */ }
+              let allowed = true;
+              if (preAuth.needsConfirm) allowed = await requestSidePanelConfirm('session-switch', `Switch active tab to Account ${acct}`, u.hostname);
+              if (!allowed) {
+                result = { ok: false, error: 'Operator denied session-switch confirmation' };
+              } else {
+                const loaded = await postHub(cfg, '/api/ext/session/load', { account: acct });
+                if (!loaded || !loaded.ok) {
+                  result = loaded || { ok: false, error: `Account ${acct} not saved yet` };
+                } else {
+                  const targetOrigin = loaded.origin || `https://${loaded.host}`;
+                  const postAuth = authorizeAction(cfg, { source: 'hub', op: 'session-switch', url: tab.url, targetOrigin });
+                  if (!postAuth.allow) {
+                    result = { ok: false, code: postAuth.code, error: postAuth.reason };
+                  } else {
+                    await clearHostCookies(tab.url, storeId);
+                    await clearHostCookies(targetOrigin + '/', storeId);
+                    const applied = await applySavedCookies(targetOrigin + '/', loaded.cookies || [], storeId);
+                    if (tab.id && tab.url.includes(loaded.host)) {
+                      try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } }); } catch { /* ignore */ }
+                    }
+                    const patch = accountPatch(cfg, jarKey, acct);
+                    await chrome.storage.local.set(patch);
+                    if (tab.id) {
+                      if (tab.url.includes(loaded.host)) await chrome.tabs.reload(tab.id);
+                      else await chrome.tabs.update(tab.id, { url: targetOrigin + '/' });
+                    }
+                    result = { ok: true, account: acct, host: loaded.host, applied };
+                  }
+                }
               }
-              const patch = accountPatch(cfg, jarKey, acct);
-              await chrome.storage.local.set(patch);
-              if (tab.id) {
-                if (tab.url.includes(loaded.host)) await chrome.tabs.reload(tab.id);
-                else await chrome.tabs.update(tab.id, { url: targetOrigin + '/' });
-              }
-              result = { ok: true, account: acct, host: loaded.host, applied };
             }
-          }
-        } else if (action === 'autofill') {
-          if (!isHostInScope(u.hostname, cfg)) {
-            result = { ok: false, error: scopeGuardError(u.hostname, cfg) };
-          } else {
-            try {
-              result = await chrome.tabs.sendMessage(tab.id, {
-                type: 'oub-fill-creds',
-                email: p.email || '',
-                username: p.username || '',
-                password: p.password || '',
-              }) || { ok: false, error: 'No visible login/signup inputs found' };
-            } catch {
-              result = { ok: false, error: 'Could not reach content script on active tab' };
+          } else if (action === 'autofill') {
+            const auth = authorizeAction(cfg, { source: 'hub', op: 'session-autofill', url: tab.url, requireConfirm: p.requireConfirm === true });
+            if (!auth.allow) {
+              result = { ok: false, code: auth.code, error: auth.reason };
+            } else {
+              try {
+                result = await chrome.tabs.sendMessage(tab.id, {
+                  type: 'oub-fill-creds',
+                  email: p.email || '',
+                  username: p.username || '',
+                  password: p.password || '',
+                }) || { ok: false, error: 'No visible login/signup inputs found' };
+              } catch {
+                result = { ok: false, error: 'Could not reach content script on active tab' };
+              }
             }
           }
         }
@@ -1459,15 +1508,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       try {
         const cfg = await getCfg();
+        const cur = cfg.mcpPolicy && typeof cfg.mcpPolicy === 'object' ? cfg.mcpPolicy : { mode: 'balanced', allowContent: false, allowEval: false };
         const patch = {};
         if (typeof msg.mode === 'string') patch.mode = msg.mode;
         if (typeof msg.allowContent === 'boolean') patch.allowContent = msg.allowContent;
-        const r = await postHub(cfg, '/api/ext/mcp-policy', patch);
-        if (r && r.ok && r.mcpPolicy) {
-          await chrome.storage.local.set({ mcpPolicy: r.mcpPolicy });
-          broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: r.mcpPolicy });
-        }
-        sendResponse(r || { ok: false, error: 'hub unreachable' });
+        if (typeof msg.allowEval === 'boolean') patch.allowEval = msg.allowEval;
+        // Local Side Panel is the human policy authority.
+        const nextLocal = {
+          mode: typeof patch.mode === 'string' && ['read-only', 'ask', 'balanced', 'auto'].includes(patch.mode) ? patch.mode : (cur.mode || 'balanced'),
+          allowContent: typeof patch.allowContent === 'boolean' ? patch.allowContent : Boolean(cur.allowContent),
+          allowEval: typeof patch.allowEval === 'boolean' ? patch.allowEval : Boolean(cur.allowEval),
+        };
+        await chrome.storage.local.set({ mcpPolicy: nextLocal });
+        broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: nextLocal });
+        const hubPatch = { mode: nextLocal.mode, allowContent: nextLocal.allowContent };
+        const policyCfg = cfg.policyToken ? { ...cfg, token: cfg.policyToken } : cfg;
+        const r = await postHub(policyCfg, '/api/ext/mcp-policy', hubPatch).catch(() => null);
+        sendResponse({ ok: true, mcpPolicy: nextLocal, hubSynced: Boolean(r && r.ok) });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-set-paused') {
+    (async () => {
+      try {
+        const nextPaused = Boolean(msg.paused);
+        await chrome.storage.local.set({ paused: nextPaused });
+        const cfg = await getCfg();
+        updateActionBadge({ ...cfg, paused: nextPaused }, false);
+        broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, paused: nextPaused });
+        sendResponse({ ok: true, paused: nextPaused });
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
     })();
     return true;
@@ -1568,15 +1638,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       try {
         const cfg = await getCfg();
-        if (cfg.paused) { sendResponse({ ok: false, error: 'Paused (STOP is active); resume before reading mail' }); return; }
         const tabId = Number(msg.tabId);
         if (!tabId) { sendResponse({ ok: false, error: 'pick a tab first' }); return; }
         let tab = null;
         try { tab = await chrome.tabs.get(tabId); } catch { tab = null; }
         if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) { sendResponse({ ok: false, error: 'that is not an http(s) tab' }); return; }
-        let host = '';
-        try { host = new URL(tab.url).hostname; } catch { host = ''; }
-        if (isProtectedHost(host)) { sendResponse({ ok: false, error: 'protected personal/platform host (' + host + ') -- mail read blocked by the Scope Guard' }); return; }
+        const auth = authorizeAction(cfg, { source: 'panel', op: 'mail-tab', url: tab.url });
+        if (!auth.allow) { sendResponse({ ok: false, code: auth.code, error: auth.reason }); return; }
         const r = await chrome.tabs.sendMessage(tabId, { type: 'oub-mail' }).catch(() => null);
         sendResponse(r || { ok: false, error: 'could not reach the content script on that tab (reload the tab and retry)' });
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
@@ -1737,6 +1805,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       const cfg = await getCfg();
       if (!cfg.token) { sendResponse({ ok: false, error: 'Hub not paired yet' }); return; }
+      const tab = await getActiveTab();
+      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) { sendResponse({ ok: false, error: 'Open an in-scope tab first' }); return; }
+      const preAuth = authorizeAction(cfg, { source: 'panel', op: 'session-switch', url: tab.url });
+      if (!preAuth.allow) { sendResponse({ ok: false, code: preAuth.code, error: preAuth.reason }); return; }
       const acct = (typeof msg.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(msg.account.trim()))
         ? msg.account.trim() : 'A';
       const loaded = await postHub(cfg, '/api/ext/session/load', { account: acct });
@@ -1744,13 +1816,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse(loaded || { ok: false, error: `Account ${acct} not saved yet` });
         return;
       }
-      const tab = await getActiveTab();
+      const targetOrigin = loaded.origin || `https://${loaded.host}`;
+      const postAuth = authorizeAction(cfg, { source: 'panel', op: 'session-switch', url: tab.url, targetOrigin });
+      if (!postAuth.allow) { sendResponse({ ok: false, code: postAuth.code, error: postAuth.reason }); return; }
       const jarKey = jarKeyForTab(tab);
       const storeId = await storeIdForTab(tab);
-      const targetOrigin = loaded.origin || `https://${loaded.host}`;
-      if (tab && tab.url && /^https?:\/\//i.test(tab.url)) {
-        await clearHostCookies(tab.url, storeId);
-      }
+      await clearHostCookies(tab.url, storeId);
       await clearHostCookies(targetOrigin + '/', storeId);
       const applied = await applySavedCookies(targetOrigin + '/', loaded.cookies || [], storeId);
       let stApplied = 0;
@@ -1833,13 +1904,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       const cfg = await getCfg();
       if (!cfg.token) { sendResponse({ ok: false, error: 'Hub not paired yet' }); return; }
+      const tab = await getActiveTab();
+      if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) { sendResponse({ ok: false, error: 'Open an in-scope tab first' }); return; }
+      const preAuth = authorizeAction(cfg, { source: 'panel', op: 'restore-history', url: tab.url });
+      if (!preAuth.allow) { sendResponse({ ok: false, code: preAuth.code, error: preAuth.reason }); return; }
       const loaded = await postHub(cfg, '/api/ext/session/restore-history', { id: msg.id });
       if (!loaded || !loaded.ok) { sendResponse(loaded || { ok: false, error: 'Restore failed' }); return; }
-      const tab = await getActiveTab();
+      const targetOrigin = loaded.origin || `https://${loaded.host}`;
+      const postAuth = authorizeAction(cfg, { source: 'panel', op: 'restore-history', url: tab.url, targetOrigin });
+      if (!postAuth.allow) { sendResponse({ ok: false, code: postAuth.code, error: postAuth.reason }); return; }
       const jarKey = jarKeyForTab(tab);
       const storeId = await storeIdForTab(tab);
-      const targetOrigin = loaded.origin || `https://${loaded.host}`;
-      if (tab && tab.url && /^https?:\/\//i.test(tab.url)) await clearHostCookies(tab.url, storeId);
+      await clearHostCookies(tab.url, storeId);
       await clearHostCookies(targetOrigin + '/', storeId);
       const applied = await applySavedCookies(targetOrigin + '/', loaded.cookies || [], storeId);
       if (tab && tab.id && tab.url && tab.url.includes(loaded.host)) {

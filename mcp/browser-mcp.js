@@ -15,11 +15,15 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { acceptUpgrade, rejectUpgrade } from './ws.js';
 import { ExtBridge, MCP_MODES } from './extbridge.js';
 import { safeEqual, requestUrl } from './security.js';
 import { redactText } from './redact.js';
+
+const require = createRequire(import.meta.url);
+const OubGuards = require('../extension/guards.js');
 
 export const MCP_VERSION = '2.0.0';
 export const MAX_RESULT_BYTES = 128 * 1024;
@@ -452,23 +456,121 @@ export function normalizeScopeHosts(rawHosts) {
   for (const item of Array.isArray(rawHosts) ? rawHosts : []) {
     const s = String(item || '').trim();
     if (!s || s.startsWith('#') || s.startsWith('!')) continue;
-    const cleaned = s.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, '').replace(/^\*\./, '').trim().toLowerCase();
-    if (/^[a-z0-9.-]+\.[a-z]{2,}$/.test(cleaned) && !cleaned.includes('..') && !seen.has(cleaned)) {
-      seen.add(cleaned);
-      out.push(cleaned);
+    const v = OubGuards.validateScopeEntry(s);
+    if (!v.ok) continue;
+    if (!seen.has(v.entry)) {
+      seen.add(v.entry);
+      out.push(v.entry);
       if (out.length >= 100) break;
     }
   }
   return out;
 }
 
-export function readScopeHostsFromFile(scopeFile) {
-  if (!scopeFile || typeof scopeFile !== 'string') return [];
+function normPathForCmp(p) {
+  return process.platform === 'win32' ? p.toLowerCase() : p;
+}
+
+function isInsideDir(targetPath, baseReal) {
+  const t = normPathForCmp(targetPath);
+  const b = normPathForCmp(baseReal);
+  return t === b || t.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
+}
+
+export function resolveDefaultAllowedDir() {
+  return path.resolve(process.cwd(), 'oob-files');
+}
+
+export function assertPathInAllowedDir(rawPath, { allowedDir = '', mustExist = false, noOverwrite = false, createBase = false } = {}) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) {
+    return { ok: false, code: 'INVALID_PATH', error: 'empty file path' };
+  }
+  if (rawPath.includes('\0')) {
+    return { ok: false, code: 'INVALID_PATH', error: 'path contains null byte' };
+  }
+  const baseDir = allowedDir ? path.resolve(allowedDir) : resolveDefaultAllowedDir();
+  if (createBase && !fs.existsSync(baseDir)) {
+    try { fs.mkdirSync(baseDir, { recursive: true }); } catch (e) {
+      return { ok: false, code: 'PATH_DENIED', error: `cannot create allowed directory: ${String((e && e.message) || e)}` };
+    }
+  }
+  let baseReal;
   try {
-    const raw = fs.readFileSync(scopeFile, 'utf8');
-    return normalizeScopeHosts(raw.split(/\r?\n/));
+    baseReal = fs.realpathSync(baseDir);
   } catch {
-    return [];
+    return { ok: false, code: 'PATH_DENIED', error: 'allowed directory does not exist' };
+  }
+
+  const abs = path.isAbsolute(rawPath.trim())
+    ? path.resolve(rawPath.trim())
+    : path.resolve(baseReal, rawPath.trim());
+
+  // Lexical pre-check rejects obvious .. escapes even before existence checks.
+  if (!isInsideDir(abs, baseReal)) {
+    return { ok: false, code: 'PATH_DENIED', error: 'path escapes allowed directory' };
+  }
+
+  if (mustExist) {
+    let lst;
+    try { lst = fs.lstatSync(abs); } catch {
+      return { ok: false, code: 'PATH_NOT_FOUND', error: 'file not found' };
+    }
+    let real;
+    try { real = fs.realpathSync(abs); } catch {
+      return { ok: false, code: 'PATH_DENIED', error: 'cannot resolve real path' };
+    }
+    if (!isInsideDir(real, baseReal)) {
+      return { ok: false, code: 'PATH_DENIED', error: 'symlink/junction target escapes allowed directory' };
+    }
+    const st = lst.isSymbolicLink() ? fs.statSync(real) : lst;
+    if (!st.isFile()) {
+      return { ok: false, code: 'PATH_DENIED', error: 'path is not a regular file' };
+    }
+    return { ok: true, path: real, allowedDir: baseReal };
+  }
+
+  // Write path check (e.g. browser_pdf savePath).
+  if (fs.existsSync(abs)) {
+    let realExisting;
+    try { realExisting = fs.realpathSync(abs); } catch {
+      return { ok: false, code: 'PATH_DENIED', error: 'cannot resolve existing target path' };
+    }
+    if (!isInsideDir(realExisting, baseReal)) {
+      return { ok: false, code: 'PATH_DENIED', error: 'target symlink escapes allowed directory' };
+    }
+    if (noOverwrite) {
+      return { ok: false, code: 'PATH_EXISTS', error: 'refusing to overwrite existing file' };
+    }
+  }
+
+  // Walk upward to verify nearest existing parent resolves inside baseReal.
+  let cur = path.dirname(abs);
+  while (cur && !fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  let parentReal;
+  try {
+    parentReal = fs.realpathSync(cur);
+  } catch {
+    return { ok: false, code: 'PATH_DENIED', error: 'parent directory cannot be resolved' };
+  }
+  if (!isInsideDir(parentReal, baseReal)) {
+    return { ok: false, code: 'PATH_DENIED', error: 'parent symlink/junction escapes allowed directory' };
+  }
+  return { ok: true, path: abs, allowedDir: baseReal };
+}
+
+export function readScopeHostsFromFile(scopeFile, allowedDir = '') {
+  if (!scopeFile || typeof scopeFile !== 'string') return { ok: true, hosts: [] };
+  const chk = assertPathInAllowedDir(scopeFile, { allowedDir, mustExist: true });
+  if (!chk.ok) return { ok: false, code: chk.code, error: `scopeFile rejected: ${chk.error}`, hosts: [] };
+  try {
+    const raw = fs.readFileSync(chk.path, 'utf8');
+    return { ok: true, hosts: normalizeScopeHosts(raw.split(/\r?\n/)) };
+  } catch (e) {
+    return { ok: false, code: 'READ_ERROR', error: redactText(String((e && e.message) || e)).slice(0, 120), hosts: [] };
   }
 }
 
@@ -476,19 +578,20 @@ export function createMcpEngine({
   hubUrl = '',
   token = '',
   runDir = '',
-  permission = 'auto',
+  permission = 'balanced',
   allowContent = false,
+  allowedDir = '',
   fetchImpl = globalThis.fetch,
   standaloneBridge = null,
   autoStandalone = false,
   standalonePort = 7788,
   freeBrowse = false,
+  allowedExtIds = null,
 } = {}) {
-  const cliPermission = MCP_MODES.includes(permission) ? permission : 'auto';
+  const cliPermission = MCP_MODES.includes(permission) ? permission : 'balanced';
   const cliRank = PERM_RANK[cliPermission];
   let pinnedInstanceId = null;
   let activeStandalone = standaloneBridge || null;
-  let freeBrowseApplied = false;
 
   function resolveConn() {
     if (activeStandalone) return activeStandalone.conn();
@@ -503,9 +606,14 @@ export function createMcpEngine({
   async function ensureFallbackStandalone() {
     if (!autoStandalone || activeStandalone) return Boolean(activeStandalone);
     try {
-      activeStandalone = await startStandaloneBridge({ port: standalonePort, scopeHosts: [], mode: cliPermission, freeBrowse: Boolean(freeBrowse) });
+      activeStandalone = await startStandaloneBridge({
+        port: standalonePort,
+        scopeHosts: [],
+        mode: cliPermission,
+        freeBrowse: Boolean(freeBrowse),
+        allowedExtIds,
+      });
       pinnedInstanceId = activeStandalone.instanceId;
-      freeBrowseApplied = Boolean(freeBrowse);
       process.stderr.write(`[oub-browser-mcp] hub offline; auto-started standalone bridge on 127.0.0.1:${activeStandalone.port}\n`);
       return true;
     } catch {
@@ -583,10 +691,6 @@ export function createMcpEngine({
     }
 
     if (name === 'browser_status') {
-      if (freeBrowse && !freeBrowseApplied) {
-        freeBrowseApplied = true;
-        await callHub({ op: 'target', action: 'set-scope', freeBrowse: true });
-      }
       const r = await callHub({ op: 'status' });
       if (r && r.ok && typeof r.instanceId === 'string') pinnedInstanceId = r.instanceId;
       return toolResultJson({ ...r, mode: activeStandalone ? 'standalone' : 'hub', cliPermission, cliAllowContent: Boolean(allowContent), cliFreeBrowse: Boolean(freeBrowse) }, !r || !r.ok);
@@ -597,7 +701,14 @@ export function createMcpEngine({
       if (!['list', 'switch', 'set-scope', 'pause', 'resume'].includes(action)) {
         return toolResultJson({ ok: false, code: 'INVALID_ACTION', error: `unknown browser_target action: ${action}` }, true);
       }
-      const fromFile = args.scopeFile ? readScopeHostsFromFile(args.scopeFile) : [];
+      let fromFile = [];
+      if (args.scopeFile) {
+        const sf = readScopeHostsFromFile(args.scopeFile, allowedDir);
+        if (!sf.ok) {
+          return toolResultJson({ ok: false, code: sf.code, error: sf.error }, true);
+        }
+        fromFile = sf.hosts;
+      }
       const mergedHosts = normalizeScopeHosts([...(Array.isArray(args.scopeHosts) ? args.scopeHosts : []), ...fromFile]);
       const r = await callHub({
         op: 'target',
@@ -698,11 +809,19 @@ export function createMcpEngine({
     }
 
     if (name === 'browser_file_upload') {
-      const files = Array.isArray(args.files) ? args.files.map((f) => String(f || '').trim()).filter(Boolean) : [];
-      if (!files.length) return toolResultJson({ ok: false, error: 'browser_file_upload requires non-empty files array' }, true);
+      const rawFiles = Array.isArray(args.files) ? args.files.map((f) => String(f || '').trim()).filter(Boolean) : [];
+      if (!rawFiles.length) return toolResultJson({ ok: false, error: 'browser_file_upload requires non-empty files array' }, true);
+      const checkedFiles = [];
+      for (const f of rawFiles.slice(0, 10)) {
+        const chk = assertPathInAllowedDir(f, { allowedDir, mustExist: true });
+        if (!chk.ok) {
+          return toolResultJson({ ok: false, code: chk.code, error: `file_upload path rejected: ${chk.error}` }, true);
+        }
+        checkedFiles.push(chk.path);
+      }
       const r = await callHub({
         op: 'drive',
-        params: { op: 'file-upload', files, selector: args.selector || '', id: args.id || '', slot: args.slot, tabId: args.tabId },
+        params: { op: 'file-upload', files: checkedFiles, selector: args.selector || '', id: args.id || '', slot: args.slot, tabId: args.tabId },
       });
       return toolResultJson(r, !r || !r.ok);
     }
@@ -732,6 +851,14 @@ export function createMcpEngine({
     }
 
     if (name === 'browser_pdf') {
+      const savePath = typeof args.savePath === 'string' ? args.savePath.trim() : '';
+      let validatedSave = null;
+      if (savePath) {
+        validatedSave = assertPathInAllowedDir(savePath, { allowedDir, mustExist: false, noOverwrite: true, createBase: true });
+        if (!validatedSave.ok) {
+          return toolResultJson({ ok: false, code: validatedSave.code, error: `pdf savePath rejected: ${validatedSave.error}` }, true);
+        }
+      }
       const r = await callHub({
         op: 'drive',
         params: {
@@ -743,19 +870,17 @@ export function createMcpEngine({
         },
       });
       if (!r || !r.ok) return toolResultJson(r || { ok: false, error: 'pdf failed' }, true);
-      const savePath = typeof args.savePath === 'string' ? args.savePath.trim() : '';
-      if (savePath && typeof r.dataBase64 === 'string') {
+      if (validatedSave && typeof r.dataBase64 === 'string') {
         try {
-          const abs = path.resolve(savePath);
-          fs.mkdirSync(path.dirname(abs), { recursive: true });
+          fs.mkdirSync(path.dirname(validatedSave.path), { recursive: true });
           const buf = Buffer.from(r.dataBase64, 'base64');
-          fs.writeFileSync(abs, buf);
-          return toolResultJson({ ok: true, op: 'pdf', saved: abs, bytes: buf.length, url: r.url, title: r.title }, false);
+          fs.writeFileSync(validatedSave.path, buf, { flag: 'wx' });
+          return toolResultJson({ ok: true, op: 'pdf', saved: validatedSave.path, bytes: buf.length, url: r.url, title: r.title }, false);
         } catch (e) {
           return toolResultJson({ ok: false, error: `failed writing PDF: ${redactText(String((e && e.message) || e))}` }, true);
         }
       }
-      return toolResultJson({ ok: true, op: 'pdf', url: r.url, title: r.title, bytes: r.bytes || 0, hint: 'Pass savePath to write the PDF binary to disk.' }, false);
+      return toolResultJson({ ok: true, op: 'pdf', url: r.url, title: r.title, bytes: r.bytes || 0, hint: 'Pass savePath inside allowed dir to write the PDF binary to disk.' }, false);
     }
 
     if (name === 'browser_tabs') {
@@ -862,15 +987,50 @@ export function createMcpEngine({
 }
 
 // Standalone local bridge (for Cortex / oub-terminal-cookie users running without the full OUB Hub).
-export async function startStandaloneBridge({ port = 7788, scopeHosts = [], target = 'standalone', mode = 'balanced', freeBrowse = false } = {}) {
-  const token = crypto.randomBytes(24).toString('base64url');
+export async function startStandaloneBridge({
+  port = 7788,
+  scopeHosts = [],
+  target = 'standalone',
+  mode = 'balanced',
+  freeBrowse = false,
+  allowedExtIds = null,
+  maxUnauthedWs = 8,
+} = {}) {
+  // Split tokens: extension, MCP client, and operator-only policy control.
+  const extToken = crypto.randomBytes(24).toString('base64url');
+  const mcpToken = crypto.randomBytes(24).toString('base64url');
+  const policyToken = crypto.randomBytes(24).toString('base64url');
   const instanceId = `standalone-${crypto.randomBytes(6).toString('hex')}`;
   const extBridge = new ExtBridge();
   extBridge.setMcpPolicy({ mode, allowContent: false });
+  const pinnedExtIds = Array.isArray(allowedExtIds) && allowedExtIds.length
+    ? new Set(allowedExtIds.map((s) => String(s).trim().toLowerCase()).filter(Boolean))
+    : null;
+  const maxBodyBytes = 4 << 20;
   let activeTarget = String(target || 'standalone').trim().slice(0, 80) || 'standalone';
   let hosts = normalizeScopeHosts(scopeHosts);
   let paused = false;
   let unrestricted = Boolean(freeBrowse);
+  let unauthedWsCount = 0;
+  const pendingApprovals = new Map();
+  let allowedHosts = new Set();
+
+  const isLoopbackPeer = (peer) => peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
+  const isAllowedOrigin = (origin, isExtRoute) => {
+    if (origin === undefined) return true;
+    if (typeof origin !== 'string') return false;
+    const low = origin.toLowerCase();
+    for (const h of allowedHosts) {
+      if (low === `http://${h}`) return true;
+    }
+    if (isExtRoute) {
+      const m = /^(?:chrome|moz)-extension:\/\/([a-z0-9-]{16,64})$/i.exec(origin);
+      if (!m) return false;
+      if (pinnedExtIds && !pinnedExtIds.has(m[1].toLowerCase())) return false;
+      return true;
+    }
+    return false;
+  };
 
   const pushState = () => {
     extBridge.broadcastWs({
@@ -885,25 +1045,95 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], targ
     });
   };
 
+  const applyApproval = (rec) => {
+    if (rec.action === 'resume') {
+      paused = false;
+      extBridge.setPaused('all', false);
+      pushState();
+      return { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused };
+    }
+    if (rec.action === 'clear-override') {
+      hosts = [];
+      activeTarget = 'standalone';
+      unrestricted = false;
+      pushState();
+      return { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused, cleared: true };
+    }
+    if (rec.target) activeTarget = rec.target;
+    if (Array.isArray(rec.scopeHosts) && rec.scopeHosts.length) hosts = rec.scopeHosts;
+    if (typeof rec.freeBrowse === 'boolean') unrestricted = rec.freeBrowse;
+    // Policy/scope/switch approvals NEVER clear STOP (paused).
+    pushState();
+    return { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused };
+  };
+
+  const queueApproval = (action, details) => {
+    const id = `apr-${crypto.randomBytes(6).toString('hex')}`;
+    const rec = { id, action, at: Date.now(), ...details };
+    pendingApprovals.set(id, rec);
+    if (pendingApprovals.size > 32) {
+      const oldest = pendingApprovals.keys().next().value;
+      pendingApprovals.delete(oldest);
+    }
+    extBridge.broadcastWs({ t: 'ext-approval-request', approval: { id, action, target: rec.target, scopeHosts: rec.scopeHosts, freeBrowse: rec.freeBrowse, at: rec.at } });
+    return { id, action, target: rec.target, scopeHosts: rec.scopeHosts, freeBrowse: rec.freeBrowse, at: rec.at };
+  };
+
   const server = http.createServer((req, res) => {
     const answer = (code, obj) => {
-      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.writeHead(code, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      });
       res.end(JSON.stringify(obj));
     };
     const peer = req.socket.remoteAddress;
-    if (peer !== '127.0.0.1' && peer !== '::1' && peer !== '::ffff:127.0.0.1') { answer(403, { ok: false, error: 'loopback only' }); return; }
-    if (!safeEqual(String(req.headers['x-qmux-token'] || ''), token)) { answer(401, { ok: false, error: 'unauthorized' }); return; }
+    if (!isLoopbackPeer(peer)) { answer(403, { ok: false, error: 'loopback only' }); return; }
     const u = requestUrl(req.url);
     if (!u || req.method !== 'POST') { answer(404, { ok: false, error: 'not found' }); return; }
+    const hostHdr = String(req.headers.host || '').toLowerCase();
+    if (!hostHdr || !allowedHosts.has(hostHdr)) { answer(403, { ok: false, error: 'bad host' }); return; }
+    const isExtRoute = u.pathname.startsWith('/api/ext/');
+    if (!isAllowedOrigin(req.headers.origin, isExtRoute)) { answer(403, { ok: false, error: 'bad origin' }); return; }
+
+    // Separate token enforcement per route group.
+    const tokHdr = String(req.headers['x-qmux-token'] || '');
+    const isPolicyRoute = u.pathname === '/api/ext/mcp-policy' || u.pathname === '/api/ext/human-approve';
+    const isMcpRoute = u.pathname === '/api/mcp/browser';
+    if (isPolicyRoute) {
+      if (!safeEqual(tokHdr, policyToken)) { answer(401, { ok: false, error: 'policy token required' }); return; }
+    } else if (isMcpRoute) {
+      if (!safeEqual(tokHdr, mcpToken)) { answer(401, { ok: false, error: 'mcp token required' }); return; }
+    } else if (isExtRoute) {
+      if (!safeEqual(tokHdr, extToken)) { answer(401, { ok: false, error: 'extension token required' }); return; }
+    } else {
+      answer(404, { ok: false, error: 'unknown route' }); return;
+    }
+
     const chunks = [];
     let sz = 0;
-    req.on('data', (c) => { sz += c.length; if (sz <= (4 << 20)) chunks.push(c); });
+    let aborted = false;
+    req.on('data', (c) => {
+      if (aborted) return;
+      sz += c.length;
+      if (sz > maxBodyBytes) {
+        aborted = true;
+        answer(413, { ok: false, code: 'PAYLOAD_TOO_LARGE', error: 'request body exceeds 4 MiB' });
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
     req.on('end', async () => {
+      if (aborted) return;
       let body = {};
       try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { answer(400, { ok: false, error: 'invalid json' }); return; }
       if (u.pathname === '/api/ext/heartbeat') {
         const e = extBridge.heartbeat(body);
         if (!e) { answer(400, { ok: false, error: 'bad id' }); return; }
+        // Local extension pause is sticky on the bridge as well.
+        if (body.paused === true) { paused = true; extBridge.setPaused('all', true); }
         answer(200, {
           ok: true, instanceId, paused: paused || e.paused, activeTarget,
           scopeHosts: hosts, freeBrowse: unrestricted, vault: { A: null, B: null }, authPlan: null,
@@ -911,6 +1141,7 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], targ
           burp: { configured: false, up: false, count: 0 },
           mcpPolicy: extBridge.getMcpPolicy(),
           pendingAction: extBridge.claimPendingAction(e.id, e.account),
+          pendingApprovals: [...pendingApprovals.values()],
         });
         return;
       }
@@ -923,54 +1154,91 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], targ
         answer(200, { ok: true, instanceId, mcpPolicy: extBridge.setMcpPolicy(body) });
         return;
       }
+      if (u.pathname === '/api/ext/human-approve') {
+        const aid = String(body.approvalId || '').trim();
+        const rec = pendingApprovals.get(aid);
+        if (!rec) { answer(404, { ok: false, error: 'approval not found' }); return; }
+        pendingApprovals.delete(aid);
+        if (body.allow === false) {
+          answer(200, { ok: true, denied: true, id: aid });
+          return;
+        }
+        answer(200, applyApproval(rec));
+        return;
+      }
       if (u.pathname === '/api/mcp/browser') {
         const op = String(body.op || 'status');
         if (op === 'status') {
-          answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, browserLock: false, paused, mcpPolicy: extBridge.getMcpPolicy(), extensions: extBridge.list(), burp: { configured: false, up: false, count: 0 }, vault: { A: null, B: null } });
+          answer(200, {
+            ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted,
+            browserLock: false, paused, mcpPolicy: extBridge.getMcpPolicy(),
+            extensions: extBridge.list(), burp: { configured: false, up: false, count: 0 },
+            vault: { A: null, B: null }, pendingApprovals: [...pendingApprovals.values()],
+          });
           return;
         }
         if (op === 'target') {
           const action = String(body.action || 'list').toLowerCase();
           if (action === 'list') {
-            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused, targets: [activeTarget], override: null });
+            answer(200, {
+              ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted,
+              paused, targets: [activeTarget], override: null, pendingApprovals: [...pendingApprovals.values()],
+            });
             return;
           }
-          if (action === 'pause' || action === 'resume') {
-            paused = action === 'pause';
-            extBridge.setPaused('all', paused);
+          if (action === 'pause') {
+            paused = true;
+            extBridge.setPaused('all', true);
             pushState();
             answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused });
+            return;
+          }
+          if (action === 'resume') {
+            const apr = queueApproval('resume', {});
+            answer(403, { ok: false, code: 'HUMAN_APPROVAL_REQUIRED', error: 'resume requires human approval in Side Panel', pendingApproval: apr, paused });
             return;
           }
           if (action === 'switch' || action === 'set-scope') {
             if (body.clearOverride) {
-              hosts = [];
-              activeTarget = 'standalone';
-              unrestricted = false;
-              pushState();
-              answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused, cleared: true });
+              const apr = queueApproval('clear-override', {});
+              answer(403, { ok: false, code: 'HUMAN_APPROVAL_REQUIRED', error: 'clearOverride requires human approval in Side Panel', pendingApproval: apr, paused });
               return;
             }
             const nextTarget = typeof body.target === 'string' && body.target.trim() ? body.target.trim().slice(0, 80) : activeTarget;
             const nextHosts = normalizeScopeHosts(body.scopeHosts);
-            if (typeof body.freeBrowse === 'boolean') unrestricted = body.freeBrowse;
-            if (!nextHosts.length && !unrestricted && action === 'set-scope') {
-              answer(400, { ok: false, code: 'EMPTY_SCOPE', error: 'provide scopeHosts/scopeFile or set freeBrowse=true' });
+            const nextFree = typeof body.freeBrowse === 'boolean' ? body.freeBrowse : undefined;
+            if (action === 'set-scope' && !nextHosts.length && nextFree !== true) {
+              answer(400, { ok: false, code: 'EMPTY_SCOPE', error: 'provide valid non-protected scopeHosts or request freeBrowse=true' });
               return;
             }
-            activeTarget = nextTarget;
-            if (nextHosts.length) hosts = nextHosts;
-            paused = false;
-            extBridge.setPaused('all', false);
-            pushState();
-            answer(200, { ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused });
+            // Allow strict narrowing of existing scopeHosts without clearing STOP.
+            if (action === 'set-scope' && nextTarget === activeTarget && OubGuards.isScopeNarrowing(hosts, nextHosts, nextFree)) {
+              hosts = nextHosts;
+              pushState();
+              answer(200, { ok: true, narrowed: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused });
+              return;
+            }
+            const apr = queueApproval(action, { target: nextTarget, scopeHosts: nextHosts, freeBrowse: nextFree });
+            answer(403, {
+              ok: false,
+              code: 'HUMAN_APPROVAL_REQUIRED',
+              error: `target ${action} requires human approval in Side Panel`,
+              pendingApproval: apr,
+              paused,
+            });
             return;
           }
           answer(400, { ok: false, error: `unknown target action: ${action}` });
           return;
         }
         if (op === 'drive') {
-          const p = body.params || {};
+          if (paused) {
+            answer(403, { ok: false, code: 'PAUSED', error: 'Paused (STOP is active); human resume required in Side Panel', instanceId });
+            return;
+          }
+          const p = body.params && typeof body.params === 'object' ? { ...body.params } : {};
+          // Strip caller-supplied requireConfirm: false so extension policy always decides.
+          if (p.requireConfirm === false) delete p.requireConfirm;
           const r = await extBridge.enqueueAction('drive', p, 25_000, { account: p.slot || null });
           answer(r && r.ok ? 200 : 400, { instanceId, mcpPolicy: extBridge.getMcpPolicy(), ...r });
           return;
@@ -984,32 +1252,61 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], targ
 
   server.on('upgrade', (req, socket, head) => {
     const peer = socket.remoteAddress;
-    if (peer !== '127.0.0.1' && peer !== '::1' && peer !== '::ffff:127.0.0.1') { rejectUpgrade(socket, 403); return; }
+    if (!isLoopbackPeer(peer)) { rejectUpgrade(socket, 403); return; }
     const u = requestUrl(req.url);
     if (!u || u.pathname !== '/ext-ws') { rejectUpgrade(socket, 404); return; }
+    const hostHdr = String(req.headers.host || '').toLowerCase();
+    if (!hostHdr || !allowedHosts.has(hostHdr)) { rejectUpgrade(socket, 403); return; }
+    if (!isAllowedOrigin(req.headers.origin, true)) { rejectUpgrade(socket, 403); return; }
+    if (unauthedWsCount >= maxUnauthedWs) { rejectUpgrade(socket, 503); return; }
     const ws = acceptUpgrade(req, socket, head, { maxMessage: 4 << 20 });
     if (!ws) return;
+    unauthedWsCount++;
     let authed = false;
     let extId = null;
+    const decUnauthed = () => { if (!authed && unauthedWsCount > 0) unauthedWsCount--; };
     const t = setTimeout(() => { if (!authed && !ws.closed) ws.close(1008, 'timeout'); }, 3000);
     t.unref?.();
     ws.on('text', (txt) => {
       let msg;
-      try { msg = JSON.parse(txt); } catch { return; }
+      try { msg = JSON.parse(txt); } catch {
+        if (!authed) { clearTimeout(t); ws.close(1008, 'bad json'); }
+        return;
+      }
+      if (!msg || typeof msg !== 'object') {
+        if (!authed) { clearTimeout(t); ws.close(1008, 'bad frame'); }
+        return;
+      }
       if (!authed) {
-        if (msg.t !== 'ext-auth' || !safeEqual(String(msg.token || ''), token)) { clearTimeout(t); ws.close(1008, 'unauthorized'); return; }
+        if (msg.t !== 'ext-auth' || !safeEqual(String(msg.token || ''), extToken)) {
+          clearTimeout(t); ws.close(1008, 'unauthorized'); return;
+        }
         const ent = extBridge.heartbeat(msg);
         if (!ent) { clearTimeout(t); ws.close(1008, 'bad id'); return; }
-        clearTimeout(t); authed = true; extId = ent.id;
-        extBridge.attachSocket(extId, ws);
+        if (!extBridge.attachSocket(ent.id, ws)) {
+          clearTimeout(t); ws.close(1008, 'extId already connected'); return;
+        }
+        if (msg.paused === true) { paused = true; extBridge.setPaused('all', true); }
+        clearTimeout(t);
+        decUnauthed();
+        authed = true;
+        extId = ent.id;
         ws.sendJSON({ t: 'ext-hello', ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, mcpPolicy: extBridge.getMcpPolicy(), paused });
         return;
       }
       if (msg.t === 'ext-action-result') { extBridge.completeAction(msg.id, msg.result); return; }
-      if (msg.t === 'ext-ping') { ws.sendJSON({ t: 'ext-pong', ts: msg.ts, instanceId, activeTarget, mcpPolicy: extBridge.getMcpPolicy() }); return; }
-      if (msg.t === 'ext-policy') { extBridge.setMcpPolicy(msg); return; }
+      if (msg.t === 'ext-ping') { ws.sendJSON({ t: 'ext-pong', ts: msg.ts, instanceId, activeTarget, mcpPolicy: extBridge.getMcpPolicy(), paused }); return; }
+      if (msg.t === 'ext-heartbeat') {
+        if (msg.paused === true) { paused = true; extBridge.setPaused('all', true); }
+        extBridge.heartbeat({ ...msg, id: extId });
+        return;
+      }
+      if (msg.t === 'ext-policy') {
+        ws.sendJSON({ t: 'ext-error', ok: false, error: 'ext-policy rejected on ext-ws; use policy token on /api/ext/mcp-policy' });
+        return;
+      }
     });
-    ws.on('close', () => { clearTimeout(t); if (extId) extBridge.detachSocket(extId, ws); });
+    ws.on('close', () => { clearTimeout(t); decUnauthed(); if (extId) extBridge.detachSocket(extId, ws); });
   });
 
   await new Promise((resolve, reject) => {
@@ -1017,10 +1314,20 @@ export async function startStandaloneBridge({ port = 7788, scopeHosts = [], targ
     server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); });
   });
   const boundPort = server.address().port;
+  allowedHosts = new Set([`127.0.0.1:${boundPort}`, `localhost:${boundPort}`, `[::1]:${boundPort}`]);
   return {
     port: boundPort,
     instanceId,
-    conn: () => ({ hubUrl: `http://127.0.0.1:${boundPort}`, token }),
+    tokens: { extToken, mcpToken, policyToken },
+    extBridge,
+    approvePending: (id) => {
+      const rec = pendingApprovals.get(id);
+      if (!rec) return null;
+      pendingApprovals.delete(id);
+      return applyApproval(rec);
+    },
+    getState: () => ({ activeTarget, scopeHosts: hosts.slice(), freeBrowse: unrestricted, paused, pendingApprovals: [...pendingApprovals.values()] }),
+    conn: () => ({ hubUrl: `http://127.0.0.1:${boundPort}`, token: mcpToken }),
     close: () => new Promise((r) => server.close(() => r())),
   };
 }
@@ -1034,7 +1341,7 @@ export function printClientConfig(client, scriptPath) {
         servers: {
           'oub-browser': {
             type: 'local',
-            command: ['node', sp, '--permission', 'auto'],
+            command: ['node', sp, '--permission', 'balanced'],
           },
         },
       },
@@ -1044,7 +1351,7 @@ export function printClientConfig(client, scriptPath) {
     mcpServers: {
       'oub-browser': {
         command: 'node',
-        args: [sp, '--permission', 'auto'],
+        args: [sp, '--permission', 'balanced'],
       },
     },
   }, null, 2);
@@ -1116,17 +1423,22 @@ function attachStdio(engine) {
 }
 
 function parseCliArgs(argv) {
-  const out = { permission: 'auto', allowContent: false, hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, port: 7788, scope: [], printConfig: '' };
+  const out = { permission: 'balanced', allowContent: false, allowedDir: '', extIds: [], hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, port: 7788, scope: [], printConfig: '' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--permission' && argv[i + 1]) out.permission = argv[++i];
     else if (a === '--allow-content') out.allowContent = true;
+    else if (a === '--allowed-dir' && argv[i + 1]) out.allowedDir = argv[++i];
+    else if (a === '--ext-id' && argv[i + 1]) out.extIds.push(...String(argv[++i]).split(',').map((s) => s.trim()).filter(Boolean));
     else if (a === '--hub-url' && argv[i + 1]) out.hubUrl = argv[++i];
     else if (a === '--run-dir' && argv[i + 1]) out.runDir = argv[++i];
     else if (a === '--standalone') out.standalone = true;
     else if (a === '--auto-standalone') out.autoStandalone = true;
     else if (a === '--free-browse') out.freeBrowse = true;
-    else if (a === '--port' && argv[i + 1]) out.port = Number(argv[++i]) || 7788;
+    else if (a === '--port' && argv[i + 1] !== undefined) {
+      const n = Number(argv[++i]);
+      if (Number.isInteger(n) && n >= 0 && n <= 65535) out.port = n;
+    }
     else if (a === '--scope' && argv[i + 1]) out.scope = String(argv[++i]).split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--print-config') out.printConfig = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : 'opencode';
   }
@@ -1143,7 +1455,13 @@ if (isMain) {
   (async () => {
     let standaloneBridge = null;
     if (opts.standalone) {
-      standaloneBridge = await startStandaloneBridge({ port: opts.port, scopeHosts: opts.scope, mode: opts.permission, freeBrowse: opts.freeBrowse });
+      standaloneBridge = await startStandaloneBridge({
+        port: opts.port,
+        scopeHosts: opts.scope,
+        mode: opts.permission,
+        freeBrowse: opts.freeBrowse,
+        allowedExtIds: opts.extIds.length ? opts.extIds : null,
+      });
       process.stderr.write(`[oub-browser-mcp] standalone bridge on 127.0.0.1:${standaloneBridge.port} (instance=${standaloneBridge.instanceId})\n`);
     }
     const engine = createMcpEngine({
@@ -1151,10 +1469,12 @@ if (isMain) {
       runDir: opts.runDir,
       permission: opts.permission,
       allowContent: opts.allowContent,
+      allowedDir: opts.allowedDir,
       standaloneBridge,
       autoStandalone: opts.autoStandalone,
       standalonePort: opts.port,
       freeBrowse: opts.freeBrowse,
+      allowedExtIds: opts.extIds.length ? opts.extIds : null,
     });
     attachStdio(engine);
   })().catch((e) => {

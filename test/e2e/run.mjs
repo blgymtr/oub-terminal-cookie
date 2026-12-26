@@ -227,14 +227,16 @@ async function main() {
     });
 
     const conn = bridge.conn();
+    const extToken = bridge.tokens ? bridge.tokens.extToken : conn.token;
+    const mcpToken = bridge.tokens ? bridge.tokens.mcpToken : conn.token;
     const bridgePort = Number(new URL(conn.hubUrl).port);
     fs.writeFileSync(
       path.join(tmpRunDir, 'hub.json'),
-      JSON.stringify({ port: bridgePort, token: conn.token }),
+      JSON.stringify({ port: bridgePort, token: mcpToken }),
       'utf8'
     );
 
-    mcp = new McpStdioClient(['--permission', 'auto', '--run-dir', tmpRunDir]);
+    mcp = new McpStdioClient(['--permission', 'auto', '--run-dir', tmpRunDir, '--allowed-dir', path.join(__dirname, 'fixtures')]);
     await mcp.request('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
@@ -280,7 +282,7 @@ async function main() {
       await new Promise((resolve) => {
         chrome.runtime.sendMessage({ type: 'oub-heartbeat-now' }, () => resolve());
       });
-    }, { hubUrl: conn.hubUrl, token: conn.token });
+    }, { hubUrl: conn.hubUrl, token: extToken });
 
     // Open target page on app.acme.example
     const page = context.pages().find((p) => p !== pairPage) || await context.newPage();
