@@ -122,7 +122,7 @@
       const r = el.getBoundingClientRect();
       const inVp = r.bottom >= 0 && r.right >= 0 && r.top <= vh && r.left <= vw;
       if (viewportOnly && !inVp) continue;
-      const text = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const text = accessibleLabel(el).slice(0, 80);
       const name = (el.getAttribute('name') || el.id || '').slice(0, 60);
       const role = (el.getAttribute('role') || '').slice(0, 24);
       if (filterQ && !text.toLowerCase().includes(filterQ) && !name.toLowerCase().includes(filterQ) && !role.toLowerCase().includes(filterQ)) continue;
@@ -224,6 +224,8 @@
     const inlineCount = document.querySelectorAll('script:not([src])').length;
     return { ok: true, url: location.href, count: out.length, inlineScripts: inlineCount, sources: out };
   }
+  const __activeWaits = new Map();
+  let __batchAbortCode = '';
   async function waitForCondition(msg) {
     const timeoutMs = Math.max(100, Math.min(15000, Number(msg.timeoutMs) || 5000));
     const selector = typeof msg.selector === 'string' ? msg.selector.trim() : '';
@@ -231,45 +233,59 @@
     const text = typeof msg.text === 'string' ? msg.text.trim() : '';
     const urlContains = typeof msg.urlContains === 'string' ? msg.urlContains.trim() : '';
     const idleMs = Number(msg.idleMs) > 0 ? Math.min(5000, Number(msg.idleMs)) : 0;
+    const waitKey = msg.actionId ? String(msg.actionId) : ('w-' + Math.random().toString(36).slice(2, 10));
     const t0 = Date.now();
-    if (idleMs > 0 && !selector && !goneSelector && !text && !urlContains) {
-      return await new Promise((resolve) => {
-        let lastMut = Date.now();
-        const obs = new MutationObserver(() => { lastMut = Date.now(); });
-        try { obs.observe(document.documentElement || document.body, { childList: true, subtree: true, attributes: true }); } catch { /* ignore */ }
-        const iv = setInterval(() => {
-          const now = Date.now();
-          if (now - lastMut >= idleMs) {
-            clearInterval(iv); obs.disconnect();
-            resolve({ ok: true, matched: 'dom_idle', waitedMs: now - t0, url: location.href, title: document.title });
-          } else if (now - t0 >= timeoutMs) {
-            clearInterval(iv); obs.disconnect();
-            resolve({ ok: false, timeout: true, error: `dom did not settle within ${timeoutMs}ms`, waitedMs: now - t0, url: location.href });
-          }
-        }, 80);
-      });
+    let cancelled = null;
+    const cancelObj = { cancel: (code) => { cancelled = code || 'ACTION_CANCELLED'; } };
+    __activeWaits.set(waitKey, cancelObj);
+    try {
+      if (idleMs > 0 && !selector && !goneSelector && !text && !urlContains) {
+        return await new Promise((resolve) => {
+          let lastMut = Date.now();
+          let obs = null;
+          try {
+            obs = new MutationObserver(() => { lastMut = Date.now(); });
+            obs.observe(document.documentElement || document.body, { childList: true, subtree: true, attributes: true });
+          } catch { /* ignore */ }
+          const done = (res) => { clearInterval(iv); if (obs) try { obs.disconnect(); } catch { /* ignore */ } resolve(res); };
+          cancelObj.cancel = (code) => done({ ok: false, code: code || 'ACTION_CANCELLED', error: code === 'PAUSED' ? 'wait halted: STOP is active' : 'wait cancelled', waitedMs: Date.now() - t0, url: location.href });
+          const iv = setInterval(() => {
+            const now = Date.now();
+            if (cancelled) done({ ok: false, code: cancelled, error: cancelled === 'PAUSED' ? 'wait halted: STOP is active' : 'wait cancelled', waitedMs: now - t0, url: location.href });
+            else if (now - lastMut >= idleMs) done({ ok: true, matched: 'dom_idle', waitedMs: now - t0, url: location.href, title: document.title });
+            else if (now - t0 >= timeoutMs) done({ ok: false, timeout: true, error: `dom did not settle within ${timeoutMs}ms`, waitedMs: now - t0, url: location.href });
+          }, 80);
+        });
+      }
+      const check = () => {
+        if (selector) {
+          try { const n = document.querySelector(selector); if (!n || !isVisible(n)) return false; } catch { return false; }
+        }
+        if (goneSelector) {
+          try { const n = document.querySelector(goneSelector); if (n && isVisible(n)) return false; } catch { return false; }
+        }
+        if (text) {
+          const body = (document.body && document.body.innerText) || '';
+          if (!body.toLowerCase().includes(text.toLowerCase())) return false;
+        }
+        if (urlContains) {
+          if (!location.href.toLowerCase().includes(urlContains.toLowerCase())) return false;
+        }
+        return true;
+      };
+      while (Date.now() - t0 < timeoutMs) {
+        if (cancelled) return { ok: false, code: cancelled, error: cancelled === 'PAUSED' ? 'wait halted: STOP is active' : 'wait cancelled', waitedMs: Date.now() - t0, url: location.href };
+        if (check()) return { ok: true, matched: selector || goneSelector || text || urlContains || 'ready', waitedMs: Date.now() - t0, url: location.href, title: document.title };
+        await new Promise((r) => {
+          const t = setTimeout(r, 90);
+          cancelObj.cancel = (code) => { cancelled = code || 'ACTION_CANCELLED'; clearTimeout(t); r(); };
+        });
+      }
+      if (cancelled) return { ok: false, code: cancelled, error: cancelled === 'PAUSED' ? 'wait halted: STOP is active' : 'wait cancelled', waitedMs: Date.now() - t0, url: location.href };
+      return { ok: false, timeout: true, error: `wait condition not met within ${timeoutMs}ms`, waitedMs: Date.now() - t0, url: location.href };
+    } finally {
+      __activeWaits.delete(waitKey);
     }
-    const check = () => {
-      if (selector) {
-        try { const n = document.querySelector(selector); if (!n || !isVisible(n)) return false; } catch { return false; }
-      }
-      if (goneSelector) {
-        try { const n = document.querySelector(goneSelector); if (n && isVisible(n)) return false; } catch { return false; }
-      }
-      if (text) {
-        const body = (document.body && document.body.innerText) || '';
-        if (!body.toLowerCase().includes(text.toLowerCase())) return false;
-      }
-      if (urlContains) {
-        if (!location.href.toLowerCase().includes(urlContains.toLowerCase())) return false;
-      }
-      return true;
-    };
-    while (Date.now() - t0 < timeoutMs) {
-      if (check()) return { ok: true, matched: selector || goneSelector || text || urlContains || 'ready', waitedMs: Date.now() - t0, url: location.href, title: document.title };
-      await new Promise((r) => setTimeout(r, 90));
-    }
-    return { ok: false, timeout: true, error: `wait condition not met within ${timeoutMs}ms`, waitedMs: Date.now() - t0, url: location.href };
   }
   function buildRead() {
     const text = (document.body && document.body.innerText || '').replace(/\s+/g, ' ').trim();
@@ -302,54 +318,150 @@
     if (inner !== undefined && inner !== null) return String(inner);
     return el.textContent ? String(el.textContent) : '';
   }
-  function elementLabel(el) {
+  function composedParent(node) {
+    if (!node) return null;
+    if (node.assignedSlot) return node.assignedSlot;
+    if (node.parentElement) return node.parentElement;
+    const p = node.parentNode;
+    if (p && (p.nodeType === 11 || (p.host && !p.tagName))) return p.host || null;
+    if (p && p.tagName) return p;
+    return null;
+  }
+  function slottedTextOf(el) {
+    if (!el) return '';
+    const out = [];
+    const readSlot = (sl) => {
+      if (!sl || typeof sl.assignedNodes !== 'function') return;
+      try {
+        for (const n of sl.assignedNodes({ flatten: true }) || []) {
+          const t = n && (n.nodeType === 3 ? n.textContent : textOf(n));
+          if (t) out.push(String(t));
+        }
+      } catch { /* ignore */ }
+    };
+    if (String(el.tagName || '').toUpperCase() === 'SLOT') readSlot(el);
+    if (el.querySelectorAll) {
+      try { for (const sl of el.querySelectorAll('slot')) readSlot(sl); } catch { /* ignore */ }
+    }
+    if (el.shadowRoot && el.shadowRoot.querySelectorAll) {
+      try { for (const sl of el.shadowRoot.querySelectorAll('slot')) readSlot(sl); } catch { /* ignore */ }
+    }
+    return out.join(' ').replace(/\s+/g, ' ').trim();
+  }
+  function accessibleLabel(el) {
     if (!el || !el.getAttribute) return '';
-    const parts = [
-      textOf(el),
-      el.value,
-      el.getAttribute('aria-label'),
-      el.getAttribute('title'),
-      el.getAttribute('name'),
-      el.getAttribute('formaction'),
-    ];
+    const parts = [];
+    const root = (el.getRootNode && el.getRootNode()) || el.ownerDocument || document;
+    const push = (v) => { const s = String(v || '').replace(/\s+/g, ' ').trim(); if (s) parts.push(s); };
+    // 1. aria-labelledby (IDs resolved within root, fallback to ownerDocument)
+    const labelledBy = el.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      for (const refId of String(labelledBy).split(/\s+/).filter(Boolean)) {
+        try {
+          const target = (root && root.getElementById ? root.getElementById(refId) : null)
+            || (root && root.querySelector ? root.querySelector(`#${(typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(refId) : refId}`) : null)
+            || (el.ownerDocument && el.ownerDocument !== root && el.ownerDocument.getElementById ? el.ownerDocument.getElementById(refId) : null);
+          if (target) push(textOf(target));
+        } catch { /* ignore */ }
+      }
+    }
+    // 2. Direct attributes (includes alt for <input type="image"> / <img>)
+    push(el.getAttribute('aria-label'));
+    push(el.getAttribute('alt'));
+    push(textOf(el));
+    push(slottedTextOf(el));
+    push(el.value);
+    push(el.getAttribute('placeholder'));
+    push(el.getAttribute('title'));
+    push(el.getAttribute('name'));
+    push(el.getAttribute('formaction'));
+    // 3. Descendant <img alt> and <svg><title>
+    const scanMedia = (container) => {
+      if (!container || !container.querySelectorAll) return;
+      try {
+        for (const img of container.querySelectorAll('img[alt]')) push(img.getAttribute && img.getAttribute('alt'));
+      } catch { /* ignore */ }
+      try {
+        for (const img of container.querySelectorAll('img')) push(img.getAttribute && img.getAttribute('alt'));
+      } catch { /* ignore */ }
+      try {
+        for (const t of container.querySelectorAll('svg title')) push(textOf(t));
+      } catch { /* ignore */ }
+      try {
+        for (const sv of container.querySelectorAll('svg')) push(sv.getAttribute && sv.getAttribute('aria-label'));
+      } catch { /* ignore */ }
+    };
+    scanMedia(el);
+    if (el.shadowRoot) scanMedia(el.shadowRoot);
+    // 4. <label for="..."> in same root / ownerDocument
     if (el.id) {
-      const root = (el.getRootNode && el.getRootNode()) || el.ownerDocument || document;
       const esc = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(el.id) : String(el.id).replace(/([^a-zA-Z0-9_-])/g, '\\$1');
       try {
         let lblFor = root && root.querySelector ? root.querySelector(`label[for="${esc}"]`) : null;
         if (!lblFor && el.ownerDocument && el.ownerDocument !== root && el.ownerDocument.querySelector) {
           lblFor = el.ownerDocument.querySelector(`label[for="${esc}"]`);
         }
-        if (lblFor) {
-          const lt = textOf(lblFor);
-          if (lt) parts.push(lt);
-        }
+        if (lblFor) push(textOf(lblFor));
       } catch { /* ignore */ }
     }
+    // 5. Enclosing <label> along composed tree
     try {
-      const wrapLabel = el.closest && el.closest('label');
-      if (wrapLabel) {
-        const wt = textOf(wrapLabel);
-        if (wt) parts.push(wt);
+      let p = composedParent(el);
+      let hops = 0;
+      while (p && hops < 6) {
+        const pt = String(p.tagName || '').toUpperCase();
+        if (pt === 'LABEL') { push(textOf(p)); break; }
+        if (pt === 'FORM' || pt === 'BODY' || pt === 'HTML') break;
+        p = composedParent(p);
+        hops++;
       }
     } catch { /* ignore */ }
-    return parts.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+    return [...new Set(parts)].join(' ').replace(/\s+/g, ' ').trim().slice(0, 240);
   }
-  const INTERACTIVE_ANCESTOR_TAGS = new Set(['BUTTON', 'A', 'LABEL', 'SUMMARY']);
-  const INTERACTIVE_ANCESTOR_ROLES = new Set(['button', 'link', 'checkbox', 'radio', 'menuitem', 'switch']);
+  const elementLabel = accessibleLabel;
+  const INTERACTIVE_TAGS = new Set(['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY', 'LABEL']);
+  const INTERACTIVE_ROLES = new Set(['button', 'link', 'checkbox', 'radio', 'menuitem', 'switch', 'tab', 'option']);
+  function isInteractiveEl(el) {
+    if (!el) return false;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (INTERACTIVE_TAGS.has(tag)) return true;
+    const role = el.getAttribute ? String(el.getAttribute('role') || '').toLowerCase() : '';
+    return INTERACTIVE_ROLES.has(role);
+  }
   function destructiveReason(el) {
     if (!el) return '';
     const visited = new Set();
     let cur = el;
     let hops = 0;
-    while (cur && hops <= MAX_DEEP_DEPTH && !visited.has(cur)) {
+    let sawInteractive = false;
+    while (cur && hops <= MAX_DEEP_DEPTH * 2 && !visited.has(cur)) {
       visited.add(cur);
       const tag = String(cur.tagName || '').toUpperCase();
-      if (tag === 'FORM' || tag === 'BODY' || tag === 'HTML') break;
-      const own = elementLabel(cur);
-      if (own && DESTRUCTIVE_CLICK_RE.test(own)) return own.slice(0, 80);
+      if (tag === 'BODY' || tag === 'HTML') break;
+      if (tag === 'FORM') {
+        try {
+          const formMeta = [
+            cur.getAttribute && cur.getAttribute('action'),
+            cur.getAttribute && cur.getAttribute('aria-label'),
+            cur.getAttribute && cur.getAttribute('name'),
+            cur.id,
+          ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+          if (formMeta && DESTRUCTIVE_CLICK_RE.test(formMeta)) return formMeta.slice(0, 80);
+        } catch { /* ignore */ }
+        break;
+      }
+      const interactive = isInteractiveEl(cur);
+      if (interactive) {
+        sawInteractive = true;
+        const own = accessibleLabel(cur);
+        if (own && DESTRUCTIVE_CLICK_RE.test(own)) return own.slice(0, 80);
+      } else if (!sawInteractive && cur === el) {
+        // Direct non-interactive target (e.g. drop zone div with label/aria-label): check only its own explicit label.
+        const own = accessibleLabel(cur);
+        if (own && DESTRUCTIVE_CLICK_RE.test(own)) return own.slice(0, 80);
+      }
       try {
-        const form = cur.form || (cur.closest && cur.closest('form'));
+        const form = cur.form;
         if (form) {
           const formMeta = [
             form.getAttribute && form.getAttribute('action'),
@@ -360,15 +472,42 @@
           if (formMeta && DESTRUCTIVE_CLICK_RE.test(formMeta)) return formMeta.slice(0, 80);
         }
       } catch { /* ignore */ }
-      const role = cur.getAttribute ? String(cur.getAttribute('role') || '').toLowerCase() : '';
-      if (cur === el || INTERACTIVE_ANCESTOR_TAGS.has(tag) || INTERACTIVE_ANCESTOR_ROLES.has(role)) {
-        cur = cur.parentElement || null;
-        hops++;
-        continue;
-      }
-      break;
+      cur = composedParent(cur);
+      hops++;
     }
     return '';
+  }
+  function hasUnsafeTransform(el, doc) {
+    const win = (doc && doc.defaultView) || window;
+    const visited = new Set();
+    let cur = el;
+    let hops = 0;
+    while (cur && hops <= MAX_DEEP_DEPTH * 2 && !visited.has(cur)) {
+      visited.add(cur);
+      const tag = String(cur.tagName || '').toUpperCase();
+      try {
+        const st = win && win.getComputedStyle ? win.getComputedStyle(cur) : null;
+        if (st) {
+          if (st.transform && st.transform !== 'none') return true;
+          if (st.perspective && st.perspective !== 'none') return true;
+          if (st.zoom !== undefined && st.zoom !== null && st.zoom !== '') {
+            const z = parseFloat(st.zoom);
+            if (Number.isFinite(z) && Math.abs(z - 1) > 0.02) return true;
+          }
+        }
+      } catch { /* ignore */ }
+      if (typeof cur.offsetWidth === 'number' && cur.offsetWidth > 0 && typeof cur.getBoundingClientRect === 'function') {
+        try {
+          const r = cur.getBoundingClientRect();
+          if (r && r.width > 0 && Math.abs(r.width / cur.offsetWidth - 1) > 0.02) return true;
+          if (r && typeof cur.offsetHeight === 'number' && cur.offsetHeight > 0 && r.height > 0 && Math.abs(r.height / cur.offsetHeight - 1) > 0.02) return true;
+        } catch { /* ignore */ }
+      }
+      if (tag === 'HTML') break;
+      cur = composedParent(cur);
+      hops++;
+    }
+    return false;
   }
   function deepActiveElement() {
     let cur = document.activeElement;
@@ -421,6 +560,9 @@
         }
         if (depth >= MAX_DEEP_DEPTH) {
           return { ok: false, verified: false, depthExceeded: true, reason: `max point-check depth exceeded (${MAX_DEEP_DEPTH})` };
+        }
+        if (hasUnsafeTransform(cur, curDoc)) {
+          return { ok: false, verified: false, reason: 'transformed iframe cannot be reliably point-checked' };
         }
         const rect = cur.getBoundingClientRect ? cur.getBoundingClientRect() : { left: 0, top: 0 };
         const win = curDoc.defaultView || window;
@@ -577,11 +719,15 @@
     return { ok: true, op, ui: msg.skipSnapshot ? undefined : buildSnapshot({ limit: 80 }) };
   }
   async function runBatch(steps, settleMs, scopeCtx = {}) {
+    __batchAbortCode = '';
     const list = Array.isArray(steps) ? steps.slice(0, 15) : [];
     const delay = Math.max(0, Math.min(1000, Number(settleMs) || 120));
     const startHost = String(location.hostname || '').toLowerCase();
     const results = [];
     for (let i = 0; i < list.length; i++) {
+      if (__batchAbortCode) {
+        return { ok: false, code: __batchAbortCode, failedIndex: i, completed: i, total: list.length, error: `batch halted: ${__batchAbortCode}`, results, ui: buildSnapshot({ limit: 100 }) };
+      }
       const curHost = String(location.hostname || '').toLowerCase();
       if (curHost !== startHost) {
         if (!isHostAllowedForContent(location.href, scopeCtx)) {
@@ -658,6 +804,17 @@
     if (msg.type === 'oub-som-show') { sendResponse(showSomOverlay(msg.limit)); return false; }
     if (msg.type === 'oub-som-hide') { hideSomOverlay(); sendResponse({ ok: true }); return false; }
     if (msg.type === 'oub-wait') { waitForCondition(msg).then((r) => sendResponse(r)); return true; }
+    if (msg.type === 'oub-cancel-op') {
+      const code = msg.code || 'ACTION_CANCELLED';
+      if (msg.actionId && __activeWaits.has(String(msg.actionId))) {
+        __activeWaits.get(String(msg.actionId)).cancel(code);
+      } else {
+        __batchAbortCode = code;
+        for (const w of __activeWaits.values()) w.cancel(code);
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
     if (msg.type === 'oub-batch') { runBatch(msg.steps, msg.settleMs, { scopeHosts: msg.scopeHosts, freeBrowse: msg.freeBrowse }).then((r) => sendResponse(r)); return true; }
     if (msg.type === 'oub-point-check') {
       sendResponse(pointCheckAt(msg.x, msg.y));

@@ -158,6 +158,74 @@ async function pairViaSidePanel(panel, hubUrl, extToken, policyToken) {
   }, null, { timeout: 8000 }).catch(() => {});
 }
 
+async function waitForStatus(mcp, pred, timeoutMs = 8000) {
+  const t0 = Date.now();
+  let last = null;
+  while (Date.now() - t0 < timeoutMs) {
+    const st = await mcp.callTool('browser_status', {});
+    last = st.data;
+    if (st.data && pred(st.data)) return st.data;
+    await sleep(100);
+  }
+  throw new Error(`Timed out waiting for browser_status condition; last=${JSON.stringify(last).slice(0, 220)}`);
+}
+
+async function ensureMode(panel, mcp, mode, timeoutMs = 8000) {
+  await panel.bringToFront();
+  await panel.click('.tab[data-tab="ai"]');
+  await panel.click(`#mcpModeGrid .mode-btn[data-mode="${mode}"]`);
+  await panel.waitForFunction(
+    (m) => {
+      const btn = document.querySelector(`#mcpModeGrid .mode-btn[data-mode="${m}"]`);
+      return Boolean(btn && btn.classList.contains('active'));
+    },
+    mode,
+    { timeout: timeoutMs }
+  );
+  await waitForStatus(mcp, (s) => s.mcpPolicy && s.mcpPolicy.mode === mode, timeoutMs);
+  await panel.waitForFunction(
+    (m) => new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: 'oub-status' }, (r) => resolve(Boolean(r && r.mcpPolicy && r.mcpPolicy.mode === m)));
+    }),
+    mode,
+    { timeout: timeoutMs }
+  );
+}
+
+async function ensureUnpaused(panel, mcp, timeoutMs = 8000) {
+  await panel.bringToFront();
+  const label = ((await panel.textContent('#stopBtn')) || '').trim();
+  if (label === 'RESUME') {
+    await panel.click('#stopBtn');
+    await panel.waitForFunction(() => document.getElementById('stopBtn').textContent.trim() === 'STOP', null, { timeout: timeoutMs });
+  }
+  await waitForStatus(mcp, (s) => s.paused === false, timeoutMs);
+  await panel.waitForFunction(
+    () => new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: 'oub-status' }, (r) => resolve(Boolean(r && r.paused === false)));
+    }),
+    null,
+    { timeout: timeoutMs }
+  );
+}
+
+async function ensurePaused(panel, mcp, timeoutMs = 8000) {
+  await panel.bringToFront();
+  const label = ((await panel.textContent('#stopBtn')) || '').trim();
+  if (label === 'STOP') {
+    await panel.click('#stopBtn');
+    await panel.waitForFunction(() => document.getElementById('stopBtn').textContent.trim() === 'RESUME', null, { timeout: timeoutMs });
+  }
+  await waitForStatus(mcp, (s) => s.paused === true, timeoutMs);
+  await panel.waitForFunction(
+    () => new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: 'oub-status' }, (r) => resolve(Boolean(r && r.paused === true)));
+    }),
+    null,
+    { timeout: timeoutMs }
+  );
+}
+
 async function main() {
   const playwright = loadPlaywright();
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oub-faz15-e2e-'));
@@ -231,44 +299,42 @@ async function main() {
 
     // 1. pair -> drive -> STOP -> agent resume denied -> human resume -> drive works
     await record('1. stop-resume-cycle', async () => {
+      await ensureUnpaused(panel, mcp);
+      await ensureMode(panel, mcp, 'balanced');
       await page.waitForLoadState('load', { timeout: 5000 }).catch(() => {});
       await sleep(300);
       await page.waitForSelector('#plain-input', { timeout: 5000 });
       const f1 = await mcp.callTool('browser_act', { op: 'fill', selector: '#plain-input', value: 'before-stop', tabId });
       const v1 = await page.evaluate(() => document.getElementById('plain-input').value);
       // Click real STOP button in Side Panel
-      await panel.bringToFront();
-      await panel.click('#stopBtn');
-      await panel.waitForFunction(() => document.getElementById('stopBtn').textContent.trim() === 'RESUME', null, { timeout: 5000 });
-      await sleep(250);
-      // Drive while stopped must fail
+      await ensurePaused(panel, mcp);
+      // Drive while stopped must fail with PAUSED
       const blocked = await mcp.callTool('browser_act', { op: 'fill', selector: '#plain-input', value: 'during-stop', tabId });
-      // Agent resume must be denied
+      // Agent resume must be denied with HUMAN_APPROVAL_REQUIRED
       const agentRes = await mcp.callTool('browser_target', { action: 'resume' });
       const stillBlocked = await mcp.callTool('browser_act', { op: 'fill', selector: '#plain-input', value: 'after-agent-resume', tabId });
       const vStop = await page.evaluate(() => document.getElementById('plain-input').value);
       // Human clicks RESUME in Side Panel
-      await panel.click('#stopBtn');
-      await panel.waitForFunction(() => document.getElementById('stopBtn').textContent.trim() === 'STOP', null, { timeout: 5000 });
-      await sleep(300);
+      await ensureUnpaused(panel, mcp);
       const f2 = await mcp.callTool('browser_act', { op: 'fill', selector: '#plain-input', value: 'after-human-resume', tabId });
       const v2 = await page.evaluate(() => document.getElementById('plain-input').value);
       const ok = !f1.isError && v1 === 'before-stop'
-        && blocked.isError && agentRes.isError && agentRes.data && agentRes.data.code === 'HUMAN_APPROVAL_REQUIRED'
-        && stillBlocked.isError && vStop === 'before-stop'
+        && blocked.isError && blocked.data && blocked.data.code === 'PAUSED'
+        && agentRes.isError && agentRes.data && agentRes.data.code === 'HUMAN_APPROVAL_REQUIRED'
+        && stillBlocked.isError && stillBlocked.data && stillBlocked.data.code === 'PAUSED'
+        && vStop === 'before-stop'
         && !f2.isError && v2 === 'after-human-resume';
       return {
         ok,
-        detail: `f1Err=${f1.isError ? (f1.data && f1.data.error) : 'none'}, v1=${v1}, blocked=${blocked.isError}, agentResumeCode=${agentRes.data && agentRes.data.code}, stillBlocked=${stillBlocked.isError}, vStop=${vStop}, v2=${v2}`,
+        detail: `f1Err=${f1.isError ? (f1.data && f1.data.error) : 'none'}, v1=${v1}, blockedCode=${blocked.data && blocked.data.code}, agentResumeCode=${agentRes.data && agentRes.data.code}, stillBlockedCode=${stillBlocked.data && stillBlocked.data.code}, vStop=${vStop}, v2=${v2}`,
       };
     });
 
     // 2. STOP -> bridge AND service worker restart -> STILL paused
     await record('2. stop-survives-restart', async () => {
-      await panel.bringToFront();
-      await panel.click('#stopBtn');
-      await panel.waitForFunction(() => document.getElementById('stopBtn').textContent.trim() === 'RESUME', null, { timeout: 5000 });
-      await sleep(350);
+      await ensureUnpaused(panel, mcp);
+      await ensureMode(panel, mcp, 'balanced');
+      await ensurePaused(panel, mcp);
       // Tear down BOTH browser (MV3 service worker) and bridge
       await context.close();
       await mcp.close();
@@ -292,17 +358,18 @@ async function main() {
       const btnLabel = await panel.textContent('#stopBtn');
       const blocked = await mcp.callTool('browser_act', { op: 'fill', selector: '#plain-input', value: 'should-block', tabId });
       const st = await mcp.callTool('browser_status', {});
-      const ok = btnLabel.trim() === 'RESUME' && blocked.isError && st.data && st.data.paused === true;
+      const ok = btnLabel.trim() === 'RESUME'
+        && blocked.isError && blocked.data && blocked.data.code === 'PAUSED'
+        && st.data && st.data.paused === true;
       // Cleanly resume via real human button click for subsequent scenarios
-      await panel.bringToFront();
-      await panel.click('#stopBtn');
-      await panel.waitForFunction(() => document.getElementById('stopBtn').textContent.trim() === 'STOP', null, { timeout: 5000 });
-      await sleep(300);
-      return { ok, detail: `btnAfterRestart="${btnLabel.trim()}", bridgePaused=${st.data && st.data.paused}, driveBlocked=${blocked.isError}` };
+      await ensureUnpaused(panel, mcp);
+      return { ok, detail: `btnAfterRestart="${btnLabel.trim()}", bridgePaused=${st.data && st.data.paused}, blockedCode=${blocked.data && blocked.data.code}` };
     });
 
     // 3. Scope expansion: reject -> unchanged; approve -> only requested scope opens (also arrives while panel closed!)
     await record('3. scope-expansion-card', async () => {
+      await ensureUnpaused(panel, mcp);
+      await ensureMode(panel, mcp, 'balanced');
       // Close panel BEFORE first request to verify persistence across closed panel!
       await panel.close();
       panel = null;
@@ -313,7 +380,7 @@ async function main() {
       const diffText = await panel.textContent('#approvalText');
       // Reject first
       await panel.click('#approvalNo');
-      await sleep(300);
+      await waitForStatus(mcp, (s) => Array.isArray(s.pendingApprovals) && s.pendingApprovals.length === 0);
       const stAfterReject = await mcp.callTool('browser_status', {});
       const unchanged = JSON.stringify(stAfterReject.data.scopeHosts) === JSON.stringify(['app.acme.example']);
 
@@ -321,36 +388,39 @@ async function main() {
       const req2 = await mcp.callTool('browser_target', { action: 'set-scope', scopeHosts: ['app.acme.example', 'api.acme.example'] });
       await panel.waitForSelector('#approvalCard.show', { timeout: 8000 });
       await panel.click('#approvalYes');
-      await sleep(350);
+      await waitForStatus(mcp, (s) => Array.isArray(s.scopeHosts) && s.scopeHosts.includes('api.acme.example'));
       const stAfterApprove = await mcp.callTool('browser_status', {});
       const expanded = stAfterApprove.data.scopeHosts;
       const hasApi = Array.isArray(expanded) && expanded.includes('api.acme.example');
       const noOther = Array.isArray(expanded) && !expanded.includes('sso.other.example');
       // Narrow back cleanly
       await mcp.callTool('browser_target', { action: 'set-scope', scopeHosts: ['app.acme.example'] });
-      const ok = req1.isError && req2.isError && diffText.includes('api.acme.example') && unchanged && hasApi && noOther;
+      await waitForStatus(mcp, (s) => JSON.stringify(s.scopeHosts) === JSON.stringify(['app.acme.example']));
+      const ok = req1.isError && req1.data && req1.data.code === 'HUMAN_APPROVAL_REQUIRED'
+        && req2.isError && req2.data && req2.data.code === 'HUMAN_APPROVAL_REQUIRED'
+        && diffText.includes('api.acme.example') && unchanged && hasApi && noOther;
       return { ok, detail: `closedPanelVisible=${diffText.includes('api.acme.example')}, unchangedAfterReject=${unchanged}, expanded=${JSON.stringify(expanded)}` };
     });
 
-    // 4. Select read-only -> after >= 2 pings still read-only, click denied
+    // 4. Select read-only -> after >= 2 pings still read-only, click denied with POLICY_READ_ONLY
     await record('4. read-only-persists-pings', async () => {
-      await panel.bringToFront();
-      await panel.click('.tab[data-tab="ai"]');
-      await panel.click('#mcpModeGrid .mode-btn[data-mode="read-only"]');
-      await sleep(400);
+      await ensureUnpaused(panel, mcp);
+      await ensureMode(panel, mcp, 'read-only');
       // Wait for at least 2 real WS ping/pong + heartbeat cycles (ping timer is 18s -> wait 38s)
       await sleep(38_500);
       const stillActive = await panel.$eval('#mcpModeGrid .mode-btn[data-mode="read-only"]', (el) => el.classList.contains('active'));
       const clickRes = await mcp.callTool('browser_act', { op: 'click', selector: '#shadow-btn', tabId });
-      // Restore balanced mode via real Side Panel button click
-      await panel.click('#mcpModeGrid .mode-btn[data-mode="balanced"]');
-      await sleep(400);
-      const ok = stillActive && clickRes.isError;
-      return { ok, detail: `stillReadOnlyAfter2Pings=${stillActive}, clickDenied=${clickRes.isError}, err=${clickRes.data && clickRes.data.error}` };
+      const clickCode = clickRes.data && clickRes.data.code;
+      // Restore balanced mode via real Side Panel button click and confirm sync
+      await ensureMode(panel, mcp, 'balanced');
+      const ok = stillActive && clickRes.isError && clickCode === 'POLICY_READ_ONLY';
+      return { ok, detail: `stillReadOnlyAfter2Pings=${stillActive}, clickCode=${clickCode}, err=${clickRes.data && clickRes.data.error}` };
     });
 
     // 5. file-upload: approve -> uploaded; reject -> not uploaded
     await record('5. file-upload-approve-deny', async () => {
+      await ensureUnpaused(panel, mcp);
+      await ensureMode(panel, mcp, 'balanced');
       await page.goto(`${server.appBaseUrl}/advanced.html`, { waitUntil: 'domcontentloaded' });
       await sleep(200);
       await panel.bringToFront();
@@ -366,20 +436,28 @@ async function main() {
       await panel.click('#confirmNo');
       const rDeny = await upDeny;
       const countAfterDeny = await page.evaluate(() => window.__adv.uploadedFiles.length);
-      const ok = !rAllow.isError && countAfterAllow === 1 && rDeny.isError && countAfterDeny === 1;
-      return { ok, detail: `allowOk=${!rAllow.isError}, countAfterAllow=${countAfterAllow}, denyErr=${rDeny.isError}, countAfterDeny=${countAfterDeny}` };
+      const denyCode = rDeny.data && rDeny.data.code;
+      const ok = !rAllow.isError && countAfterAllow === 1 && rDeny.isError && denyCode !== 'PAUSED' && denyCode !== 'POLICY_READ_ONLY' && countAfterDeny === 1;
+      return { ok, detail: `allowOk=${!rAllow.isError}, countAfterAllow=${countAfterAllow}, denyErr=${rDeny.isError}, denyCode=${denyCode || 'none'}, countAfterDeny=${countAfterDeny}` };
     });
 
-    // 6. eval: disabled -> denied; enabled + approve -> works; enabled + reject -> does not work
+    // 6. eval: disabled -> EVAL_DISABLED; enabled + approve -> works; enabled + reject -> does not work
     await record('6. eval-gate-toggle-confirm', async () => {
+      await ensureUnpaused(panel, mcp);
+      await ensureMode(panel, mcp, 'balanced');
       await panel.bringToFront();
       await panel.click('.tab[data-tab="ai"]');
       const defaultChecked = await panel.isChecked('#mcpAllowEval');
-      // Disabled -> denied without confirm bar
+      if (defaultChecked) {
+        await panel.uncheck('#mcpAllowEval');
+        await sleep(150);
+      }
+      // Disabled -> denied with EVAL_DISABLED without confirm bar
       const rOff = await mcp.callTool('browser_eval', { code: '1 + 1', tabId });
-      // Enable via real checkbox click
+      const offCode = rOff.data && rOff.data.code;
+      // Enable via real checkbox click and verify storage flipped
       await panel.check('#mcpAllowEval');
-      await sleep(250);
+      await panel.waitForFunction(() => new Promise((res) => chrome.runtime.sendMessage({ type: 'oub-status' }, (r) => res(Boolean(r && r.mcpPolicy && r.mcpPolicy.allowEval === true)))), null, { timeout: 5000 });
       // Enabled + Approve -> works
       const pAllow = mcp.callTool('browser_eval', { code: 'window.__evalTest = 42; 40 + 2', tabId });
       await panel.waitForSelector('#confirmBar.show', { timeout: 8000 });
@@ -392,31 +470,29 @@ async function main() {
       await panel.click('#confirmNo');
       const rDeny = await pDeny;
       const valAfterDeny = await page.evaluate(() => window.__evalTest);
-      // Disable back
+      // Disable back and verify
       await panel.uncheck('#mcpAllowEval');
-      await sleep(200);
-      const ok = !defaultChecked && rOff.isError
+      await panel.waitForFunction(() => new Promise((res) => chrome.runtime.sendMessage({ type: 'oub-status' }, (r) => res(Boolean(r && r.mcpPolicy && r.mcpPolicy.allowEval === false)))), null, { timeout: 5000 });
+      const ok = !defaultChecked && rOff.isError && offCode === 'EVAL_DISABLED'
         && !rAllow.isError && rAllow.data && rAllow.data.value === 42 && valAfterAllow === 42
         && rDeny.isError && valAfterDeny === 42;
-      return { ok, detail: `defaultOff=${!defaultChecked}, offDenied=${rOff.isError}, allowVal=${valAfterAllow}, denyErr=${rDeny.isError}, valAfterDeny=${valAfterDeny}` };
+      return { ok, detail: `defaultOff=${!defaultChecked}, offCode=${offCode}, allowVal=${valAfterAllow}, denyErr=${rDeny.isError}, valAfterDeny=${valAfterDeny}` };
     });
 
-    // 7. point-check unresponsive / cross-origin iframe -> trusted-click refused
+    // 7. point-check unresponsive / cross-origin iframe -> trusted-click refused with POINT_CHECK_FAILED
     await record('7. trusted-click-fail-closed', async () => {
+      await ensureUnpaused(panel, mcp);
       await page.goto(`${server.appBaseUrl}/frames.html`, { waitUntil: 'load' });
       await sleep(300);
       // Measure center of cross-origin iframe
       const box = await page.locator('#cross-origin-frame').boundingBox();
       const cx = Math.round(box.x + box.width / 2);
       const cy = Math.round(box.y + box.height / 2);
-      // Switch to auto temporarily via real Side Panel button so balanced confirm doesn't interfere
-      await panel.bringToFront();
-      await panel.click('.tab[data-tab="ai"]');
-      await panel.click('#mcpModeGrid .mode-btn[data-mode="auto"]');
-      await sleep(250);
+      // Explicitly wait for auto mode on BOTH Side Panel UI AND bridge/extension before calling trusted-click
+      await ensureMode(panel, mcp, 'auto');
       const rXo = await mcp.callTool('browser_act', { op: 'trusted-click', x: cx, y: cy, tabId });
       const rNull = await mcp.callTool('browser_act', { op: 'trusted-click', x: 99999, y: 99999, tabId });
-      await panel.click('#mcpModeGrid .mode-btn[data-mode="balanced"]');
+      await ensureMode(panel, mcp, 'balanced');
       const xoCode = rXo.data && rXo.data.code;
       const nullCode = rNull.data && rNull.data.code;
       const ok = rXo.isError && xoCode === 'POINT_CHECK_FAILED' && rNull.isError && nullCode === 'POINT_CHECK_FAILED';

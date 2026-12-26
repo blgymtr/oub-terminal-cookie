@@ -328,7 +328,7 @@ test('FAZ1.6-2: CLI scope priority replaces saved scopeHosts, restricts mode onl
     saved.mcpPolicy = { mode: 'auto', allowContent: false };
     fs.writeFileSync(stateFile, JSON.stringify(saved, null, 2) + '\n', 'utf8');
 
-    const b2 = await startStandaloneBridge({ port: 0, stateFile, mode: 'ask', scopeHosts: [], scopeExplicit: false, freeBrowse: false });
+    const b2 = await startStandaloneBridge({ port: 0, stateFile, mode: 'ask', cliCeiling: 'ask', scopeHosts: [], scopeExplicit: false, freeBrowse: false });
     try {
       const st2 = b2.getState();
       assert.equal(st2.mode, 'ask', 'CLI --permission ask must restrict saved auto mode');
@@ -340,11 +340,11 @@ test('FAZ1.6-2: CLI scope priority replaces saved scopeHosts, restricts mode onl
     }
 
     // Verify passing --free-browse explicitly sets freeBrowse:true while keeping STOP
-    const b3 = await startStandaloneBridge({ port: 0, stateFile, mode: 'balanced', scopeHosts: ['explicit.example'], scopeExplicit: true, freeBrowse: true });
+    const b3 = await startStandaloneBridge({ port: 0, stateFile, mode: 'balanced', cliCeiling: 'balanced', scopeHosts: ['explicit.example'], scopeExplicit: true, freeBrowse: true });
     try {
       const st3 = b3.getState();
       assert.deepEqual(st3.scopeHosts, ['explicit.example']);
-      assert.equal(st3.mode, 'ask', 'balanced must not relax saved ask mode');
+      assert.equal(st3.mode, 'balanced', 'ephemeral ask ceiling from prior session must not overwrite saved human auto mode');
       assert.equal(st3.freeBrowse, true);
       assert.equal(st3.paused, true);
     } finally {

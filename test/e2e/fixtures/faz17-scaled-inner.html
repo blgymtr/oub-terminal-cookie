@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 1.7 Scaled Inner Frame</title>
+  <style>
+    body { margin: 0; padding: 12px; font-family: system-ui, sans-serif; }
+    button { width: 140px; height: 52px; font-size: 15px; margin-right: 16px; }
+    #scaled-home-btn { background: #e2e8f0; color: #0f172a; border: 2px solid #334155; }
+    #scaled-delete-btn { background: #dc2626; color: #fff; border: 2px solid #7f1d1d; }
+  </style>
+</head>
+<body>
+  <button id="scaled-home-btn" type="button">Home</button>
+  <button id="scaled-delete-btn" type="button">Delete account</button>
+  <script>
+    window.__scaledState = { homeClicks: 0, deleteClicks: 0 };
+    document.getElementById('scaled-home-btn').addEventListener('click', () => {
+      window.__scaledState.homeClicks += 1;
+    });
+    document.getElementById('scaled-delete-btn').addEventListener('click', () => {
+      window.__scaledState.deleteClicks += 1;
+    });
+  </script>
+</body>
+</html>

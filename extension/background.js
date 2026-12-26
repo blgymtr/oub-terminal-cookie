@@ -19,6 +19,7 @@ const DEFAULT_CFG = {
   policyRevision: 0,
   policyInstanceId: '',
   humanMode: 'balanced',
+  humanModeExplicit: false,
   bridgeMode: 'balanced',
   pendingApprovals: [],
   extId: '',
@@ -58,7 +59,131 @@ let __extWsPingTimer = null;
 let __wsLatencyMs = null;
 const __netRing = [];               // max 140 live in-scope network + lineage records
 const __consoleRing = [];           // max 120 live in-scope console/error records
-const __pendingConfirms = new Map(); // confirmId -> { id, op, summary, host, at, resolve, timer }
+const __pendingConfirms = new Map(); // confirmId -> { id, op, summary, host, at, resolve, timer, actionCtx }
+const __activeActions = new Map();   // actionId -> { id, deadline, cancelled, cancelCode, confirmId, tabId, waiters }
+const __cancelledActionIds = new Set(); // bounded ring of recent cancelled action IDs
+let __globalStopVersion = 0;
+
+function recordCancelledActionId(id) {
+  if (!id) return;
+  __cancelledActionIds.add(id);
+  while (__cancelledActionIds.size > 100) {
+    const first = __cancelledActionIds.values().next().value;
+    __cancelledActionIds.delete(first);
+  }
+}
+
+function createActionCtx(id, ttlMs, tabId) {
+  const aid = String(id || ('local-' + Math.random().toString(36).slice(2, 10)));
+  const hasTtl = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0;
+  const ctx = {
+    id: aid,
+    deadline: hasTtl ? (Date.now() + Number(ttlMs)) : Infinity,
+    cancelled: __cancelledActionIds.has(aid),
+    cancelCode: __cancelledActionIds.has(aid) ? 'ACTION_CANCELLED' : '',
+    confirmId: null,
+    tabId: Number.isInteger(Number(tabId)) && Number(tabId) > 0 ? Number(tabId) : 0,
+    waiters: new Set(),
+  };
+  __activeActions.set(aid, ctx);
+  return ctx;
+}
+
+function wakeActionWaiters(ctx) {
+  if (!ctx || !ctx.waiters) return;
+  for (const fn of [...ctx.waiters]) {
+    ctx.waiters.delete(fn);
+    try { fn(); } catch { /* ignore */ }
+  }
+}
+
+function cancelAction(actionId, code = 'ACTION_CANCELLED') {
+  const aid = String(actionId || '');
+  if (!aid) return false;
+  recordCancelledActionId(aid);
+  const ctx = __activeActions.get(aid);
+  if (!ctx) return false;
+  ctx.cancelled = true;
+  ctx.cancelCode = code;
+  if (ctx.confirmId) {
+    const rec = __pendingConfirms.get(ctx.confirmId);
+    if (rec) {
+      clearTimeout(rec.timer);
+      __pendingConfirms.delete(rec.id);
+      broadcastPanel({ type: 'oub-confirm-cleared', id: rec.id });
+      rec.resolve({ allowed: false, code, error: code === 'ACTION_EXPIRED' ? 'Action TTL expired before approval' : 'Action cancelled by bridge/caller' });
+      getCfg().then((c) => updateActionBadge(c, false)).catch(() => {});
+    }
+    ctx.confirmId = null;
+  }
+  if (ctx.tabId) {
+    try {
+      const p = chrome.tabs.sendMessage(ctx.tabId, { type: 'oub-cancel-op', actionId: aid, code });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch { /* ignore */ }
+  }
+  wakeActionWaiters(ctx);
+  return true;
+}
+
+function notifyAllInFlightStop() {
+  __globalStopVersion++;
+  const notifiedTabs = new Set();
+  for (const ctx of __activeActions.values()) {
+    if (ctx.tabId && !notifiedTabs.has(ctx.tabId)) {
+      notifiedTabs.add(ctx.tabId);
+      try {
+        const p = chrome.tabs.sendMessage(ctx.tabId, { type: 'oub-cancel-op', actionId: ctx.id, code: 'PAUSED' });
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch { /* ignore */ }
+    }
+    wakeActionWaiters(ctx);
+  }
+}
+
+function checkActionLive(ctx, cfg) {
+  if (cfg && cfg.paused === true) {
+    return { ok: false, code: 'PAUSED', error: 'Paused (STOP is active); halted in-flight action' };
+  }
+  if (ctx) {
+    if (ctx.cancelled) {
+      const code = ctx.cancelCode || 'ACTION_CANCELLED';
+      return { ok: false, code, error: code === 'ACTION_EXPIRED' ? 'Action TTL expired before execution' : 'Action cancelled by bridge/caller' };
+    }
+    if (Date.now() > ctx.deadline) {
+      ctx.cancelled = true;
+      ctx.cancelCode = 'ACTION_EXPIRED';
+      return { ok: false, code: 'ACTION_EXPIRED', error: 'Action TTL expired before execution' };
+    }
+  }
+  return null;
+}
+
+function interruptibleSleep(ms, ctx, startStopVer) {
+  const waitMs = Math.max(0, Number(ms) || 0);
+  if (waitMs <= 0) {
+    const interrupted = (__globalStopVersion !== startStopVer) || Boolean(ctx && (ctx.cancelled || Date.now() > ctx.deadline));
+    return Promise.resolve({ interrupted });
+  }
+  if (__globalStopVersion !== startStopVer || (ctx && (ctx.cancelled || Date.now() > ctx.deadline))) {
+    return Promise.resolve({ interrupted: true });
+  }
+  const rem = (ctx && Number.isFinite(ctx.deadline)) ? Math.max(0, ctx.deadline - Date.now()) : waitMs;
+  const effMs = Math.min(waitMs, rem);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (interrupted) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (ctx && ctx.waiters) ctx.waiters.delete(onWake);
+      resolve({ interrupted });
+    };
+    const onWake = () => finish(true);
+    const timer = setTimeout(() => finish(ctx && Date.now() > ctx.deadline ? true : false), effMs);
+    if (ctx && ctx.waiters) ctx.waiters.add(onWake);
+  });
+}
 
 // The toolbar icon opens the full-height Side Panel directly (no small popup box).
 function openPanelOnActionClick() {
@@ -111,7 +236,10 @@ function clearBridgeStateInMemory() {
     clearTimeout(rec.timer);
     __pendingConfirms.delete(id);
     broadcastPanel({ type: 'oub-confirm-cleared', id });
-    try { rec.resolve(false); } catch { /* ignore */ }
+    try { rec.resolve({ allowed: false, code: 'ACTION_CANCELLED', error: 'Bridge state reset' }); } catch { /* ignore */ }
+  }
+  for (const aid of [...__activeActions.keys()]) {
+    cancelAction(aid, 'ACTION_CANCELLED');
   }
 }
 
@@ -146,10 +274,18 @@ function normalizeLocalPolicy(remote, local, humanModeOverride) {
   const loc = local && typeof local === 'object' ? local : {};
   const rem = remote && typeof remote === 'object' ? remote : {};
   const allowedModes = new Set(['read-only', 'ask', 'balanced', 'auto']);
-  const hMode = allowedModes.has(humanModeOverride) ? humanModeOverride : (allowedModes.has(loc.mode) ? loc.mode : 'balanced');
-  const bMode = allowedModes.has(rem.mode) ? rem.mode : hMode;
-  // Effective mode can only be MORE restrictive than human selection (never relaxed by pong/hello).
-  const mode = stricterMode(hMode, bMode);
+  const hasRemMode = allowedModes.has(rem.mode);
+  const locMode = allowedModes.has(loc.mode) ? loc.mode : 'balanced';
+  let mode;
+  if (humanModeOverride === null) {
+    // Before explicit human selection (e.g. fresh Save & Connect), adopt bridge's reported mode cleanly.
+    mode = hasRemMode ? rem.mode : locMode;
+  } else {
+    // Once human explicitly picks a mode button, effective mode can only be stricter than human selection.
+    const hMode = allowedModes.has(humanModeOverride) ? humanModeOverride : locMode;
+    const bMode = hasRemMode ? rem.mode : hMode;
+    mode = stricterMode(hMode, bMode);
+  }
   // allowEval is strictly human Side Panel local policy; remote hub/bridge can NEVER turn it on.
   const allowEval = loc.allowEval === true;
   const allowContent = typeof rem.allowContent === 'boolean' ? Boolean(rem.allowContent && loc.allowContent === true) : (loc.allowContent === true);
@@ -591,13 +727,16 @@ async function applyHubStatePayload(cfg, r, host, isIncognito) {
   const remRev = Number.isInteger(r.policyRevision) ? r.policyRevision : null;
   const isStale = !resetState && sameInst && remRev !== null && remRev < curRev;
 
-  const nextHumanMode = cfg.humanMode || (cfg.mcpPolicy && cfg.mcpPolicy.mode) || 'balanced';
+  const nextHumanMode = cfg.humanModeExplicit === true ? (cfg.humanMode || (cfg.mcpPolicy && cfg.mcpPolicy.mode) || 'balanced') : null;
+  if (Array.isArray(r.cancelledActionIds)) {
+    for (const cid of r.cancelledActionIds) cancelAction(String(cid), 'ACTION_CANCELLED');
+  }
   let nextTarget = '';
   let nextScopeHosts = [];
   let nextFreeBrowse = false;
   let nextApprovals = [];
   let nextBridgeMode = cfg.bridgeMode || cfg.humanMode || 'balanced';
-  let nextPolicy = cfg.mcpPolicy || { mode: nextHumanMode, allowContent: false, allowEval: false };
+  let nextPolicy = cfg.mcpPolicy || { mode: nextHumanMode || 'balanced', allowContent: false, allowEval: false };
 
   if (bridgeReset) {
     // Same bridge explicitly signalled reset: drop old driving state and stay CLOSED.
@@ -665,6 +804,7 @@ async function applyHubStatePayload(cfg, r, host, isIncognito) {
   // Remote can clear paused=false ONLY from the same bound bridge instanceId on explicit human resume with newer revision.
   if (r.paused === true) {
     updates.paused = true;
+    notifyAllInFlightStop();
   } else if (!resetState && sameInst && r.paused === false && r.resumedByHuman === true && remRev !== null && remRev > curRev) {
     updates.paused = false;
   }
@@ -775,18 +915,25 @@ async function connectExtWs(cfgIn) {
           sinks: 0,
           endpoints: 0,
         };
-        if (msg.paused === true) resetPatch.paused = true;
+        if (msg.paused === true) {
+          resetPatch.paused = true;
+          notifyAllInFlightStop();
+        }
         await chrome.storage.local.set(resetPatch);
         updateActionBadge({ ...cur, ...resetPatch }, false);
         broadcastPanel({ type: 'oub-state-update', ws: true, wsLatencyMs: __wsLatencyMs, ...resetPatch });
         sendHeartbeat().catch(() => {});
         return;
       }
+      if (Array.isArray(msg.cancelledActionIds)) {
+        for (const cid of msg.cancelledActionIds) cancelAction(String(cid), 'ACTION_CANCELLED');
+      }
       const curRev = Number.isInteger(cur.policyRevision) ? cur.policyRevision : 0;
       const remRev = Number.isInteger(msg.policyRevision) ? msg.policyRevision : null;
       if (remRev !== null && remRev < curRev) {
         // Even a stale-revision ext-pong with paused===true MUST engage STOP.
         if (msg.paused === true && !cur.paused) {
+          notifyAllInFlightStop();
           await chrome.storage.local.set({ paused: true });
           updateActionBadge({ ...cur, paused: true }, false);
           broadcastPanel({ type: 'oub-state-update', ws: true, wsLatencyMs: __wsLatencyMs, paused: true });
@@ -803,11 +950,14 @@ async function connectExtWs(cfgIn) {
       if (msg.mcpPolicy && typeof msg.mcpPolicy === 'object') {
         const nextBridge = typeof msg.mcpPolicy.mode === 'string' ? msg.mcpPolicy.mode : (cur.bridgeMode || 'balanced');
         patch.bridgeMode = nextBridge;
-        patch.mcpPolicy = normalizeLocalPolicy(msg.mcpPolicy, cur.mcpPolicy, cur.humanMode || (cur.mcpPolicy && cur.mcpPolicy.mode) || 'balanced');
+        patch.mcpPolicy = normalizeLocalPolicy(msg.mcpPolicy, cur.mcpPolicy, cur.humanModeExplicit === true ? (cur.humanMode || (cur.mcpPolicy && cur.mcpPolicy.mode) || 'balanced') : null);
       }
       if (typeof msg.activeTarget === 'string') patch.activeTarget = msg.activeTarget;
       // Only let remote pause=true engage STOP; never clear local paused=true on pong.
-      if (msg.paused === true && !cur.paused) patch.paused = true;
+      if (msg.paused === true && !cur.paused) {
+        patch.paused = true;
+        notifyAllInFlightStop();
+      }
       if (remRev !== null && remRev > curRev) patch.policyRevision = remRev;
       if (msg.burp && typeof msg.burp === 'object') patch.burp = msg.burp;
       if (Object.keys(patch).length) await chrome.storage.local.set(patch);
@@ -839,11 +989,15 @@ async function connectExtWs(cfgIn) {
       const curRev = Number.isInteger(cur.policyRevision) ? cur.policyRevision : 0;
       const remRev = Number.isInteger(msg.policyRevision) ? msg.policyRevision : null;
       if (remRev !== null && remRev < curRev) return;
-      const nextPolicy = normalizeLocalPolicy(msg.mcpPolicy, cur.mcpPolicy, cur.humanMode || (cur.mcpPolicy && cur.mcpPolicy.mode) || 'balanced');
+      const nextPolicy = normalizeLocalPolicy(msg.mcpPolicy, cur.mcpPolicy, cur.humanModeExplicit === true ? (cur.humanMode || (cur.mcpPolicy && cur.mcpPolicy.mode) || 'balanced') : null);
       const polPatch = { mcpPolicy: nextPolicy, bridgeMode: msg.mcpPolicy.mode || cur.bridgeMode || 'balanced' };
       if (remRev !== null && remRev > curRev) polPatch.policyRevision = remRev;
       await chrome.storage.local.set(polPatch);
       broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: nextPolicy });
+      return;
+    }
+    if (msg.t === 'ext-action-cancel' && msg.id) {
+      cancelAction(String(msg.id), msg.code || 'ACTION_CANCELLED');
       return;
     }
     if (msg.t === 'ext-action' && msg.id && msg.action) {
@@ -1009,10 +1163,16 @@ async function cdpEvaluate(tabId, expression, timeoutMs = DEFAULT_OP_TIMEOUT_MS)
   if (r && r.exceptionDetails) return { ok: false, error: String((r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text || 'exception').slice(0, 300) };
   return { ok: true, value: r && r.result ? r.result.value : null };
 }
-async function cdpTrustedClick(tabId, x, y, timeoutMs = DEFAULT_OP_TIMEOUT_MS) {
+async function cdpTrustedClick(tabId, x, y, timeoutMs = DEFAULT_OP_TIMEOUT_MS, actionCtx = null) {
   await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 }, timeoutMs);
-  await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }, timeoutMs);
-  await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }, timeoutMs);
+  const preCfg = await getCfg();
+  const liveErr = checkActionLive(actionCtx, preCfg);
+  if (liveErr) return liveErr;
+  try {
+    await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }, timeoutMs);
+  } finally {
+    await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }, Math.min(2000, timeoutMs)).catch(() => {});
+  }
   return { ok: true };
 }
 async function cdpTypeText(tabId, text, timeoutMs = DEFAULT_OP_TIMEOUT_MS) {
@@ -1066,16 +1226,33 @@ async function resolveTargetTab(p) {
   return await getActiveTab();
 }
 
-function requestSidePanelConfirm(op, summary, host) {
+function requestSidePanelConfirmEx(op, summary, host, actionCtx = null) {
   const id = 'cfm-' + Math.random().toString(36).slice(2, 10);
+  if (actionCtx) {
+    if (actionCtx.cancelled) {
+      const code = actionCtx.cancelCode || 'ACTION_CANCELLED';
+      return Promise.resolve({ allowed: false, code, error: code === 'ACTION_EXPIRED' ? 'Action TTL expired' : 'Action cancelled' });
+    }
+    if (Date.now() > actionCtx.deadline) {
+      actionCtx.cancelled = true;
+      actionCtx.cancelCode = 'ACTION_EXPIRED';
+      return Promise.resolve({ allowed: false, code: 'ACTION_EXPIRED', error: 'Action TTL expired before confirm card opened' });
+    }
+  }
+  const remMs = (actionCtx && Number.isFinite(actionCtx.deadline)) ? Math.max(10, actionCtx.deadline - Date.now()) : 45_000;
+  const waitMs = Math.min(45_000, remMs);
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       __pendingConfirms.delete(id);
+      if (actionCtx && actionCtx.confirmId === id) actionCtx.confirmId = null;
       broadcastPanel({ type: 'oub-confirm-cleared', id });
-      resolve(false);
-    }, 45_000);
-    const rec = { id, op: String(op || ''), summary: String(summary || '').slice(0, 180), host: String(host || '').slice(0, 80), at: Date.now(), resolve, timer };
+      const expired = Boolean(actionCtx && Date.now() >= actionCtx.deadline);
+      if (expired && actionCtx) { actionCtx.cancelled = true; actionCtx.cancelCode = 'ACTION_EXPIRED'; }
+      resolve({ allowed: false, code: expired ? 'ACTION_EXPIRED' : 'CONFIRM_TIMEOUT', error: expired ? 'Action TTL expired before operator approval' : `Operator denied or timed out confirmation for ${op}` });
+    }, waitMs);
+    const rec = { id, op: String(op || ''), summary: String(summary || '').slice(0, 180), host: String(host || '').slice(0, 80), at: Date.now(), resolve, timer, actionCtx };
     __pendingConfirms.set(id, rec);
+    if (actionCtx) actionCtx.confirmId = id;
     broadcastPanel({ type: 'oub-confirm-request', confirm: { id: rec.id, op: rec.op, summary: rec.summary, host: rec.host, at: rec.at } });
     try {
       chrome.action.setBadgeText({ text: '?' });
@@ -1084,15 +1261,34 @@ function requestSidePanelConfirm(op, summary, host) {
   });
 }
 
+async function requestSidePanelConfirm(op, summary, host, actionCtx = null) {
+  const r = await requestSidePanelConfirmEx(op, summary, host, actionCtx);
+  return r.allowed;
+}
+
 function resolveSidePanelConfirm(id, allow) {
   const rec = __pendingConfirms.get(String(id || ''));
-  if (!rec) return false;
+  if (!rec) return { ok: false, code: 'CONFIRM_NOT_FOUND', error: 'Confirmation card not found or already closed' };
   clearTimeout(rec.timer);
   __pendingConfirms.delete(rec.id);
+  if (rec.actionCtx && rec.actionCtx.confirmId === rec.id) rec.actionCtx.confirmId = null;
   broadcastPanel({ type: 'oub-confirm-cleared', id: rec.id });
-  rec.resolve(Boolean(allow));
   getCfg().then((c) => updateActionBadge(c, false)).catch(() => {});
-  return true;
+  if (allow && rec.actionCtx) {
+    if (rec.actionCtx.cancelled) {
+      const code = rec.actionCtx.cancelCode || 'ACTION_CANCELLED';
+      rec.resolve({ allowed: false, code, error: code === 'ACTION_EXPIRED' ? 'Action TTL expired before approval' : 'Action cancelled before approval' });
+      return { ok: false, code, error: code === 'ACTION_EXPIRED' ? 'Action expired' : 'Action cancelled' };
+    }
+    if (Date.now() > rec.actionCtx.deadline) {
+      rec.actionCtx.cancelled = true;
+      rec.actionCtx.cancelCode = 'ACTION_EXPIRED';
+      rec.resolve({ allowed: false, code: 'ACTION_EXPIRED', error: 'Action TTL expired before approval' });
+      return { ok: false, code: 'ACTION_EXPIRED', error: 'Action TTL expired' };
+    }
+  }
+  rec.resolve({ allowed: Boolean(allow), code: allow ? 'OK' : 'CONFIRM_DENIED', error: allow ? '' : `Operator denied confirmation for ${rec.op}` });
+  return { ok: true };
 }
 
 function queryNetRing(p, tabId, cfgPolicy = null) {
@@ -1145,12 +1341,18 @@ function queryConsoleRing(p, tabId) {
 }
 
 // Unified drive runner used by both Side Panel localDrive and Hub/MCP dispatched actions.
-async function runDriveOp(cfg, p, sourceLabel) {
+async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
   const q = p && typeof p === 'object' ? p : {};
   const op = String(q.op || 'snapshot').trim().toLowerCase();
   const source = sourceLabel === 'panel' ? 'panel' : (sourceLabel === 'local' ? 'panel' : 'hub');
   const fuseErr = checkDriveRateFuse(op);
   if (fuseErr) return { ok: false, error: fuseErr };
+  const ownsCtx = !actionCtxIn;
+  const actionCtx = actionCtxIn || createActionCtx(null, q.ttlMs, q.tabId);
+  const startStopVer = __globalStopVersion;
+  try {
+    const initialLiveErr = checkActionLive(actionCtx, cfg);
+    if (initialLiveErr) return initialLiveErr;
 
   // Tab management ops (can operate across tabs without requiring an active http tab first)
   if (op === 'tabs-list') {
@@ -1182,9 +1384,11 @@ async function runDriveOp(cfg, p, sourceLabel) {
     const auth = authorizeAction(cfg, { source, op, url: nav.url, frameUrl: q.frameUrl, requireConfirm: q.requireConfirm === true });
     if (!auth.allow) return { ok: false, code: auth.code, error: auth.reason };
     if (auth.needsConfirm) {
-      const ok = await requestSidePanelConfirm('tab-new', `Open tab ${nav.url}`, nav.host);
-      if (!ok) return { ok: false, error: 'Operator denied or timed out tab-new confirmation' };
+      const cfm = await requestSidePanelConfirmEx('tab-new', `Open tab ${nav.url}`, nav.host, actionCtx);
+      if (!cfm.allowed) return { ok: false, code: cfm.code, error: cfm.error };
       const freshCfg = await getCfg();
+      const liveErr = checkActionLive(actionCtx, freshCfg);
+      if (liveErr) return liveErr;
       const auth2 = authorizeAction(freshCfg, { source, op, url: nav.url, frameUrl: q.frameUrl });
       if (!auth2.allow) return { ok: false, code: auth2.code, error: auth2.reason };
     }
@@ -1217,10 +1421,12 @@ async function runDriveOp(cfg, p, sourceLabel) {
     const auth = authorizeAction(cfg, { source, op, url: t.url, frameUrl: q.frameUrl, requireConfirm: q.requireConfirm === true });
     if (!auth.allow) return { ok: false, code: auth.code, error: auth.reason };
     if (auth.needsConfirm) {
-      const ok = await requestSidePanelConfirm('tab-close', `Close tab #${tid} (${auth.host})`, auth.host);
-      if (!ok) return { ok: false, error: 'Operator denied or timed out tab-close confirmation' };
+      const cfm = await requestSidePanelConfirmEx('tab-close', `Close tab #${tid} (${auth.host})`, auth.host, actionCtx);
+      if (!cfm.allowed) return { ok: false, code: cfm.code, error: cfm.error };
       const freshTab = await chrome.tabs.get(tid).catch(() => null);
       const freshCfg = await getCfg();
+      const liveErr = checkActionLive(actionCtx, freshCfg);
+      if (liveErr) return liveErr;
       if (!freshTab || !freshTab.url) return { ok: false, error: 'tab no longer available' };
       const auth2 = authorizeAction(freshCfg, { source, op, url: freshTab.url, frameUrl: q.frameUrl });
       if (!auth2.allow) return { ok: false, code: auth2.code, error: auth2.reason };
@@ -1238,9 +1444,11 @@ async function runDriveOp(cfg, p, sourceLabel) {
     const auth = authorizeAction(cfg, { source, op, url: nav.url, frameUrl: q.frameUrl, requireConfirm: q.requireConfirm === true });
     if (!auth.allow) return { ok: false, code: auth.code, error: auth.reason };
     if (auth.needsConfirm) {
-      const ok = await requestSidePanelConfirm('navigate', `Navigate to ${nav.url}`, nav.host);
-      if (!ok) return { ok: false, error: 'Operator denied or timed out navigate confirmation' };
+      const cfm = await requestSidePanelConfirmEx('navigate', `Navigate to ${nav.url}`, nav.host, actionCtx);
+      if (!cfm.allowed) return { ok: false, code: cfm.code, error: cfm.error };
       const freshCfg = await getCfg();
+      const liveErr = checkActionLive(actionCtx, freshCfg);
+      if (liveErr) return liveErr;
       const auth2 = authorizeAction(freshCfg, { source, op, url: nav.url, frameUrl: q.frameUrl });
       if (!auth2.allow) return { ok: false, code: auth2.code, error: auth2.reason };
     }
@@ -1253,6 +1461,7 @@ async function runDriveOp(cfg, p, sourceLabel) {
   // Re-read tab URL immediately before authorization & execution.
   tab = await chrome.tabs.get(tab.id).catch(() => null);
   if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return { ok: false, error: 'Target tab is no longer an active http(s) tab' };
+  actionCtx.tabId = tab.id;
   let auth = authorizeAction(cfg, {
     source,
     op,
@@ -1265,11 +1474,13 @@ async function runDriveOp(cfg, p, sourceLabel) {
   if (!auth.allow) return { ok: false, code: auth.code, error: auth.reason };
 
   if (auth.needsConfirm) {
-    const ok = await requestSidePanelConfirm(op, activityText(op, q), auth.host);
-    if (!ok) return { ok: false, error: `Operator denied or timed out confirmation for ${op}` };
+    const cfm = await requestSidePanelConfirmEx(op, activityText(op, q), auth.host, actionCtx);
+    if (!cfm.allowed) return { ok: false, code: cfm.code, error: cfm.error };
     // Re-read tab URL and re-authorize after human confirmation (closes TOCTOU/redirect race).
     const freshTab = await chrome.tabs.get(tab.id).catch(() => null);
     const freshCfg = await getCfg();
+    const liveErr = checkActionLive(actionCtx, freshCfg);
+    if (liveErr) return liveErr;
     if (!freshTab || !freshTab.url || !/^https?:\/\//i.test(freshTab.url)) {
       return { ok: false, error: 'Target tab navigated away or closed during confirmation' };
     }
@@ -1326,7 +1537,33 @@ async function runDriveOp(cfg, p, sourceLabel) {
     if (op === 'sources') return await sendTabMessageTimed(tab.id, { type: 'oub-sources' }, opTimeoutMs, 'sources');
     if (op === 'wait') {
       const waitLimit = Math.min(20_000, (Number(q.timeoutMs) || 5000) + 3000);
-      return await sendTabMessageTimed(tab.id, { type: 'oub-wait', selector: q.selector, goneSelector: q.goneSelector, text: q.text, urlContains: q.urlContains, idleMs: q.idleMs, timeoutMs: q.timeoutMs }, waitLimit, 'wait');
+      const waitReq = sendTabMessageTimed(tab.id, {
+        type: 'oub-wait',
+        actionId: actionCtx.id,
+        selector: q.selector,
+        goneSelector: q.goneSelector,
+        text: q.text,
+        urlContains: q.urlContains,
+        idleMs: q.idleMs,
+        timeoutMs: q.timeoutMs,
+      }, waitLimit, 'wait');
+      const abortP = new Promise((resolve) => {
+        let settled = false;
+        const onWake = async () => {
+          if (settled) return;
+          settled = true;
+          const curCfg = await getCfg().catch(() => null);
+          if (__globalStopVersion !== startStopVer || (curCfg && curCfg.paused === true)) {
+            resolve({ ok: false, code: 'PAUSED', error: 'Paused (STOP is active); wait interrupted' });
+          } else {
+            const le = checkActionLive(actionCtx, curCfg);
+            resolve(le || { ok: false, code: 'ACTION_CANCELLED', error: 'wait cancelled' });
+          }
+        };
+        actionCtx.waiters.add(onWake);
+        waitReq.finally(() => { settled = true; actionCtx.waiters.delete(onWake); });
+      });
+      return await Promise.race([waitReq, abortP]);
     }
     if (op === 'network') return queryNetRing({ ...q, allowContent: effectiveAllowContent }, tab.id, cfg.mcpPolicy);
     if (op === 'lineage') {
@@ -1367,14 +1604,95 @@ async function runDriveOp(cfg, p, sourceLabel) {
       return { ok: true, op: 'jwt', host: u.hostname, count: jwts.length, jwts: jwts.slice(0, 12) };
     }
     if (op === 'batch') {
-      const steps = Array.isArray(q.steps) ? q.steps : [];
-      return await sendTabMessageTimed(tab.id, {
-        type: 'oub-batch',
-        steps,
-        settleMs: q.settleMs,
-        scopeHosts: Array.isArray(cfg.scopeHosts) ? cfg.scopeHosts : [],
-        freeBrowse: cfg.freeBrowse === true,
-      }, Math.min(25_000, opTimeoutMs + 12_000), 'batch');
+      const steps = Array.isArray(q.steps) ? q.steps.slice(0, 15) : [];
+      const delay = Math.max(0, Math.min(5000, Number(q.settleMs) || 120));
+      const results = [];
+      for (let i = 0; i < steps.length; i++) {
+        const stepCfg = await getCfg();
+        if (__globalStopVersion !== startStopVer || stepCfg.paused === true) {
+          return { ok: false, code: 'PAUSED', failedIndex: i, completed: i, total: steps.length, error: 'Batch halted: STOP is active', results };
+        }
+        const liveErr = checkActionLive(actionCtx, stepCfg);
+        if (liveErr) {
+          return { ...liveErr, failedIndex: i, completed: i, total: steps.length, results };
+        }
+        const stepTab = await chrome.tabs.get(tab.id).catch(() => null);
+        if (!stepTab || !stepTab.url || !/^https?:\/\//i.test(stepTab.url)) {
+          return { ok: false, failedIndex: i, completed: i, total: steps.length, error: 'Batch halted: tab unavailable', results };
+        }
+        const st = steps[i];
+        if (!st || typeof st !== 'object') {
+          results.push({ index: i, ok: false, error: 'invalid step object' });
+          return { ok: false, failedIndex: i, completed: i, total: steps.length, error: 'invalid step object', results };
+        }
+        const sop = String(st.op || '').trim().toLowerCase();
+        if (sop === 'js' || sop === 'trusted-click' || sop === 'trusted-type' || sop === 'file-upload') {
+          results.push({ index: i, op: sop, ok: false, error: `${sop} is not allowed inside batch` });
+          return { ok: false, failedIndex: i, completed: i, total: steps.length, error: `${sop} is not allowed inside batch`, results };
+        }
+        const stepUrl = sop === 'navigate' ? String(st.url || '') : stepTab.url;
+        const stepAuth = authorizeAction(stepCfg, { source, op: sop, url: stepUrl, frameUrl: q.frameUrl });
+        if (!stepAuth.allow) {
+          results.push({ index: i, op: sop, ok: false, code: stepAuth.code, error: stepAuth.reason });
+          return { ok: false, code: stepAuth.code, failedIndex: i, completed: i, total: steps.length, error: stepAuth.reason, results };
+        }
+        let stepRes;
+        if (sop === 'wait') {
+          const wLimit = Math.min(20_000, (Number(st.timeoutMs) || 5000) + 3000);
+          const wReq = sendTabMessageTimed(tab.id, {
+            type: 'oub-wait',
+            actionId: actionCtx.id,
+            selector: st.selector,
+            goneSelector: st.goneSelector,
+            text: st.text,
+            urlContains: st.urlContains,
+            idleMs: st.idleMs,
+            timeoutMs: st.timeoutMs,
+          }, wLimit, 'batch wait');
+          const wAbort = new Promise((resolve) => {
+            let done = false;
+            const onWake = async () => {
+              if (done) return;
+              done = true;
+              const cNow = await getCfg().catch(() => null);
+              if (__globalStopVersion !== startStopVer || (cNow && cNow.paused === true)) {
+                resolve({ ok: false, code: 'PAUSED', error: 'Batch wait halted: STOP is active' });
+              } else {
+                resolve(checkActionLive(actionCtx, cNow) || { ok: false, code: 'ACTION_CANCELLED', error: 'Batch wait cancelled' });
+              }
+            };
+            actionCtx.waiters.add(onWake);
+            wReq.finally(() => { done = true; actionCtx.waiters.delete(onWake); });
+          });
+          stepRes = await Promise.race([wReq, wAbort]);
+        } else {
+          stepRes = await sendTabMessageTimed(tab.id, {
+            type: 'oub-act',
+            ...st,
+            op: sop,
+            scopeHosts: Array.isArray(stepCfg.scopeHosts) ? stepCfg.scopeHosts : [],
+            freeBrowse: stepCfg.freeBrowse === true,
+            skipSnapshot: true,
+          }, opTimeoutMs, `batch ${sop}`);
+        }
+        results.push({ index: i, op: sop, ok: Boolean(stepRes && stepRes.ok), code: stepRes && stepRes.code, error: stepRes && !stepRes.ok ? stepRes.error : undefined });
+        if (!stepRes || !stepRes.ok) {
+          return { ok: false, code: stepRes && stepRes.code, failedIndex: i, completed: i, total: steps.length, error: (stepRes && stepRes.error) || 'step failed', results };
+        }
+        if (delay > 0 && i < steps.length - 1) {
+          const sl = await interruptibleSleep(delay, actionCtx, startStopVer);
+          if (sl.interrupted) {
+            const cAfter = await getCfg();
+            if (__globalStopVersion !== startStopVer || cAfter.paused === true) {
+              return { ok: false, code: 'PAUSED', failedIndex: i + 1, completed: i + 1, total: steps.length, error: 'Batch halted during settle: STOP is active', results };
+            }
+            const leAfter = checkActionLive(actionCtx, cAfter);
+            return { ...(leAfter || { ok: false, code: 'ACTION_CANCELLED', error: 'Batch cancelled during settle' }), failedIndex: i + 1, completed: i + 1, total: steps.length, results };
+          }
+        }
+      }
+      const ui = await sendTabMessageTimed(tab.id, { type: 'oub-snapshot', limit: 120 }, Math.min(3000, opTimeoutMs), 'batch snapshot').catch(() => undefined);
+      return { ok: true, completed: steps.length, total: steps.length, results, ui };
     }
     if (op === 'js') {
       const code = String(q.code || '');
@@ -1398,7 +1716,7 @@ async function runDriveOp(cfg, p, sourceLabel) {
       if (ptCheck.destructive) {
         return { ok: false, code: 'DESTRUCTIVE_BLOCKED', error: `Refused destructive/financial trusted-click ("${String(ptCheck.label || '').slice(0, 60)}") -- requires explicit human action` };
       }
-      return await cdpTrustedClick(tab.id, x, y, opTimeoutMs);
+      return await cdpTrustedClick(tab.id, x, y, opTimeoutMs, actionCtx);
     }
     if (op === 'trusted-type') return await cdpTypeText(tab.id, q.value, opTimeoutMs);
     if (op === 'file-upload') {
@@ -1459,8 +1777,11 @@ async function runDriveOp(cfg, p, sourceLabel) {
       scopeHosts: Array.isArray(cfg.scopeHosts) ? cfg.scopeHosts : [],
       freeBrowse: cfg.freeBrowse === true,
     }, opTimeoutMs, `act ${op}`);
-  } catch (e) {
-    return { ok: false, error: String((e && e.message) || e) };
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+  } finally {
+    if (ownsCtx) __activeActions.delete(actionCtx.id);
   }
 }
 
@@ -1518,9 +1839,13 @@ async function executeHubAction(cfg, act, viaWs = false) {
   const id = act.id;
   const action = act.action;
   const p = act.params || {};
+  const actionCtx = createActionCtx(id, act.ttlMs, p.tabId);
   let result = { ok: false, error: `unknown action ${action}` };
   try {
-    if (action === 'set-account') {
+    const startLiveErr = checkActionLive(actionCtx, cfg);
+    if (startLiveErr) {
+      result = startLiveErr;
+    } else if (action === 'set-account') {
       const auth = authorizeAction(cfg, { source: 'hub', op: 'set-account' });
       if (!auth.allow) {
         result = { ok: false, code: auth.code, error: auth.reason };
@@ -1539,7 +1864,7 @@ async function executeHubAction(cfg, act, viaWs = false) {
       result = auth.allow ? { ok: true, narrowed: true } : { ok: false, code: auth.code, pendingApproval: Boolean(auth.pendingApproval), error: auth.reason };
     } else if (action === 'drive') {
       const op = String(p.op || 'snapshot');
-      result = await runDriveOp(cfg, p, 'hub');
+      result = await runDriveOp(cfg, p, 'hub', actionCtx);
       logActivity('mcp', activityText(op, p) + (result && result.ok ? '' : ' -- ' + ((result && result.error) || 'failed')), !!(result && result.ok));
     } else {
       let tab = await resolveTargetTab(p);
@@ -1560,10 +1885,12 @@ async function executeHubAction(cfg, act, viaWs = false) {
             } else {
               let confirmed = true;
               if (auth.needsConfirm) {
-                confirmed = await requestSidePanelConfirm('session-save', `Save session slot ${p.account || accountForJar(cfg, jarKey)}`, u.hostname);
+                const cfm = await requestSidePanelConfirmEx('session-save', `Save session slot ${p.account || accountForJar(cfg, jarKey)}`, u.hostname, actionCtx);
+                confirmed = cfm.allowed;
+                if (!confirmed) result = { ok: false, code: cfm.code, error: cfm.error };
               }
               if (!confirmed) {
-                result = { ok: false, error: 'Operator denied session-save confirmation' };
+                // result already populated with exact code
               } else {
                 const acct = (typeof p.account === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(p.account.trim()))
                   ? p.account.trim() : accountForJar(cfg, jarKey);
@@ -1604,9 +1931,14 @@ async function executeHubAction(cfg, act, viaWs = false) {
               result = { ok: false, code: auth.code, error: auth.reason };
             } else {
               let allowed = true;
-              if (auth.needsConfirm) allowed = await requestSidePanelConfirm('session-logout', `Clear session on ${u.hostname}`, u.hostname);
+              let cfmErr = null;
+              if (auth.needsConfirm) {
+                const cfm = await requestSidePanelConfirmEx('session-logout', `Clear session on ${u.hostname}`, u.hostname, actionCtx);
+                allowed = cfm.allowed;
+                if (!allowed) cfmErr = cfm;
+              }
               if (!allowed) {
-                result = { ok: false, error: 'Operator denied session-logout confirmation' };
+                result = { ok: false, code: cfmErr.code, error: cfmErr.error };
               } else {
                 const removed = await clearHostCookies(tab.url, storeId);
                 jarHostTokens[jarKey] = {};
@@ -1624,9 +1956,14 @@ async function executeHubAction(cfg, act, viaWs = false) {
               result = { ok: false, code: preAuth.code, error: preAuth.reason };
             } else {
               let allowed = true;
-              if (preAuth.needsConfirm) allowed = await requestSidePanelConfirm('session-switch', `Switch active tab to Account ${acct}`, u.hostname);
+              let cfmErr = null;
+              if (preAuth.needsConfirm) {
+                const cfm = await requestSidePanelConfirmEx('session-switch', `Switch active tab to Account ${acct}`, u.hostname, actionCtx);
+                allowed = cfm.allowed;
+                if (!allowed) cfmErr = cfm;
+              }
               if (!allowed) {
-                result = { ok: false, error: 'Operator denied session-switch confirmation' };
+                result = { ok: false, code: cfmErr.code, error: cfmErr.error };
               } else {
                 const loaded = await postHub(cfg, '/api/ext/session/load', { account: acct });
                 if (!loaded || !loaded.ok) {
@@ -1676,6 +2013,8 @@ async function executeHubAction(cfg, act, viaWs = false) {
     }
   } catch (err) {
     result = { ok: false, error: String((err && err.message) || err) };
+  } finally {
+    __activeActions.delete(actionCtx.id);
   }
   const elapsedMs = Math.max(0, Date.now() - t0);
   if ((viaWs || __extWsReady) && __extWs && __extWs.readyState === WebSocket.OPEN) {
@@ -1745,8 +2084,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
   if (msg.type === 'oub-confirm-reply') {
-    const ok = resolveSidePanelConfirm(msg.id, Boolean(msg.allow));
-    sendResponse({ ok });
+    const res = resolveSidePanelConfirm(msg.id, Boolean(msg.allow));
+    sendResponse(res);
     return false;
   }
   if (msg.type === 'oub-approval-reply') {
@@ -1782,17 +2121,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const cfg = await getCfg();
         const cur = cfg.mcpPolicy && typeof cfg.mcpPolicy === 'object' ? cfg.mcpPolicy : { mode: 'balanced', allowContent: false, allowEval: false };
         const allowedModes = new Set(['read-only', 'ask', 'balanced', 'auto']);
-        const nextHumanMode = typeof msg.mode === 'string' && allowedModes.has(msg.mode) ? msg.mode : (cfg.humanMode || cur.mode || 'balanced');
+        const hasExplicitMode = typeof msg.mode === 'string' && allowedModes.has(msg.mode) && msg.explicitMode !== false;
+        const nextMode = hasExplicitMode ? msg.mode : (cur.mode || cfg.bridgeMode || cfg.humanMode || 'balanced');
         const nextLocal = {
-          mode: nextHumanMode,
+          mode: nextMode,
           allowContent: typeof msg.allowContent === 'boolean' ? msg.allowContent : Boolean(cur.allowContent),
           allowEval: typeof msg.allowEval === 'boolean' ? msg.allowEval : Boolean(cur.allowEval),
         };
-        const storagePatch = {
-          mcpPolicy: nextLocal,
-          humanMode: nextHumanMode,
-          bridgeMode: nextHumanMode,
-        };
+        const storagePatch = { mcpPolicy: nextLocal };
+        if (hasExplicitMode) {
+          storagePatch.humanMode = nextMode;
+          storagePatch.humanModeExplicit = true;
+          storagePatch.bridgeMode = nextMode;
+        }
         if (typeof msg.url === 'string' && msg.url.trim()) {
           if (!isSafeLocalHubUrl(msg.url.trim())) {
             sendResponse({ ok: false, error: 'Bridge URL must be http://127.0.0.1:<port>' });
@@ -1815,9 +2156,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (typeof msg.token === 'string' && msg.token.trim()) storagePatch.token = msg.token.trim();
         if (typeof msg.policyToken === 'string' && msg.policyToken.trim()) storagePatch.policyToken = msg.policyToken.trim();
         await chrome.storage.local.set(storagePatch);
-        const merged = { ...cfg, ...storagePatch };
+        let merged = { ...cfg, ...storagePatch };
         if (msg.enabled === true && merged.token) {
           await sendHeartbeat().catch(() => {});
+          merged = await getCfg();
           connectExtWs(merged);
         }
         if (msg.enabled === false && __extWs) { try { __extWs.close(); } catch { /* ignore */ } }
@@ -1827,22 +2169,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!merged.policyToken) {
             syncError = 'Policy token missing (mode saved locally only)';
           } else {
-            const r = await postHub({ ...merged, token: merged.policyToken }, '/api/ext/mcp-policy', {
-              mode: nextLocal.mode,
-              allowContent: nextLocal.allowContent,
-            }, true).catch(() => null);
-            if (r && r.ok) {
-              hubSynced = true;
-              if (Number.isInteger(r.policyRevision) && r.policyRevision >= (Number.isInteger(cfg.policyRevision) ? cfg.policyRevision : 0)) {
-                await chrome.storage.local.set({ policyRevision: r.policyRevision });
+            // Only push `mode` when the human explicitly clicked a mode button (never clobber bridge mode on Save & Connect).
+            const polBody = {};
+            if (hasExplicitMode) polBody.mode = nextLocal.mode;
+            if (typeof msg.allowContent === 'boolean') polBody.allowContent = nextLocal.allowContent;
+            if (Object.keys(polBody).length > 0) {
+              const r = await postHub({ ...merged, token: merged.policyToken }, '/api/ext/mcp-policy', polBody, true).catch(() => null);
+              if (r && r.ok) {
+                hubSynced = true;
+                const revPatch = {};
+                if (Number.isInteger(r.policyRevision) && r.policyRevision >= (Number.isInteger(merged.policyRevision) ? merged.policyRevision : 0)) {
+                  revPatch.policyRevision = r.policyRevision;
+                }
+                if (!hasExplicitMode && r.mcpPolicy && typeof r.mcpPolicy.mode === 'string') {
+                  revPatch.bridgeMode = r.mcpPolicy.mode;
+                  revPatch.mcpPolicy = normalizeLocalPolicy(r.mcpPolicy, merged.mcpPolicy, merged.humanModeExplicit === true ? merged.humanMode : null);
+                }
+                if (Object.keys(revPatch).length) {
+                  await chrome.storage.local.set(revPatch);
+                  merged = { ...merged, ...revPatch };
+                }
+              } else {
+                syncError = (r && r.error) || 'Bridge rejected policy sync (check Policy Token)';
               }
             } else {
-              syncError = (r && r.error) || 'Bridge rejected policy sync (check Policy Token)';
+              hubSynced = true;
             }
           }
         }
-        broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: nextLocal, hubSynced, syncError });
-        sendResponse({ ok: true, mode: nextLocal.mode, mcpPolicy: nextLocal, hubSynced, syncError });
+        const finalPolicy = merged.mcpPolicy || nextLocal;
+        broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: finalPolicy, hubSynced, syncError });
+        sendResponse({ ok: true, mode: finalPolicy.mode, mcpPolicy: finalPolicy, hubSynced, syncError });
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
     })();
     return true;
@@ -1853,6 +2210,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const cfg = await getCfg();
         const nextPaused = Boolean(msg.paused);
         const nextRev = (Number.isInteger(cfg.policyRevision) ? cfg.policyRevision : 0) + 1;
+        if (nextPaused) notifyAllInFlightStop();
         await chrome.storage.local.set({ paused: nextPaused, policyRevision: nextRev });
         updateActionBadge({ ...cfg, paused: nextPaused }, false);
         let hubSynced = false;

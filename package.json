@@ -7,7 +7,9 @@
     "mcp": "node mcp/browser-mcp.js --standalone --permission balanced",
     "test": "node --test test/*.test.js",
     "test:e2e": "node test/e2e/run.mjs",
-    "test:e2e:faz15": "node test/e2e/faz15.mjs"
+    "test:e2e:faz15": "node test/e2e/faz15.mjs",
+    "test:e2e:faz16": "node test/e2e/faz16.mjs",
+    "test:e2e:faz17": "node test/e2e/faz17.mjs"
   },
   "engines": {
     "node": ">=22.5.0"

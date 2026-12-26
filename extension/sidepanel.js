@@ -579,7 +579,7 @@
   // MCP live mode & bridge controls
   for (const b of document.querySelectorAll('#mcpModeGrid .mode-btn')) {
     b.addEventListener('click', async () => {
-      const r = await send({ type: 'oub-save-mcp', mode: b.dataset.mode });
+      const r = await send({ type: 'oub-save-mcp', mode: b.dataset.mode, explicitMode: true });
       if (r && r.ok) {
         if (r.syncError) {
           setSyncStatus('Mode saved locally; sync failed: ' + r.syncError, true);

@@ -28,7 +28,34 @@ const OubGuards = require('../extension/guards.js');
 
 export const MCP_VERSION = '2.0.0';
 export const MAX_RESULT_BYTES = 128 * 1024;
+export const CONFIRM_CARD_MS = 45_000;
+export const ACTION_TIMEOUT_MS = 25_000;
+export const CONFIRM_ACTION_TIMEOUT_MS = 55_000;
+export const CALL_HUB_TIMEOUT_MS = 70_000;
 const PERM_RANK = Object.freeze({ 'read-only': 0, ask: 1, balanced: 2, auto: 3 });
+const CONFIRM_ALWAYS_OPS = new Set(['js', 'file-upload']);
+const CONFIRM_BALANCED_OPS = new Set([
+  'trusted-click', 'dialog', 'pdf', 'tab-close',
+  'switch', 'session-switch', 'logout', 'session-logout', 'restore-history',
+  'cookie-set', 'cookie-delete',
+]);
+const CANCELLED_ACTION_TTL_MS = 60_000;
+const CANCELLED_ACTION_MAX = 32;
+
+function computeActionTimeoutMs(params, mode, { actionTimeoutMs = ACTION_TIMEOUT_MS, confirmTimeoutMs = CONFIRM_ACTION_TIMEOUT_MS } = {}) {
+  const baseMs = Math.max(50, Number(actionTimeoutMs) || ACTION_TIMEOUT_MS);
+  const confMs = Math.max(baseMs, Number(confirmTimeoutMs) || CONFIRM_ACTION_TIMEOUT_MS);
+  const op = String((params && params.op) || '').trim().toLowerCase();
+  if (CONFIRM_ALWAYS_OPS.has(op)) return confMs;
+  if (mode === 'ask') return confMs;
+  if (mode === 'balanced' && CONFIRM_BALANCED_OPS.has(op)) return confMs;
+  if (op === 'batch' && Array.isArray(params && params.steps) && params.steps.length > 0) {
+    const settleMs = Math.max(0, Math.min(1000, Number(params.settleMs) || 120));
+    const est = Math.min(confMs, baseMs + params.steps.length * (settleMs + 1500));
+    return Math.max(baseMs, est);
+  }
+  return baseMs;
+}
 
 export const TOOL_DEFS = Object.freeze([
   {
@@ -591,7 +618,8 @@ export function createMcpEngine({
   stateFile = '',
   freeBrowse = false,
   allowedExtIds = null,
-  callTimeoutMs = 30_000,
+  callTimeoutMs = CALL_HUB_TIMEOUT_MS,
+  cliCeiling = null,
 } = {}) {
   const cliPermission = MCP_MODES.includes(permission) ? permission : 'balanced';
   const cliRank = PERM_RANK[cliPermission];
@@ -616,6 +644,7 @@ export function createMcpEngine({
         scopeHosts,
         scopeExplicit,
         mode: cliPermission,
+        cliCeiling,
         freeBrowse: Boolean(freeBrowse),
         allowedExtIds,
         stateFile,
@@ -651,7 +680,7 @@ export function createMcpEngine({
     }
     const payload = { ...body, allowContent: Boolean(allowContent) };
     if (pinnedInstanceId && body.op !== 'status') payload.instanceId = pinnedInstanceId;
-    const timeoutMs = Math.max(50, Number(callTimeoutMs) || 30_000);
+    const timeoutMs = Math.max(50, Number(callTimeoutMs) || CALL_HUB_TIMEOUT_MS);
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
     if (timer.unref) timer.unref();
@@ -1048,6 +1077,35 @@ function loadStandaloneState(stateFile) {
       throw makeStateError(`Invalid standalone state file (${stateFile}): malformed ${k}`);
     }
   }
+  if (Object.hasOwn(j, 'paused') && j.paused !== undefined && typeof j.paused !== 'boolean') {
+    throw makeStateError(`Invalid standalone state file (${stateFile}): paused must be a boolean`);
+  }
+  if (Object.hasOwn(j, 'freeBrowse') && j.freeBrowse !== undefined && typeof j.freeBrowse !== 'boolean') {
+    throw makeStateError(`Invalid standalone state file (${stateFile}): freeBrowse must be a boolean`);
+  }
+  if (Object.hasOwn(j, 'scopeHosts') && j.scopeHosts !== undefined) {
+    if (!Array.isArray(j.scopeHosts) || !j.scopeHosts.every((h) => typeof h === 'string')) {
+      throw makeStateError(`Invalid standalone state file (${stateFile}): scopeHosts must be an array of strings`);
+    }
+  }
+  if (Object.hasOwn(j, 'policyRevision') && j.policyRevision !== undefined) {
+    if (!Number.isSafeInteger(j.policyRevision) || j.policyRevision < 0) {
+      throw makeStateError(`Invalid standalone state file (${stateFile}): policyRevision must be a non-negative integer`);
+    }
+  }
+  if (Object.hasOwn(j, 'mcpPolicy') && j.mcpPolicy !== undefined) {
+    if (!j.mcpPolicy || typeof j.mcpPolicy !== 'object' || Array.isArray(j.mcpPolicy)) {
+      throw makeStateError(`Invalid standalone state file (${stateFile}): mcpPolicy must be a plain object`);
+    }
+    if (Object.hasOwn(j.mcpPolicy, 'mode') && j.mcpPolicy.mode !== undefined) {
+      if (typeof j.mcpPolicy.mode !== 'string' || !MCP_MODES.includes(j.mcpPolicy.mode)) {
+        throw makeStateError(`Invalid standalone state file (${stateFile}): mcpPolicy.mode must be one of ${MCP_MODES.join(', ')}`);
+      }
+    }
+    if (Object.hasOwn(j.mcpPolicy, 'allowContent') && j.mcpPolicy.allowContent !== undefined && typeof j.mcpPolicy.allowContent !== 'boolean') {
+      throw makeStateError(`Invalid standalone state file (${stateFile}): mcpPolicy.allowContent must be a boolean`);
+    }
+  }
   return j;
 }
 
@@ -1084,11 +1142,14 @@ export async function startStandaloneBridge({
   scopeExplicit = undefined,
   target = 'standalone',
   mode = 'balanced',
+  cliCeiling = null,
   freeBrowse = false,
   allowedExtIds = null,
   maxUnauthedWs = 8,
   stateFile = '',
   approvalTtlMs = APPROVAL_TTL_MS,
+  actionTimeoutMs = ACTION_TIMEOUT_MS,
+  confirmTimeoutMs = CONFIRM_ACTION_TIMEOUT_MS,
 } = {}) {
   const persisted = loadStandaloneState(stateFile) || {};
   // Split tokens: extension, MCP client, and operator-only policy control.
@@ -1100,12 +1161,16 @@ export async function startStandaloneBridge({
     ? persisted.policyToken : crypto.randomBytes(24).toString('base64url');
   const instanceId = `standalone-${crypto.randomBytes(6).toString('hex')}`;
   const extBridge = new ExtBridge();
-  const cliMode = MCP_MODES.includes(mode) ? mode : 'balanced';
+  const fallbackMode = MCP_MODES.includes(mode) ? mode : 'balanced';
+  const sessionCeiling = typeof cliCeiling === 'string' && MCP_MODES.includes(cliCeiling.trim())
+    ? cliCeiling.trim()
+    : null;
   const savedMode = persisted.mcpPolicy && MCP_MODES.includes(persisted.mcpPolicy.mode)
     ? persisted.mcpPolicy.mode
     : null;
-  // Explicit CLI --permission can only restrict a stricter saved mode, never relax it.
-  const initMode = savedMode ? stricterMode(savedMode, cliMode) : cliMode;
+  // Saved human mode is separate from optional explicit CLI ceiling (--permission).
+  let humanMode = savedMode || fallbackMode;
+  const initMode = sessionCeiling ? stricterMode(humanMode, sessionCeiling) : humanMode;
   const initAllowContent = Boolean(persisted.mcpPolicy && persisted.mcpPolicy.allowContent);
   extBridge.setMcpPolicy({ mode: initMode, allowContent: initAllowContent });
   const pinnedExtIds = Array.isArray(allowedExtIds) && allowedExtIds.length
@@ -1129,9 +1194,37 @@ export async function startStandaloneBridge({
   let unauthedWsCount = 0;
   const pendingApprovals = new Map();
   const wsSockets = new Set();
+  const actionMeta = new Map();
+  const cancelledActions = [];
+  let pendingEnqueueTtl = null;
   let allowedHosts = new Set();
 
   if (paused) extBridge.setPaused('all', true);
+
+  const pruneCancelledActions = () => {
+    const cutoff = Date.now() - CANCELLED_ACTION_TTL_MS;
+    while (cancelledActions.length && cancelledActions[0].at < cutoff) cancelledActions.shift();
+  };
+  const recordCancelledAction = (id) => {
+    if (!id) return;
+    pruneCancelledActions();
+    if (!cancelledActions.some((c) => c.id === id)) {
+      cancelledActions.push({ id, at: Date.now() });
+      while (cancelledActions.length > CANCELLED_ACTION_MAX) cancelledActions.shift();
+    }
+    extBridge.broadcastWs({ t: 'ext-action-cancel', id });
+  };
+  const cancelAction = (id, code, error) => {
+    if (!id) return;
+    actionMeta.delete(id);
+    extBridge.completeAction(id, { ok: false, code, error });
+    recordCancelledAction(id);
+  };
+  const remainingTtlMs = (id, fallbackMs = actionTimeoutMs) => {
+    const meta = actionMeta.get(id);
+    if (!meta) return Math.max(1, Number(fallbackMs) || ACTION_TIMEOUT_MS);
+    return Math.max(0, Math.round(meta.deadline - Date.now()));
+  };
 
   const persistState = () => {
     if (!stateFile) return;
@@ -1145,16 +1238,16 @@ export async function startStandaloneBridge({
       freeBrowse: unrestricted,
       paused,
       policyRevision,
-      mcpPolicy: extBridge.getMcpPolicy(),
+      // Persist human-selected mode, never an ephemeral CLI --permission ceiling.
+      mcpPolicy: { mode: humanMode, allowContent: extBridge.getMcpPolicy().allowContent },
       updatedAt: new Date().toISOString(),
     });
   };
   const scopeChanged = JSON.stringify(hosts) !== JSON.stringify(savedHosts);
-  const modeChanged = savedMode !== null && initMode !== savedMode;
   const freeChanged = typeof persisted.freeBrowse === 'boolean' && unrestricted !== persisted.freeBrowse;
   const missingTokens = !persisted.extToken || !persisted.mcpToken || !persisted.policyToken;
-  if (stateFile && (missingTokens || scopeChanged || modeChanged || freeChanged)) {
-    if (scopeChanged || modeChanged || freeChanged) policyRevision++;
+  if (stateFile && (missingTokens || scopeChanged || freeChanged)) {
+    if (scopeChanged || freeChanged) policyRevision++;
     persistState();
   }
 
@@ -1349,31 +1442,51 @@ export async function startStandaloneBridge({
         if (!e) { answer(400, { ok: false, error: 'bad id' }); return; }
         // Local extension pause is sticky on the bridge as well.
         if (body.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); }
+        let pendingAction = null;
+        while (true) {
+          const cand = extBridge.claimPendingAction(e.id, e.account);
+          if (!cand) break;
+          const ttl = remainingTtlMs(cand.id, actionTimeoutMs);
+          if (ttl <= 0) {
+            cancelAction(cand.id, 'ACTION_EXPIRED', 'action expired before delivery');
+            continue;
+          }
+          pendingAction = { ...cand, ttlMs: ttl };
+          break;
+        }
+        pruneCancelledActions();
         answer(200, {
           ok: true, instanceId, paused: paused || e.paused, policyRevision, activeTarget,
           scopeHosts: hosts, freeBrowse: unrestricted, vault: { A: null, B: null }, authPlan: null,
           dbTargets: [], history: [], cookieFindings: [],
           burp: { configured: false, up: false, count: 0 },
           mcpPolicy: extBridge.getMcpPolicy(),
-          pendingAction: extBridge.claimPendingAction(e.id, e.account),
+          pendingAction,
+          cancelledActionIds: cancelledActions.map((c) => c.id),
           pendingApprovals: publicApprovals(),
         });
         return;
       }
       if (u.pathname === '/api/ext/action-result') {
+        actionMeta.delete(String(body.id || ''));
         extBridge.completeAction(body.id, body.result);
         answer(200, { ok: true });
         return;
       }
       if (u.pathname === '/api/ext/mcp-policy') {
         const cur = extBridge.getMcpPolicy();
-        const nextPolicy = extBridge.setMcpPolicy({ mode: body.mode, allowContent: body.allowContent });
-        if (nextPolicy.mode !== cur.mode || nextPolicy.allowContent !== cur.allowContent) {
+        const prevHumanMode = humanMode;
+        if (typeof body.mode === 'string' && MCP_MODES.includes(body.mode.trim())) {
+          humanMode = body.mode.trim();
+        }
+        const effectiveNextMode = sessionCeiling ? stricterMode(humanMode, sessionCeiling) : humanMode;
+        const nextPolicy = extBridge.setMcpPolicy({ mode: effectiveNextMode, allowContent: body.allowContent });
+        if (humanMode !== prevHumanMode || nextPolicy.mode !== cur.mode || nextPolicy.allowContent !== cur.allowContent) {
           policyRevision++;
           persistState();
           pushState();
         }
-        answer(200, { ok: true, instanceId, policyRevision, mcpPolicy: nextPolicy });
+        answer(200, { ok: true, instanceId, policyRevision, mcpPolicy: nextPolicy, humanMode });
         return;
       }
       if (u.pathname === '/api/ext/set-paused') {
@@ -1477,16 +1590,32 @@ export async function startStandaloneBridge({
           // Strip caller-supplied requireConfirm: false so extension policy always decides.
           if (p.requireConfirm === false) delete p.requireConfirm;
           const beforeIds = new Set(extBridge._actions.map((a) => a.id));
-          const actionPromise = extBridge.enqueueAction('drive', p, 25_000, { account: p.slot || null });
+          const timeoutMs = computeActionTimeoutMs(p, extBridge.getMcpPolicy().mode, { actionTimeoutMs, confirmTimeoutMs });
+          let actionPromise;
+          pendingEnqueueTtl = timeoutMs;
+          try {
+            actionPromise = extBridge.enqueueAction('drive', p, timeoutMs, { account: p.slot || null });
+          } finally {
+            pendingEnqueueTtl = null;
+          }
           const added = extBridge._actions.find((a) => !beforeIds.has(a.id));
+          if (added && !actionMeta.has(added.id)) {
+            actionMeta.set(added.id, { deadline: Date.now() + timeoutMs, timeoutMs });
+          }
           const onClose = () => {
             if (!res.writableEnded && added) {
-              extBridge.completeAction(added.id, { ok: false, code: 'CLIENT_ABORTED', error: 'client aborted request' });
+              cancelAction(added.id, 'CLIENT_ABORTED', 'client aborted request');
             }
           };
           res.once('close', onClose);
           const r = await actionPromise;
           res.off('close', onClose);
+          if (added && actionMeta.has(added.id)) {
+            actionMeta.delete(added.id);
+            if (r && r.ok === false && /did not answer/i.test(String(r.error || ''))) {
+              recordCancelledAction(added.id);
+            }
+          }
           answer(r && r.ok ? 200 : 400, { instanceId, mcpPolicy: extBridge.getMcpPolicy(), ...r });
           return;
         }
@@ -1518,6 +1647,19 @@ export async function startStandaloneBridge({
     if (unauthedWsCount >= maxUnauthedWs) { rejectUpgrade(socket, 503); return; }
     const ws = acceptUpgrade(req, socket, head, { maxMessage: 4 << 20 });
     if (!ws) return;
+    const origSendJSON = ws.sendJSON.bind(ws);
+    ws.sendJSON = (obj) => {
+      if (obj && obj.t === 'ext-action' && obj.ttlMs === undefined) {
+        const ttl = pendingEnqueueTtl != null
+          ? pendingEnqueueTtl
+          : remainingTtlMs(obj.id, actionTimeoutMs);
+        if (pendingEnqueueTtl != null && obj.id && !actionMeta.has(obj.id)) {
+          actionMeta.set(obj.id, { deadline: Date.now() + ttl, timeoutMs: ttl });
+        }
+        return origSendJSON({ ...obj, ttlMs: Math.max(1, ttl) });
+      }
+      return origSendJSON(obj);
+    };
     const sockRec = { ws, socket };
     wsSockets.add(sockRec);
     unauthedWsCount++;
@@ -1553,7 +1695,7 @@ export async function startStandaloneBridge({
         ws.sendJSON({ t: 'ext-hello', ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, mcpPolicy: extBridge.getMcpPolicy(), paused, policyRevision, pendingApprovals: publicApprovals() });
         return;
       }
-      if (msg.t === 'ext-action-result') { extBridge.completeAction(msg.id, msg.result); return; }
+      if (msg.t === 'ext-action-result') { actionMeta.delete(String(msg.id || '')); extBridge.completeAction(msg.id, msg.result); return; }
       if (msg.t === 'ext-ping') { ws.sendJSON({ t: 'ext-pong', ts: msg.ts, instanceId, activeTarget, mcpPolicy: extBridge.getMcpPolicy(), paused, policyRevision }); return; }
       if (msg.t === 'ext-heartbeat') {
         if (msg.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); }
@@ -1596,11 +1738,15 @@ export async function startStandaloneBridge({
     conn: () => ({ hubUrl: `http://127.0.0.1:${boundPort}`, token: mcpToken }),
     close: () => new Promise((r) => {
       for (const a of extBridge._actions.slice()) {
-        extBridge.completeAction(a.id, { ok: false, code: 'BRIDGE_CLOSING', error: 'bridge closed' });
+        cancelAction(a.id, 'BRIDGE_CLOSING', 'bridge closed');
       }
       for (const rec of wsSockets) {
         try { rec.ws.close(1001, 'bridge closing'); } catch { /* ignore */ }
-        try { if (rec.socket && !rec.socket.destroyed) rec.socket.destroy(); } catch { /* ignore */ }
+        try { if (rec.socket && !rec.socket.destroyed) rec.socket.end(); } catch { /* ignore */ }
+        const killT = setTimeout(() => {
+          try { if (rec.socket && !rec.socket.destroyed) rec.socket.destroy(); } catch { /* ignore */ }
+        }, 50);
+        if (killT.unref) killT.unref();
       }
       wsSockets.clear();
       server.close(() => r());
@@ -1700,10 +1846,13 @@ function attachStdio(engine) {
 }
 
 function parseCliArgs(argv) {
-  const out = { permission: 'balanced', allowContent: false, allowedDir: '', extIds: [], hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, pair: false, stateFile: '', stateDir: '', port: 7788, scope: [], scopeExplicit: false, printConfig: '' };
+  const out = { permission: 'balanced', permissionExplicit: false, allowContent: false, allowedDir: '', extIds: [], hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, pair: false, stateFile: '', stateDir: '', port: 7788, scope: [], scopeExplicit: false, printConfig: '' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--permission' && argv[i + 1]) out.permission = argv[++i];
+    if (a === '--permission' && argv[i + 1]) {
+      out.permission = argv[++i];
+      out.permissionExplicit = true;
+    }
     else if (a === '--allow-content') out.allowContent = true;
     else if (a === '--allowed-dir' && argv[i + 1]) out.allowedDir = argv[++i];
     else if (a === '--ext-id' && argv[i + 1]) out.extIds.push(...String(argv[++i]).split(',').map((s) => s.trim()).filter(Boolean));
@@ -1782,6 +1931,7 @@ if (isMain) {
         scopeHosts: opts.scope,
         scopeExplicit: opts.scopeExplicit,
         mode: opts.permission,
+        cliCeiling: opts.permissionExplicit ? opts.permission : null,
         freeBrowse: opts.freeBrowse,
         allowedExtIds: opts.extIds.length ? opts.extIds : null,
         stateFile,
@@ -1807,6 +1957,7 @@ if (isMain) {
       scopeExplicit: opts.scopeExplicit,
       stateFile,
       freeBrowse: opts.freeBrowse,
+      cliCeiling: opts.permissionExplicit ? opts.permission : null,
       allowedExtIds: opts.extIds.length ? opts.extIds : null,
     });
     attachStdio(engine);

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 1.7 Batch Stop Fixture</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 20px; background: #f8fafc; color: #0f172a; }
+    #batch-btn { width: 180px; height: 52px; font-size: 16px; background: #2563eb; color: #fff; border: 2px solid #1e3a8a; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>FAZ 1.7 Batch Stop Test</h1>
+  <button id="batch-btn" type="button">Batch Click</button>
+  <div id="batch-count">0</div>
+  <script>
+    window.__batchClicks = 0;
+    window.__batchTs = [];
+    document.getElementById('batch-btn').addEventListener('click', () => {
+      window.__batchClicks += 1;
+      window.__batchTs.push(Date.now());
+      document.getElementById('batch-count').textContent = String(window.__batchClicks);
+    });
+  </script>
+</body>
+</html>
