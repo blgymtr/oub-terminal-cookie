@@ -106,12 +106,89 @@
     return s;
   }
 
-  function isPrivateIpv4Octets(a, b) {
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;               // IMDS / link-local
-    if (a === 172 && b >= 16 && b <= 31) return true;      // RFC1918
-    if (a === 192 && b === 168) return true;               // RFC1918
-    if (a === 100 && b >= 64 && b <= 127) return true;     // CGNAT 100.64.0.0/10
+  function isPrivateIpv4Octets(a, b, c = 0, d = 0) {
+    if (a === 0 || a === 10 || a === 127) return true;                 // 0/8, 10/8, 127/8
+    if (a === 100 && b >= 64 && b <= 127) return true;                 // 100.64.0.0/10 CGNAT
+    if (a === 169 && b === 254) return true;                           // 169.254.0.0/16 IMDS / link-local
+    if (a === 172 && b >= 16 && b <= 31) return true;                  // 172.16.0.0/12 RFC1918
+    if (a === 192 && b === 0 && c === 0) return true;                  // 192.0.0.0/24 IETF protocol
+    if (a === 192 && b === 0 && c === 2) return true;                  // 192.0.2.0/24 TEST-NET-1
+    if (a === 192 && b === 88 && c === 99) return true;                // 192.88.99.0/24 6to4 relay
+    if (a === 192 && b === 168) return true;                           // 192.168.0.0/16 RFC1918
+    if (a === 198 && (b === 18 || b === 19)) return true;              // 198.18.0.0/15 benchmark
+    if (a === 198 && b === 51 && c === 100) return true;               // 198.51.100.0/24 TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return true;                // 203.0.113.0/24 TEST-NET-3
+    if (a >= 224 && a <= 239) return true;                             // 224.0.0.0/4 multicast
+    if (a >= 240 && a <= 255) return true;                             // 240.0.0.0/4 reserved + 255.255.255.255
+    return false;
+  }
+
+  function parseIpv6Hextets(raw) {
+    let s = String(raw || '').trim().toLowerCase();
+    if (!s || s.includes('%')) return null; // fail closed on empty or zone-id IPv6
+    const dblCount = s.split('::').length - 1;
+    if (dblCount > 1) return null;
+    const parseSide = (part) => {
+      if (!part) return [];
+      const pieces = part.split(':');
+      const out = [];
+      for (let i = 0; i < pieces.length; i++) {
+        const seg = pieces[i];
+        if (!seg) return null;
+        if (seg.includes('.')) {
+          if (i !== pieces.length - 1) return null;
+          const v4 = seg.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+          if (!v4) return null;
+          const octs = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])];
+          if (octs.some((o) => o < 0 || o > 255)) return null;
+          out.push((octs[0] << 8) | octs[1], (octs[2] << 8) | octs[3]);
+        } else {
+          if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+          out.push(parseInt(seg, 16));
+        }
+      }
+      return out;
+    };
+    if (dblCount === 1) {
+      const [leftStr, rightStr] = s.split('::');
+      const left = parseSide(leftStr);
+      const right = parseSide(rightStr);
+      if (!left || !right) return null;
+      const missing = 8 - left.length - right.length;
+      if (missing < 1) return null;
+      return left.concat(new Array(missing).fill(0), right);
+    }
+    const full = parseSide(s);
+    if (!full || full.length !== 8) return null;
+    return full;
+  }
+
+  function isSpecialIpv6Hextets(h) {
+    if (!h || h.length !== 8) return true;
+    // ::/128 (unspecified), ::1/128 (loopback), ::/96 (IPv4-compatible, incl. ::7f00:1)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) return true;
+    // ::ffff:0:0/96 (IPv4-mapped IPv6)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) return true;
+    // ::ffff:0:0:0/96 (IPv4-translated IPv6)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) return true;
+    // 64:ff9b::/96 (NAT64 well-known prefix)
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) return true;
+    // 64:ff9b:1::/48 (NAT64 local-use)
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) return true;
+    // 100::/64 (discard-only)
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+    // 2001::/23 (IETF protocol assignments, incl. Teredo, Benchmarking, ORCHIDv2)
+    if (h[0] === 0x2001 && h[1] <= 0x01ff) return true;
+    // 2001:db8::/32 (documentation)
+    if (h[0] === 0x2001 && h[1] === 0x0db8) return true;
+    // 2002::/16 (6to4)
+    if (h[0] === 0x2002) return true;
+    // fc00::/7 (unique local address)
+    if ((h[0] & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 (link-local)
+    if ((h[0] & 0xffc0) === 0xfe80) return true;
+    // ff00::/8 (multicast)
+    if ((h[0] & 0xff00) === 0xff00) return true;
     return false;
   }
 
@@ -120,22 +197,11 @@
     if (!h) return true;
     if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true;
 
-    // IPv6 literals (contain ':')
+    // IPv6 literals (contain ':') - exact 8x16-bit hextet parsing (fail closed on malformed)
     if (h.includes(':')) {
-      if (h === '::1' || h === '::' || h === '0:0:0:0:0:0:0:1' || h === '0:0:0:0:0:0:0:0') return true;
-      if (/^fe[89ab][0-9a-f]?:/i.test(h)) return true;     // fe80::/10 link-local
-      if (/^f[cd][0-9a-f]{0,2}:/i.test(h)) return true;    // fc00::/7 ULA
-      const mappedDot = h.match(/^(?:::ffff:|0:0:0:0:0:ffff:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
-      if (mappedDot) return isPrivateOrLoopbackHost(mappedDot[1]);
-      const mappedHex = h.match(/^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
-      if (mappedHex) {
-        const hi = parseInt(mappedHex[1], 16);
-        const lo = parseInt(mappedHex[2], 16);
-        return isPrivateIpv4Octets((hi >> 8) & 0xff, hi & 0xff) || ((hi === 0 && lo === 0) ? true : false);
-      }
-      // Block shortened ::ffff:* variants conservatively
-      if (h.startsWith('::ffff:')) return true;
-      return false;
+      const hextets = parseIpv6Hextets(h);
+      if (!hextets) return true;
+      return isSpecialIpv6Hextets(hextets);
     }
 
     // Standard dotted IPv4
@@ -146,7 +212,7 @@
       const c = Number(v4[3]);
       const d = Number(v4[4]);
       if (a > 255 || b > 255 || c > 255 || d > 255) return true;
-      return isPrivateIpv4Octets(a, b);
+      return isPrivateIpv4Octets(a, b, c, d);
     }
 
     // Alternative integer / hex / octal / short IPv4 forms (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1)
@@ -450,19 +516,133 @@
     };
   }
 
-  // Redact secrets/tokens/cookies before ANY text leaves to a user-configured AI provider or log.
-  const SECRET_PATTERNS = [
-    [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '***REDACTED_KEY***'],
-    [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, '***REDACTED_JWT***'],
-    [/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{12,}/gi, '$1 ***REDACTED***'],
-    [/\b(sk-or-v1-[A-Za-z0-9_-]{12,}|sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b/g, '***REDACTED_TOKEN***'],
-    [/(^|\r?\n)\s*(cookie|set-cookie|authorization|x-api-key|x-auth-token|x-qmux-token)\s*:\s*[^\r\n]+/gi, '$1$2: ***REDACTED***'],
-    [/("(?:password|passwd|secret|token|access_token|refresh_token|id_token|api_key|apiKey|session_id|sessionId|cookie)"\s*:\s*)"[^"]*"/gi, '$1"***REDACTED***"'],
-  ];
+  // Redact secrets/tokens/cookies in strictly linear O(N) time before ANY text leaves.
+  const SENSITIVE_JSON_KEY_RE = /"(?:password|passwd|pwd|secret|token|access_token|refresh_token|id_token|api_key|apiKey|session_id|sessionId|cookie|authorization|csrf|xsrf)"[ \t\r\n]*:[ \t\r\n]*"/gi;
+  const AUTH_SCHEME_RE = /\b(Bearer|Basic|Token)[ \t]+[A-Za-z0-9._~+/=-]{12,}/gi;
+  const API_TOKEN_RE = /\b(sk-or-v1-[A-Za-z0-9_-]{12,}|sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b/g;
+  const HEADER_SECRET_RE = /(^|\r?\n)[ \t]*(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-access-token|x-csrf-token|x-xsrf-token|csrf-token|x-qmux-token)[ \t]*:[ \t]*[^\r\n]+/gi;
+
+  function maskPemBlocks(s) {
+    if (!s.includes('-----BEGIN ')) return s;
+    let out = '';
+    let pos = 0;
+    const n = s.length;
+    while (pos < n) {
+      const idx = s.indexOf('-----BEGIN ', pos);
+      if (idx === -1) { out += s.slice(pos); break; }
+      out += s.slice(pos, idx);
+      const hdrEnd = s.indexOf('-----', idx + 11);
+      if (hdrEnd === -1) { out += '***REDACTED_KEY***'; break; }
+      const label = s.slice(idx + 11, hdrEnd);
+      if (!/^[A-Z0-9 ]*PRIVATE KEY$/.test(label)) {
+        out += s.slice(idx, hdrEnd + 5);
+        pos = hdrEnd + 5;
+        continue;
+      }
+      const endStart = s.indexOf('-----END ', hdrEnd + 5);
+      if (endStart === -1) {
+        // Truncated PEM private key hitting EOF: mask through EOF
+        out += '***REDACTED_KEY***';
+        break;
+      }
+      const endClose = s.indexOf('-----', endStart + 9);
+      if (endClose === -1) {
+        out += '***REDACTED_KEY***';
+        break;
+      }
+      out += '***REDACTED_KEY***';
+      pos = endClose + 5;
+    }
+    return out;
+  }
+
+  function isJwtChar(code) {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+      || (code >= 48 && code <= 57) || code === 95 || code === 45; // A-Z a-z 0-9 _ -
+  }
+
+  function maskJwtTokens(s) {
+    if (!s.includes('eyJ') || !s.includes('.')) return s;
+    let out = '';
+    let pos = 0;
+    const n = s.length;
+    while (pos < n) {
+      const idx = s.indexOf('eyJ', pos);
+      if (idx === -1) { out += s.slice(pos); break; }
+      if (idx > 0 && isJwtChar(s.charCodeAt(idx - 1))) {
+        out += s.slice(pos, idx + 3);
+        pos = idx + 3;
+        continue;
+      }
+      let p = idx + 3;
+      while (p < n && isJwtChar(s.charCodeAt(p))) p++;
+      if (p - idx >= 11 && p < n && s.charCodeAt(p) === 46) {
+        const dot1 = p;
+        p++;
+        while (p < n && isJwtChar(s.charCodeAt(p))) p++;
+        if (p - (dot1 + 1) >= 8 && p < n && s.charCodeAt(p) === 46) {
+          const dot2 = p;
+          p++;
+          while (p < n && isJwtChar(s.charCodeAt(p))) p++;
+          if (p - (dot2 + 1) >= 4) {
+            out += s.slice(pos, idx) + '***REDACTED_JWT***';
+            pos = p;
+            continue;
+          }
+        }
+      }
+      out += s.slice(pos, p > idx ? p : idx + 3);
+      pos = p > idx ? p : idx + 3;
+    }
+    return out;
+  }
+
+  function maskJsonSecretKeys(s) {
+    if (!s.includes('"') || !s.includes(':')) return s;
+    SENSITIVE_JSON_KEY_RE.lastIndex = 0;
+    let out = '';
+    let pos = 0;
+    const n = s.length;
+    let m;
+    while ((m = SENSITIVE_JSON_KEY_RE.exec(s)) !== null) {
+      const start = m.index;
+      if (start < pos) continue;
+      const valStart = start + m[0].length;
+      out += s.slice(pos, valStart) + '***REDACTED***';
+      let p = valStart;
+      let closed = false;
+      while (p < n) {
+        const ch = s.charCodeAt(p);
+        if (ch === 92 && p + 1 < n) { p += 2; continue; } // escaped char
+        if (ch === 34) { closed = true; p++; break; }      // closing quote
+        p++;
+      }
+      if (closed) out += '"';
+      pos = p;
+      SENSITIVE_JSON_KEY_RE.lastIndex = p;
+    }
+    out += s.slice(pos);
+    return out;
+  }
 
   function redactSecrets(input, maxLen = 16000) {
     let s = String(input == null ? '' : input);
-    for (const [re, rep] of SECRET_PATTERNS) s = s.replace(re, rep);
+    if (!s) return '';
+    s = maskPemBlocks(s);
+    s = maskJwtTokens(s);
+    if (/bearer|basic|token/i.test(s)) {
+      AUTH_SCHEME_RE.lastIndex = 0;
+      s = s.replace(AUTH_SCHEME_RE, '$1 ***REDACTED***');
+    }
+    if (s.includes('sk-') || s.includes('ghp_') || s.includes('gho_') || s.includes('AKIA') || s.includes('AIza')) {
+      API_TOKEN_RE.lastIndex = 0;
+      s = s.replace(API_TOKEN_RE, '***REDACTED_TOKEN***');
+    }
+    if (s.includes(':')) {
+      HEADER_SECRET_RE.lastIndex = 0;
+      s = s.replace(HEADER_SECRET_RE, '$1$2: ***REDACTED***');
+      s = maskJsonSecretKeys(s);
+    }
     return s.length > maxLen ? s.slice(0, maxLen) + '...[truncated]' : s;
   }
 

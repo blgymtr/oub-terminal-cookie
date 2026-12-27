@@ -792,6 +792,20 @@ async function applyHubStatePayload(cfg, r, host, isIncognito) {
     nextPolicy = normalizeLocalPolicy(r.mcpPolicy, cfg.mcpPolicy, nextHumanMode);
   }
 
+  const curVault = cfg.vault && typeof cfg.vault === 'object' ? cfg.vault : { A: null, B: null };
+  let nextVault = { ...curVault };
+  if (resetState) {
+    nextVault = { A: null, B: null };
+  } else if (r.vault && typeof r.vault === 'object' && !isStale) {
+    for (const [k, v] of Object.entries(r.vault)) {
+      if (v && typeof v === 'object') {
+        nextVault[k] = v;
+      } else if (!(k in nextVault)) {
+        nextVault[k] = null;
+      }
+    }
+  }
+
   const targetChanged = Boolean(nextTarget && cfg.activeTarget && nextTarget !== cfg.activeTarget);
   const updates = {
     connected: true,
@@ -799,7 +813,7 @@ async function applyHubStatePayload(cfg, r, host, isIncognito) {
     activeTarget: nextTarget,
     scopeHosts: nextScopeHosts,
     freeBrowse: nextFreeBrowse,
-    vault: resetState ? { A: null, B: null } : (r.vault && typeof r.vault === 'object' ? r.vault : (cfg.vault || { A: null, B: null })),
+    vault: nextVault,
     authPlan: resetState ? null : (r.authPlan && typeof r.authPlan === 'object' ? r.authPlan : (cfg.authPlan || null)),
     dbTargets: Array.isArray(r.dbTargets) ? r.dbTargets : (resetState ? [] : (cfg.dbTargets || [])),
     history: Array.isArray(r.history) ? r.history : (resetState ? [] : (cfg.history || [])),
@@ -1119,10 +1133,27 @@ let __cdpNetSeq = 0;
 let __cachedScopeHosts = [];
 const SENSITIVE_HEADER_SET = new Set([
   'cookie', 'set-cookie', 'authorization', 'proxy-authorization',
-  'x-api-key', 'x-auth-token', 'x-csrf-token', 'x-xsrf-token',
+  'x-api-key', 'x-auth-token', 'x-access-token', 'x-csrf-token',
+  'x-xsrf-token', 'csrf-token', 'x-session-token', 'x-session-id', 'x-qmux-token',
 ]);
+const CUSTOM_AUTH_HEADER_RE = /^(?:authorization|x-auth-token|x-api-key|x-access-token|x-csrf-[a-z0-9-]+|x-xsrf-[a-z0-9-]+|csrf-token|x-session-[a-z0-9-]+)$/i;
 const SENSITIVE_PARAM_RE = /^(?:token|access_token|api_key|apikey|key|secret|password|passwd|pwd|auth|session|sid|jwt|code|otp)$/i;
-const SENSITIVE_BODY_KEY_RE = /(?:token|access_token|api_key|apikey|secret|password|passwd|pwd|authorization|session|sid|jwt|otp|csrf|cookie)/i;
+const SENSITIVE_BODY_KEY_RE = /(?:token|access_token|api_key|apikey|secret|password|passwd|pwd|authorization|session|sid|jwt|otp|csrf|xsrf|cookie)/i;
+function isCustomAuthHeaderName(name) {
+  return CUSTOM_AUTH_HEADER_RE.test(String(name || '').trim());
+}
+function cloneExtraHeaders(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const kn = String(k || '').trim();
+    if (!kn || v === undefined || v === null) continue;
+    const vs = String(v);
+    if (!vs) continue;
+    out[kn] = vs;
+  }
+  return out;
+}
 function isExplicitInScopeHost(rawHost, scopeList) {
   if (typeof OubG.isExplicitHostInScope === 'function') {
     return OubG.isExplicitHostInScope(rawHost, scopeList);
@@ -1156,7 +1187,7 @@ function redactHeadersObj(hdrs) {
   const out = {};
   if (!hdrs || typeof hdrs !== 'object') return out;
   for (const [k, v] of Object.entries(hdrs)) {
-    if (SENSITIVE_HEADER_SET.has(String(k).toLowerCase())) out[k] = '[REDACTED]';
+    if (SENSITIVE_HEADER_SET.has(String(k).toLowerCase()) || isCustomAuthHeaderName(k)) out[k] = '[REDACTED]';
     else out[k] = OubG.redactSecrets(String(v == null ? '' : v)).slice(0, 500);
   }
   return out;
@@ -1175,16 +1206,22 @@ function redactJsonDeep(val, depth = 0) {
   }
   return val;
 }
-function redactBodyText(raw) {
+function redactBodyText(raw, maxLen = MAX_CDP_BODY_BYTES) {
   const s = typeof raw === 'string' ? raw : '';
   if (!s) return '';
+  const limit = Math.max(1024, Number(maxLen) || MAX_CDP_BODY_BYTES);
   const trimmed = s.trim();
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
-      return JSON.stringify(redactJsonDeep(JSON.parse(trimmed)));
-    } catch { /* fall through to regex redaction */ }
+      const jsonOut = JSON.stringify(redactJsonDeep(JSON.parse(trimmed)));
+      return jsonOut.length > limit ? jsonOut.slice(0, limit) + '...[truncated]' : jsonOut;
+    } catch { /* fall through to linear O(N) redaction including truncated JSON masking */ }
   }
-  return OubG.redactSecrets(s).replace(/((?:token|access_token|api_key|apikey|secret|password|passwd|pwd|auth|session|sid|jwt|code|otp)=)([^&\s]+)/gi, '$1[REDACTED]');
+  let out = OubG.redactSecrets(s, Math.max(limit, s.length));
+  if (out.includes('=')) {
+    out = out.replace(/((?:token|access_token|api_key|apikey|secret|password|passwd|pwd|auth|session|sid|jwt|code|otp)=)([^\s&]+)/gi, '$1[REDACTED]');
+  }
+  return out.length > limit ? out.slice(0, limit) + '...[truncated]' : out;
 }
 function redactNetworkEntry(entry, includeBody = false) {
   if (!entry || typeof entry !== 'object') return entry;
@@ -2578,7 +2615,7 @@ async function resolveTargetTab(p) {
   return await getActiveTab();
 }
 
-function requestSidePanelConfirmEx(op, summary, host, actionCtx = null) {
+function requestSidePanelConfirmEx(op, summary, host, actionCtx = null, extra = null) {
   const id = 'cfm-' + Math.random().toString(36).slice(2, 10);
   if (actionCtx) {
     if (actionCtx.cancelled) {
@@ -2593,6 +2630,7 @@ function requestSidePanelConfirmEx(op, summary, host, actionCtx = null) {
   }
   const remMs = (actionCtx && Number.isFinite(actionCtx.deadline)) ? Math.max(10, actionCtx.deadline - Date.now()) : 45_000;
   const waitMs = Math.min(45_000, remMs);
+  const requestPreview = extra && extra.requestPreview && typeof extra.requestPreview === 'object' ? extra.requestPreview : null;
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       __pendingConfirms.delete(id);
@@ -2602,10 +2640,21 @@ function requestSidePanelConfirmEx(op, summary, host, actionCtx = null) {
       if (expired && actionCtx) { actionCtx.cancelled = true; actionCtx.cancelCode = 'ACTION_EXPIRED'; }
       resolve({ allowed: false, code: expired ? 'ACTION_EXPIRED' : 'CONFIRM_TIMEOUT', error: expired ? 'Action TTL expired before operator approval' : `Operator denied or timed out confirmation for ${op}` });
     }, waitMs);
-    const rec = { id, op: String(op || ''), summary: String(summary || '').slice(0, 180), host: String(host || '').slice(0, 80), at: Date.now(), resolve, timer, actionCtx };
+    const rec = {
+      id,
+      op: String(op || ''),
+      summary: String(summary || '').slice(0, 180),
+      host: String(host || '').slice(0, 80),
+      at: Date.now(),
+      ...(requestPreview ? { requestPreview } : {}),
+      resolve,
+      timer,
+      actionCtx,
+    };
     __pendingConfirms.set(id, rec);
     if (actionCtx) actionCtx.confirmId = id;
-    broadcastPanel({ type: 'oub-confirm-request', confirm: { id: rec.id, op: rec.op, summary: rec.summary, host: rec.host, at: rec.at } });
+    const wire = { id: rec.id, op: rec.op, summary: rec.summary, host: rec.host, at: rec.at, ...(requestPreview ? { requestPreview } : {}) };
+    broadcastPanel({ type: 'oub-confirm-request', confirm: wire });
     try {
       chrome.action.setBadgeText({ text: '?' });
       chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
@@ -2731,27 +2780,95 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
     const targetUrl = String(sumObj.url || q.url || '').trim();
     const nav = OubG.validateNavUrl(targetUrl);
     if (!nav.ok) return { ok: false, code: 'SCOPE_DENIED', error: 'confirm-request requires a valid http(s) url' };
-    if (!isExplicitInScopeHost(nav.host, cfg.scopeHosts)) {
-      return { ok: false, code: 'SCOPE_DENIED', error: `${nav.host} is not explicitly in scope` };
+    const hostsToCheck = [nav.host];
+    const extraHostsRaw = []
+      .concat(Array.isArray(sumObj.extraHosts) ? sumObj.extraHosts : [])
+      .concat(Array.isArray(q.extraHosts) ? q.extraHosts : [])
+      .concat(sumObj.targetHost ? [sumObj.targetHost] : [])
+      .concat(q.targetHost ? [q.targetHost] : []);
+    for (const eh of extraHostsRaw) {
+      const nh = OubG.normalizeHost(eh);
+      if (nh && !hostsToCheck.includes(nh)) hostsToCheck.push(nh);
+    }
+    for (const h of hostsToCheck) {
+      if (!isExplicitInScopeHost(h, cfg.scopeHosts)) {
+        return { ok: false, code: 'SCOPE_DENIED', error: `${h} is not explicitly in scope` };
+      }
     }
     const safeUrl = redactUrlSecrets(nav.url);
-    const safeHeaders = redactHeadersObj(sumObj.headers || q.headers || {});
-    const safeBody = redactBodyText(typeof (sumObj.body ?? q.body) === 'string' ? (sumObj.body ?? q.body) : JSON.stringify(sumObj.body ?? q.body ?? '')).slice(0, 200);
+    const rawHeaders = sumObj.headers !== undefined ? sumObj.headers : (q.headers !== undefined ? q.headers : []);
+    const previewHeaders = [];
+    if (Array.isArray(rawHeaders)) {
+      for (const h of rawHeaders) {
+        if (!h || typeof h !== 'object') continue;
+        const name = String(h.name || '').trim();
+        if (!name) continue;
+        const rawVal = h.value == null ? '' : String(h.value);
+        const mustRedact = Boolean(h.redacted) || SENSITIVE_HEADER_SET.has(name.toLowerCase()) || isCustomAuthHeaderName(name);
+        const origLen = Number.isFinite(Number(h.originalLength)) ? Number(h.originalLength) : rawVal.length;
+        previewHeaders.push({
+          name,
+          value: mustRedact ? '[REDACTED]' : OubG.redactSecrets(rawVal, Math.max(1024, rawVal.length)),
+          redacted: mustRedact,
+          originalLength: origLen,
+        });
+      }
+    } else if (rawHeaders && typeof rawHeaders === 'object') {
+      for (const [k, v] of Object.entries(rawHeaders)) {
+        const name = String(k || '').trim();
+        if (!name) continue;
+        const rawVal = v == null ? '' : String(v);
+        const mustRedact = SENSITIVE_HEADER_SET.has(name.toLowerCase()) || isCustomAuthHeaderName(name);
+        previewHeaders.push({
+          name,
+          value: mustRedact ? '[REDACTED]' : OubG.redactSecrets(rawVal, Math.max(1024, rawVal.length)),
+          redacted: mustRedact,
+          originalLength: rawVal.length,
+        });
+      }
+    }
+    const rawBodyVal = sumObj.body !== undefined ? sumObj.body : (q.body !== undefined ? q.body : '');
+    const rawBodyStr = typeof rawBodyVal === 'string' ? rawBodyVal : (rawBodyVal == null ? '' : JSON.stringify(rawBodyVal));
+    const safeBody = rawBodyStr ? redactBodyText(rawBodyStr, Math.max(MAX_CDP_BODY_BYTES, rawBodyStr.length)) : '';
     const method = String(sumObj.method || q.method || 'GET').toUpperCase();
-    const slot = sumObj.sessionSlot ? ` [${String(sumObj.sessionSlot)}]` : '';
-    const dTag = sumObj.destructiveGet ? ' [destructive GET]' : '';
+    const effectiveMethod = String(sumObj.effectiveMethod || method).toUpperCase();
+    const sessionSlot = sumObj.sessionSlot ? String(sumObj.sessionSlot) : '';
+    const reason = sumObj.reason ? String(sumObj.reason) : '';
+    const destructiveGet = Boolean(sumObj.destructiveGet);
+    const methodOverride = Boolean(sumObj.methodOverride || (effectiveMethod !== method));
+    const proxyHeaders = Array.isArray(sumObj.proxyHeaders) ? sumObj.proxyHeaders.map((x) => String(x || '').trim()).filter(Boolean) : [];
+    const bodyLength = Number.isFinite(Number(sumObj.bodyLength)) ? Number(sumObj.bodyLength) : rawBodyStr.length;
+    const bodyTruncated = Boolean(sumObj.bodyTruncated);
     const confirmHash = String(q.confirmHash || '');
-    const hdrSnippet = Object.keys(safeHeaders).length ? ` hdrs=${JSON.stringify(safeHeaders).slice(0, 80)}` : '';
-    const bodySnippet = safeBody ? ` body=${safeBody.slice(0, 60)}` : '';
-    const summaryText = `${method}${slot}${dTag} ${safeUrl}${hdrSnippet}${bodySnippet}`.slice(0, 180);
-    const cfm = await requestSidePanelConfirmEx('confirm-request', summaryText, nav.host, actionCtx);
+    const requestPreview = {
+      method,
+      effectiveMethod,
+      url: safeUrl,
+      sessionSlot,
+      reason,
+      destructiveGet,
+      methodOverride,
+      proxyHeaders,
+      headers: previewHeaders,
+      body: safeBody,
+      bodyLength,
+      bodyTruncated,
+      confirmHash,
+    };
+    const slotTag = sessionSlot ? ` [${sessionSlot}]` : '';
+    const mTag = methodOverride ? `${method}->${effectiveMethod}` : method;
+    const dTag = destructiveGet ? ' [destructive GET]' : '';
+    const summaryText = `${mTag}${slotTag}${dTag} ${safeUrl}`.slice(0, 180);
+    const cfm = await requestSidePanelConfirmEx('confirm-request', summaryText, nav.host, actionCtx, { requestPreview });
     if (!cfm.allowed) return { ok: false, code: cfm.code, error: cfm.error };
     const freshCfg = await getCfg();
     const liveErr = checkActionLive(actionCtx, freshCfg);
     if (liveErr) return liveErr;
     if (freshCfg.paused === true) return { ok: false, code: 'PAUSED', error: 'Paused (STOP is active)' };
-    if (!isExplicitInScopeHost(nav.host, freshCfg.scopeHosts)) {
-      return { ok: false, code: 'SCOPE_DENIED', error: `${nav.host} left explicit scope during confirmation` };
+    for (const h of hostsToCheck) {
+      if (!isExplicitInScopeHost(h, freshCfg.scopeHosts)) {
+        return { ok: false, code: 'SCOPE_DENIED', error: `${h} left explicit scope during confirmation` };
+      }
     }
     return {
       ok: true,
@@ -2784,17 +2901,26 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
     };
     const cookiesA = await getScopedCookies(probeUrl, host, normalStoreId).catch(() => []);
     const cookiesB = incogStoreId ? await getScopedCookies(probeUrl, host, incogStoreId).catch(() => []) : [];
-    const vaultA = cfg.vault && cfg.vault.A && typeof cfg.vault.A === 'object' ? cfg.vault.A : {};
-    const vaultB = cfg.vault && cfg.vault.B && typeof cfg.vault.B === 'object' ? cfg.vault.B : {};
+    const freshCfg = await getCfg();
+    const liveErr = checkActionLive(actionCtx, freshCfg);
+    if (liveErr) return liveErr;
+    if (freshCfg.paused === true) return { ok: false, code: 'PAUSED', error: 'Paused (STOP is active)' };
+    if (!isExplicitInScopeHost(host, freshCfg.scopeHosts)) {
+      return { ok: false, code: 'SCOPE_DENIED', error: `${host} left explicit scope` };
+    }
+    const vaultA = freshCfg.vault && freshCfg.vault.A && typeof freshCfg.vault.A === 'object' ? freshCfg.vault.A : {};
+    const vaultB = freshCfg.vault && freshCfg.vault.B && typeof freshCfg.vault.B === 'object' ? freshCfg.vault.B : {};
     const cookieHeaderA = toCookieHeader(cookiesA) || toCookieHeader(vaultA.cookies);
     const cookieHeaderB = toCookieHeader(cookiesB) || toCookieHeader(vaultB.cookies);
     const authA = typeof vaultA.authorization === 'string' ? vaultA.authorization : '';
     const authB = typeof vaultB.authorization === 'string' ? vaultB.authorization : '';
+    const extraHeadersA = cloneExtraHeaders(vaultA.extraHeaders);
+    const extraHeadersB = cloneExtraHeaders(vaultB.extraHeaders);
     return {
       ok: true,
       host,
-      A: { cookieHeader: cookieHeaderA, authorization: authA },
-      B: { cookieHeader: cookieHeaderB, authorization: authB },
+      A: { cookieHeader: cookieHeaderA, authorization: authA, extraHeaders: extraHeadersA },
+      B: { cookieHeader: cookieHeaderB, authorization: authB, extraHeaders: extraHeadersB },
     };
   }
   // Tab management ops (can operate across tabs without requiring an active http tab first)
@@ -4260,7 +4386,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const tab = await getActiveTab();
         let host = '', url = '';
         if (tab && tab.url) { try { host = new URL(tab.url).hostname; url = String(tab.url).slice(0, 500); } catch { /* ignore */ } }
-        const pendingConfirms = [...__pendingConfirms.values()].map((c) => ({ id: c.id, op: c.op, summary: c.summary, host: c.host, at: c.at }));
+        const pendingConfirms = [...__pendingConfirms.values()].map((c) => ({
+          id: c.id,
+          op: c.op,
+          summary: c.summary,
+          host: c.host,
+          at: c.at,
+          ...(c.requestPreview ? { requestPreview: c.requestPreview } : {}),
+        }));
         const pendingApprovals = pruneApprovals(cfg.pendingApprovals);
         const effPolicy = cfg.mcpPolicy || { mode: 'balanced', allowContent: false, allowEval: false };
         sendResponse({
@@ -4500,7 +4633,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }, { frameId: 0 }) || authInfo;
         } catch { /* ignore */ }
         const mergedHostTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
-        const bestAuth = authInfo.authorization || mergedHostTokens[u.hostname] || Object.values(mergedHostTokens)[0] || '';
+        // Capture recent CDP-observed custom auth/CSRF headers strictly for this tab + host
+        const hostNorm = OubG.normalizeHost(u.hostname);
+        const cdpExtraHeaders = {};
+        const seenLower = new Set();
+        let cdpAuth = '';
+        for (let i = __cdpNetRing.length - 1; i >= 0; i--) {
+          const e = __cdpNetRing[i];
+          if (!e || e.tabId !== tab.id || e.host !== hostNorm) continue;
+          const rh = e.reqHeaders && typeof e.reqHeaders === 'object' ? e.reqHeaders : null;
+          if (!rh) continue;
+          for (const [hk, hv] of Object.entries(rh)) {
+            const hn = String(hk || '').trim();
+            const hl = hn.toLowerCase();
+            const val = hv == null ? '' : String(hv).trim();
+            if (!hn || !val || !isCustomAuthHeaderName(hn)) continue;
+            if (hl === 'authorization') {
+              if (!cdpAuth) cdpAuth = val;
+              continue;
+            }
+            if (!seenLower.has(hl)) {
+              seenLower.add(hl);
+              cdpExtraHeaders[hn] = val;
+            }
+          }
+        }
+        const mergedExtraHeaders = { ...cdpExtraHeaders };
+        for (const [hk, hv] of Object.entries(cloneExtraHeaders(authInfo.extraHeaders))) {
+          const hl = hk.toLowerCase();
+          if (hl === 'authorization') continue;
+          for (const existingKey of Object.keys(mergedExtraHeaders)) {
+            if (existingKey.toLowerCase() === hl && existingKey !== hk) delete mergedExtraHeaders[existingKey];
+          }
+          mergedExtraHeaders[hk] = hv;
+        }
+        const bestAuth = authInfo.authorization || cdpAuth || mergedHostTokens[u.hostname] || Object.values(mergedHostTokens)[0] || '';
         const normCookies = cookies.map((c) => ({
           name: c.name, value: c.value, domain: c.domain, path: c.path,
           secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: c.expirationDate,
@@ -4513,7 +4680,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           cookies: normCookies,
           cookie: normCookies.map((c) => `${c.name}=${c.value}`).join('; '),
           authorization: bestAuth,
-          extraHeaders: authInfo.extraHeaders || {},
+          extraHeaders: mergedExtraHeaders,
           storage: authInfo.storage || { local: {}, session: {} },
         };
         await chrome.storage.local.set({ vault: nextVault });

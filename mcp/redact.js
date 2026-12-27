@@ -30,25 +30,66 @@ const atStart = (body, flags = 'g') => new RegExp(`${START}${body}`, flags);
 // The JWT: a header segment of eyJ ('{"' in base64url) plus at least 5 characters, a payload segment
 // of at least 5 and a signature segment (may be empty: alg none), base64url and dot-separated; no
 // word boundary needed.
-const JWT_RE = /eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g;
-const PATTERNS = [
-  JWT_RE,
-  atStart('oc_sk_[A-Za-z0-9_-]{8,}'),
-  atStart('sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}'),
-  atStart('(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{10,}'), // Stripe secret / restricted keys
-  atStart('(?:AKIA|ASIA)[0-9A-Z]{16}\\b'),
-  atStart('gh[pousr]_[A-Za-z0-9]{30,}\\b'),
-  atStart('AIza[0-9A-Za-z_-]{35}\\b'),
-  // Stage 25.1: realistic lengths, so ordinary words that merely start like a prefix stay.
-  atStart('xox[baprs]-[0-9A-Za-z-]{20,}'),                                  // Slack
-  atStart('glpat-[0-9A-Za-z_-]{20,}'),                                     // GitLab personal access token
-  atStart('SG\\.[0-9A-Za-z_-]{22}\\.[0-9A-Za-z_-]{43}(?![0-9A-Za-z_-])'),     // SendGrid
-  atStart('npm_[0-9A-Za-z]{36}(?![0-9A-Za-z])'),                            // npm access token
-  atStart('hf_[0-9A-Za-z]{34}(?![0-9A-Za-z])'),                             // Hugging Face
+const isB64UrlChar = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 45 || c === 95;
+
+// Linear O(N) JWT scanner (preserves matching glued prefixes like xeyJ... or %20eyJ...).
+function maskJwtsLinear(input) {
+  const s = String(input ?? '');
+  if (!s.includes('eyJ') || !s.includes('.')) return s;
+  let out = '';
+  let last = 0;
+  let pos = 0;
+  while (pos < s.length) {
+    const idx = s.indexOf('eyJ', pos);
+    if (idx < 0) break;
+    let i = idx + 3;
+    const hMax = Math.min(s.length, idx + 4096);
+    while (i < hMax && isB64UrlChar(s.charCodeAt(i))) i++;
+    if (i - idx < 8 || i >= s.length || s.charCodeAt(i) !== 46) {
+      pos = i > idx + 3 ? i : idx + 3;
+      continue;
+    }
+    const pStart = i + 1;
+    let j = pStart;
+    const pMax = Math.min(s.length, pStart + 16384);
+    while (j < pMax && isB64UrlChar(s.charCodeAt(j))) j++;
+    if (j - pStart < 5 || j >= s.length || s.charCodeAt(j) !== 46) {
+      pos = j > pStart ? j : pStart;
+      continue;
+    }
+    const sigStart = j + 1;
+    let k = sigStart;
+    const sigMax = Math.min(s.length, sigStart + 4096);
+    while (k < sigMax && isB64UrlChar(s.charCodeAt(k))) k++;
+    out += s.slice(last, idx) + MASK;
+    last = k;
+    pos = k;
+  }
+  return last === 0 ? s : out + s.slice(last);
+}
+
+const KEY_PATTERNS = [
+  { hint: 'oc_sk_', re: atStart('oc_sk_[A-Za-z0-9_-]{8,}') },
+  { hint: 'sk-', re: atStart('sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}') },
+  { hint: '_live_', re: atStart('(?:sk|rk)_live_[0-9A-Za-z]{10,}') },
+  { hint: '_test_', re: atStart('(?:sk|rk)_test_[0-9A-Za-z]{10,}') },
+  { hint: 'AKIA', re: atStart('AKIA[0-9A-Z]{16}\\b') },
+  { hint: 'ASIA', re: atStart('ASIA[0-9A-Z]{16}\\b') },
+  { hint: 'gh', re: atStart('gh[pousr]_[A-Za-z0-9]{30,}\\b') },
+  { hint: 'AIza', re: atStart('AIza[0-9A-Za-z_-]{35}\\b') },
+  { hint: 'xox', re: atStart('xox[baprs]-[0-9A-Za-z-]{20,}') },
+  { hint: 'glpat-', re: atStart('glpat-[0-9A-Za-z_-]{20,}') },
+  { hint: 'SG.', re: atStart('SG\\.[0-9A-Za-z_-]{22}\\.[0-9A-Za-z_-]{43}(?![0-9A-Za-z_-])') },
+  { hint: 'npm_', re: atStart('npm_[0-9A-Za-z]{36}(?![0-9A-Za-z])') },
+  { hint: 'hf_', re: atStart('hf_[0-9A-Za-z]{34}(?![0-9A-Za-z])') },
 ];
 
 // True when text holds one of the key formats above (the strict patterns).
-export const hasKeyPattern = (text) => { const s = String(text ?? ''); return PATTERNS.some((re) => s.search(re) >= 0); };
+export const hasKeyPattern = (text) => {
+  const s = String(text ?? '');
+  if (maskJwtsLinear(s) !== s) return true;
+  return KEY_PATTERNS.some(({ hint, re }) => s.includes(hint) && s.search(re) >= 0);
+};
 
 // Stage 25.1: the well-known key prefixes of PATTERNS, for checks that refuse even a short or odd
 // key (config roles, hooks, model rows: fleet.js looksLikeKey): a prefix at a word start and at least
@@ -113,16 +154,41 @@ export function maskValues(text, values) {
 const SECRET_PARAMS = ['access_token', 'id_token', 'refresh_token', 'token', 'jwt', 'api_key', 'apikey',
   'key', 'secret', 'client_secret', 'password', 'passwd', 'pwd', 'auth', 'session', 'sessionid', 'sid',
   'sig', 'signature', 'code'];
-const SECRET_PARAM_RE = new RegExp(
-  `((?:[?&;]|%3[Ff]|%26|%3[Bb])(?:${SECRET_PARAMS.join('|')})(?:=|%3[Dd]))(?:(?!%26)[^&\\s#"'])+`, 'gi');
+const SECRET_PARAM_SET = new Set(SECRET_PARAMS);
+const SECRET_PARAM_PREFIX_RE = /((?:[?&;]|%3[Ff]|%26|%3[Bb])([A-Za-z_]{2,20})(?:=|%3[Dd]))/gi;
 
 export function isSecretHeader(name) {
   return SECRET_HEADERS.has(String(name).trim().toLowerCase());
 }
 
-// Secret-shaped query parameters (?token=, &api_key=, ;sid= ...) with their values masked.
+// Linear O(N) secret-shaped query parameter masking (?token=, &api_key=, ;sid= ...).
 export function maskSecretParams(text) {
-  return String(text).replace(SECRET_PARAM_RE, `$1${MASK}`);
+  const s = String(text ?? '');
+  if (!s.includes('=') && !s.includes('%3d') && !s.includes('%3D')) return s;
+  let out = '';
+  let last = 0;
+  SECRET_PARAM_PREFIX_RE.lastIndex = 0;
+  let m;
+  while ((m = SECRET_PARAM_PREFIX_RE.exec(s)) !== null) {
+    const paramName = m[2].toLowerCase();
+    if (!SECRET_PARAM_SET.has(paramName)) continue;
+    const valStart = m.index + m[1].length;
+    let valEnd = valStart;
+    while (valEnd < s.length) {
+      const ch = s.charCodeAt(valEnd);
+      // Stop on &, whitespace, #, ", '
+      if (ch === 38 || ch === 35 || ch === 34 || ch === 39 || ch <= 32) break;
+      // Stop on %26
+      if (ch === 37 && valEnd + 2 < s.length && s.charCodeAt(valEnd + 1) === 50 && s.charCodeAt(valEnd + 2) === 54) break;
+      valEnd++;
+    }
+    if (valEnd > valStart) {
+      out += s.slice(last, valStart) + MASK;
+      last = valEnd;
+      SECRET_PARAM_PREFIX_RE.lastIndex = valEnd;
+    }
+  }
+  return last === 0 ? s : out + s.slice(last);
 }
 
 // Stage 22.1a (defence in depth): a CDP debugger WebSocket URL (ws://127.0.0.1:9222/devtools/browser/<id>,
@@ -130,9 +196,12 @@ export function maskSecretParams(text) {
 const DEVTOOLS_WS_RE = /(wss?:\/\/[^\s/"'<>]{1,300}\/devtools\/(?:browser|page)\/)[A-Za-z0-9._-]+/gi;
 
 export function redactTokens(text) {
-  let out = maskKnown(text);
-  for (const re of PATTERNS) out = out.replace(re, MASK);
-  out = out.replace(DEVTOOLS_WS_RE, `$1${MASK}`);
+  let out = maskKnown(String(text ?? ''));
+  out = maskJwtsLinear(out);
+  for (const { hint, re } of KEY_PATTERNS) {
+    if (out.includes(hint)) out = out.replace(re, MASK);
+  }
+  if (out.includes('/devtools/')) out = out.replace(DEVTOOLS_WS_RE, `$1${MASK}`);
   return maskSecretParams(out);
 }
 
@@ -176,7 +245,9 @@ const INLINE_HEADER_RE = new RegExp(
   `\\b(${[...SECRET_HEADERS].sort((a, b) => b.length - a.length).join('|')})(["']?\\s*:\\s*["']?)([^"'\\r\\n]+)`, 'gi');
 
 export function redactInlineHeaders(text) {
-  return String(text).replace(INLINE_HEADER_RE, (m, name, sep, value) => `${name}${sep}${redactHeaderValue(name, value)}`);
+  const s = String(text);
+  if (!s.includes(':') || !/(?:auth|cookie|key|token)/i.test(s)) return s;
+  return s.replace(INLINE_HEADER_RE, (m, name, sep, value) => `${name}${sep}${redactHeaderValue(name, value)}`);
 }
 
 // Raw HTTP messages or any text: "Name: value" lines get header masking, all other lines token

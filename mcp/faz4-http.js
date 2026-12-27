@@ -1,12 +1,16 @@
-// Shared FAZ 4 authorized HTTP engine for browser_replay, browser_authz_diff, and browser_evidence_pack.
+// Shared FAZ 4 / 4.1 authorized HTTP engine for browser_replay, browser_authz_diff, and browser_evidence_pack.
 // Zero runtime npm dependencies (pure Node http/https/net/dns/crypto/fs/path).
 // Security invariants:
 // - Explicit scopeHosts only (ALWAYS ignores freeBrowse; permanently blocks PROTECTED_HOSTS/READ_ONLY_PLATFORM_HOSTS)
-// - DNS/SSRF private/reserved IP blocking before every request & redirect hop (opt-in allowedLocalHosts test map only)
-// - Manual redirects only (max 5 hops), re-validating scope, DNS, STOP, TTL, and rate limit on every hop
+// - Full IANA special-purpose IPv4/IPv6 + IPv6-embedded IPv4 hextet blocking (opt-in allowedLocalHosts test map only)
+// - Manual redirects only (max 5 hops):
+//   * Effective non-GET/HEAD requests NEVER auto-follow redirects (return 3xx with redirectNotFollowed: true)
+//   * Cross-origin GET/HEAD redirects strip ALL credential/session/CSRF/key headers
+//   * Redirect to a destructive URL stops with REDIRECT_DESTRUCTIVE_REQUIRES_CONFIRM
+// - Live getScopeHosts() + activeRequests Set for immediate STOP socket abort (PAUSED)
 // - Per-host rate limit (default 5/10s, hard cap 10/10s); ZERO automatic retries
 // - Body streaming cap (default 256 KiB, aborts stream cleanly with truncated:true)
-// - Secret & PII redaction for headers, URLs, JSON/form bodies, and evidence packs
+// - Linear O(N) secret & PII redaction + truncated JSON secret masking + scrubKnownSecrets
 // - Canonical SHA-256 request hash to detect post-confirm tampering (CONFIRM_REQUEST_MODIFIED)
 import fs from 'node:fs';
 import path from 'node:path';
@@ -33,14 +37,27 @@ export const AUTHZ_DIFF_NOTICE =
 const FORBIDDEN_CALLER_HEADERS = new Set([
   'host', 'cookie', 'authorization', 'proxy-authorization',
 ]);
-const SENSITIVE_HEADER_RE = /^(?:cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token)$/i;
-const SENSITIVE_QUERY_RE = /^(?:token|access_token|id_token|refresh_token|api_key|apikey|key|secret|password|passwd|pwd|auth|session|sid|jwt|code|otp)$/i;
-const SENSITIVE_FIELD_RE = /(?:password|passwd|pwd|secret|token|api[-_]?key|authorization|cookie|set[-_]?cookie|session|sid|jwt|otp|passcode|auth|cvv|cvc|ssn)/i;
-const DESTRUCTIVE_GET_RE = /\b(?:delete|remove|destroy|drop|reset|purge|logout|signout|transfer|checkout|pay|payment|buy|purchase|revoke|cancel|deactivate|disable)\b/i;
+const METHOD_OVERRIDE_HEADERS = new Set([
+  'x-http-method-override', 'x-http-method', 'x-method-override',
+]);
+const PROXY_REWRITE_HEADERS = new Set([
+  'forwarded', 'x-original-url', 'x-rewrite-url',
+]);
+const CRED_HEADER_NAME_RE = /(?:cookie|auth|token|key|secret|session|csrf|xsrf|jwt|bearer)/i;
+const SENSITIVE_HEADER_RE = /^(?:cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-access-token|x-csrf-token|x-xsrf-token|csrf-token|xsrf-token|x-session.*)$/i;
+const SENSITIVE_QUERY_RE = /^(?:token|access_token|id_token|refresh_token|api_key|apikey|key|secret|password|passwd|pwd|auth|session|sid|jwt|code|otp|csrf|csrf_token|xsrf|xsrf_token)$/i;
+const SENSITIVE_FIELD_RE = /(?:password|passwd|pwd|secret|token|api[-_]?key|authorization|cookie|set[-_]?cookie|session|sid|jwt|otp|passcode|auth|csrf|xsrf|cvv|cvc|ssn)/i;
+const VIEWER_FIELD_RE = /(?:^|\.)(?:viewer|currentuser|current_user|me|loggedinuser|logged_in_user|actinguser|acting_user|sessionuser|session_user)$/i;
+const VOLATILE_KEY_RE = /(?:^|\.)(?:servertime|timestamp|ts|nonce|requestid|request_id|reqid|traceid|trace_id|date|generatedat|generated_at|csrf|csrftoken|csrf_token)$/i;
+const DESTRUCTIVE_GET_RE = /\b(?:delete|deleted|remove|removed|destroy|destroyed|drop|dropped|reset|purge|purged|erase|erased|wipe|wiped|logout|signout|transfer|transferred|checkout|pay|payment|buy|purchase|purchased|revoke|revoked|cancel|cancelled|canceled|terminate|terminated|deactivate|deactivated|disable|disabled|unsubscribe|suspend|suspended|ban|banned)\b/i;
 const EMAIL_RE = /(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{1,253}\.[a-zA-Z]{2,24}/g;
 const PHONE_RE = /(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)/g;
 const CARD_RE = /(?<!\d)(?:\d{4}[\s-]?){3}\d{1,7}(?!\d)/g;
 const JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,4096}\.eyJ[A-Za-z0-9_-]{8,16384}\.[A-Za-z0-9_-]{3,4096}/g;
+
+export function isCredentialHeaderName(name) {
+  return CRED_HEADER_NAME_RE.test(String(name || '').trim());
+}
 
 export function isExplicitlyInScope(hostOrUrl, scopeHosts) {
   if (!Array.isArray(scopeHosts) || !scopeHosts.length) return false;
@@ -74,36 +91,96 @@ function inCidr4(ipInt, baseStr, prefix) {
   return ((ipInt & mask) >>> 0) === ((base & mask) >>> 0);
 }
 
+function isSpecialIpv4Int(n) {
+  if (n === null) return true;
+  return (
+    inCidr4(n, '0.0.0.0', 8) ||
+    inCidr4(n, '10.0.0.0', 8) ||
+    inCidr4(n, '100.64.0.0', 10) ||
+    inCidr4(n, '127.0.0.0', 8) ||
+    inCidr4(n, '169.254.0.0', 16) ||
+    inCidr4(n, '172.16.0.0', 12) ||
+    inCidr4(n, '192.0.0.0', 24) ||
+    inCidr4(n, '192.0.2.0', 24) ||
+    inCidr4(n, '192.88.99.0', 24) ||
+    inCidr4(n, '192.168.0.0', 16) ||
+    inCidr4(n, '198.18.0.0', 15) ||
+    inCidr4(n, '198.51.100.0', 24) ||
+    inCidr4(n, '203.0.113.0', 24) ||
+    inCidr4(n, '224.0.0.0', 4) ||
+    inCidr4(n, '240.0.0.0', 4)
+  );
+}
+
+function parseIpv6Hextets(raw) {
+  let s = String(raw || '').trim().toLowerCase();
+  if (!s) return null;
+  const pct = s.indexOf('%');
+  if (pct >= 0) s = s.slice(0, pct);
+  // Expand trailing dotted-quad IPv4 into 2 hextets
+  const lastColon = s.lastIndexOf(':');
+  if (lastColon >= 0 && s.slice(lastColon + 1).includes('.')) {
+    const v4 = ipv4ToInt(s.slice(lastColon + 1));
+    if (v4 === null) return null;
+    const hi = ((v4 >>> 16) & 0xffff).toString(16);
+    const lo = (v4 & 0xffff).toString(16);
+    s = `${s.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (halves.length === 1 && left.length !== 8) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0) return null;
+  const parts = halves.length === 2 ? [...left, ...Array(missing).fill('0'), ...right] : left;
+  if (parts.length !== 8) return null;
+  const hextets = [];
+  for (const p of parts) {
+    if (!/^[0-9a-f]{1,4}$/.test(p)) return null;
+    hextets.push(parseInt(p, 16));
+  }
+  return hextets;
+}
+
 export function isPrivateOrReservedIp(rawIp) {
   const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!ip) return true;
-  if (net.isIPv4(ip)) {
-    const n = ipv4ToInt(ip);
-    if (n === null) return true;
-    return (
-      inCidr4(n, '0.0.0.0', 8) ||
-      inCidr4(n, '10.0.0.0', 8) ||
-      inCidr4(n, '100.64.0.0', 10) ||
-      inCidr4(n, '127.0.0.0', 8) ||
-      inCidr4(n, '169.254.0.0', 16) ||
-      inCidr4(n, '172.16.0.0', 12) ||
-      inCidr4(n, '192.168.0.0', 16) ||
-      inCidr4(n, '224.0.0.0', 4) ||
-      inCidr4(n, '240.0.0.0', 4)
-    );
+  if (net.isIPv4(ip)) return isSpecialIpv4Int(ipv4ToInt(ip));
+  const h = parseIpv6Hextets(ip);
+  if (!h) return true;
+
+  const isZero = (a, b) => { for (let i = a; i < b; i++) if (h[i] !== 0) return false; return true; };
+  const embedded = (idx) => (((h[idx] << 16) | h[idx + 1]) >>> 0);
+
+  // ::/128 and ::1/128
+  if (isZero(0, 7) && (h[7] === 0 || h[7] === 1)) return true;
+  // IPv4-compatible ::/96 (e.g. ::7f00:1)
+  if (isZero(0, 6)) return true;
+  // IPv4-mapped ::ffff:0:0/96
+  if (isZero(0, 5) && h[5] === 0xffff) return true;
+  // IPv4-translated ::ffff:0:0:0/96
+  if (isZero(0, 4) && h[4] === 0xffff && h[5] === 0) return true;
+  // NAT64 64:ff9b::/96 (e.g. 64:ff9b::7f00:1) & local-use 64:ff9b:1::/48
+  if (h[0] === 0x0064 && h[1] === 0xff9b && isZero(2, 6)) return true;
+  if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) return true;
+  // Discard-only 100::/64
+  if (h[0] === 0x0100 && isZero(1, 4)) return true;
+  // IETF protocol assignments 2001::/23
+  if (h[0] === 0x2001 && h[1] <= 0x01ff) return true;
+  // Documentation 2001:db8::/32
+  if (h[0] === 0x2001 && h[1] === 0x0db8) return true;
+  // 6to4 2002::/16 (always block special/private embedded IPv4, conservatively block entire 2002::/16)
+  if (h[0] === 0x2002) {
+    if (isSpecialIpv4Int(embedded(1)) || true) return true;
   }
-  if (net.isIPv6(ip)) {
-    if (ip === '::' || ip === '::1') return true;
-    if (/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.test(ip)) {
-      return isPrivateOrReservedIp(ip.slice('::ffff:'.length));
-    }
-    if (ip.startsWith('::ffff:')) return true;
-    if (/^fe[89ab][0-9a-f]?:/i.test(ip)) return true;
-    if (/^f[cd][0-9a-f]{0,2}:/i.test(ip)) return true;
-    if (/^0{0,4}:0{0,4}:0{0,4}:0{0,4}:0{0,4}:0{0,4}:0{0,4}:0{0,3}[01]$/.test(ip)) return true;
-    return false;
-  }
-  return true;
+  // ULA fc00::/7
+  if ((h[0] & 0xfe00) === 0xfc00) return true;
+  // Link-local fe80::/10
+  if ((h[0] & 0xffc0) === 0xfe80) return true;
+  // Multicast ff00::/8
+  if ((h[0] & 0xff00) === 0xff00) return true;
+  return false;
 }
 
 export async function resolveAndValidateHost(hostname, { allowedLocalHosts = {}, dnsLookup = dns.promises.lookup } = {}) {
@@ -132,14 +209,75 @@ export async function resolveAndValidateHost(hostname, { allowedLocalHosts = {},
   return { ok: true, host: hostLow, connectAddress: list[0].address, family: list[0].family || net.isIP(list[0].address) || 4, isLocalOverride: false };
 }
 
-export function isDestructiveGetUrl(rawUrl) {
-  try {
-    const u = new URL(String(rawUrl || ''));
-    const norm = `${u.pathname} ${u.search}`.replace(/[-_/&=?]+/g, ' ');
-    return DESTRUCTIVE_GET_RE.test(norm);
-  } catch {
-    return DESTRUCTIVE_GET_RE.test(String(rawUrl || '').replace(/[-_/&=?]+/g, ' '));
+function decodeRepeatedly(raw, rounds = 3) {
+  let s = String(raw || '');
+  for (let i = 0; i < rounds; i++) {
+    let next = s;
+    try { next = decodeURIComponent(s); } catch { break; }
+    if (next === s) break;
+    s = next;
   }
+  return s;
+}
+
+export function isDestructiveGetUrl(rawUrl) {
+  let target = String(rawUrl || '');
+  try {
+    const u = new URL(target);
+    target = `${u.pathname} ${u.search}`;
+  } catch { /* inspect raw string */ }
+  const decoded = decodeRepeatedly(target, 3);
+  const splitCamel = decoded.replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+  const norm = splitCamel.replace(/[-_/&=?+.]+/g, ' ');
+  return DESTRUCTIVE_GET_RE.test(norm);
+}
+
+export function effectiveHttpMethod({ method = 'GET', headers = {}, url = '', body = '' } = {}) {
+  const base = String(method || 'GET').trim().toUpperCase() || 'GET';
+  if (headers && typeof headers === 'object') {
+    for (const [k, v] of Object.entries(headers)) {
+      if (METHOD_OVERRIDE_HEADERS.has(String(k || '').trim().toLowerCase())) {
+        const ov = String(v || '').trim().toUpperCase();
+        if (/^[A-Z]{3,10}$/.test(ov)) return ov;
+      }
+    }
+  }
+  if (url) {
+    try {
+      const u = new URL(String(url));
+      const m = u.searchParams.get('_method');
+      if (m && /^[A-Za-z]{3,10}$/.test(m.trim())) return m.trim().toUpperCase();
+    } catch { /* ignore */ }
+  }
+  if (body !== null && body !== undefined && body !== '') {
+    const str = typeof body === 'string' ? body.trim() : '';
+    if (str.startsWith('{') && str.endsWith('}')) {
+      try {
+        const j = JSON.parse(str);
+        if (j && typeof j._method === 'string' && /^[A-Za-z]{3,10}$/.test(j._method.trim())) {
+          return j._method.trim().toUpperCase();
+        }
+      } catch { /* ignore */ }
+    } else if (str.includes('_method=')) {
+      try {
+        const sp = new URLSearchParams(str);
+        const m = sp.get('_method');
+        if (m && /^[A-Za-z]{3,10}$/.test(m.trim())) return m.trim().toUpperCase();
+      } catch { /* ignore */ }
+    }
+  }
+  return base;
+}
+
+export function detectProxyHeaders(headers) {
+  const found = [];
+  if (!headers || typeof headers !== 'object') return found;
+  for (const k of Object.keys(headers)) {
+    const name = String(k || '').trim();
+    const low = name.toLowerCase();
+    if (low.startsWith('x-forwarded-') || PROXY_REWRITE_HEADERS.has(low)) found.push(name);
+  }
+  return found;
 }
 
 export function validateCallerHeaders(headers, urlHost) {
@@ -191,10 +329,94 @@ export function redactHeaders(headers) {
   if (!headers || typeof headers !== 'object') return out;
   for (const [k, v] of Object.entries(headers)) {
     const val = Array.isArray(v) ? v.join('; ') : String(v ?? '');
-    if (SENSITIVE_HEADER_RE.test(k)) out[k] = '[REDACTED]';
+    if (SENSITIVE_HEADER_RE.test(k) || isCredentialHeaderName(k)) out[k] = '[REDACTED]';
     else out[k] = redactPiiAndSecrets(val);
   }
   return out;
+}
+
+export function buildRequestPreview({
+  method = 'GET',
+  effectiveMethod = 'GET',
+  url = '',
+  headers = {},
+  body = '',
+  sessionSlot = 'A',
+  reason = 'mutating-request',
+  destructiveGet = false,
+  methodOverride = false,
+  proxyHeaders = [],
+} = {}) {
+  const headerRows = Object.entries(headers && typeof headers === 'object' ? headers : {}).map(([k, v]) => {
+    const raw = Array.isArray(v) ? v.join('; ') : String(v ?? '');
+    const sensitive = SENSITIVE_HEADER_RE.test(k) || isCredentialHeaderName(k);
+    return {
+      name: String(k),
+      value: sensitive ? '[REDACTED]' : redactPiiAndSecrets(raw),
+      redacted: sensitive,
+      originalLength: raw.length,
+    };
+  });
+  const rawBody = body === null || body === undefined ? '' : String(body);
+  const redBody = redactBody(rawBody);
+  return {
+    method: String(method || 'GET').toUpperCase(),
+    effectiveMethod: String(effectiveMethod || method || 'GET').toUpperCase(),
+    url: redactUrlSecrets(url),
+    sessionSlot: String(sessionSlot || 'A'),
+    reason: String(reason || 'mutating-request'),
+    destructiveGet: Boolean(destructiveGet),
+    methodOverride: Boolean(methodOverride),
+    proxyHeaders: Array.isArray(proxyHeaders) ? proxyHeaders.slice() : [],
+    headers: headerRows,
+    body: redBody,
+    bodyLength: rawBody.length,
+    bodyTruncated: false,
+  };
+}
+
+// Linear O(N) masker for truncated/unparseable JSON containing "<sensitiveKey>":"<value>" (incl. EOF-cut values).
+function maskTruncatedJsonSecrets(input) {
+  const s = String(input ?? '');
+  if (!s.includes('"') || !s.includes(':')) return s;
+  let out = '';
+  let last = 0;
+  let i = 0;
+  while (i < s.length) {
+    const q1 = s.indexOf('"', i);
+    if (q1 < 0) break;
+    let q2 = q1 + 1;
+    while (q2 < s.length) {
+      const ch = s.charCodeAt(q2);
+      if (ch === 92) { q2 += 2; continue; } // escape
+      if (ch === 34) break;
+      q2++;
+    }
+    if (q2 >= s.length) break;
+    const key = s.slice(q1 + 1, q2);
+    let p = q2 + 1;
+    while (p < s.length && s.charCodeAt(p) <= 32) p++;
+    if (p < s.length && s.charCodeAt(p) === 58 && SENSITIVE_FIELD_RE.test(key)) {
+      p++;
+      while (p < s.length && s.charCodeAt(p) <= 32) p++;
+      if (p < s.length && s.charCodeAt(p) === 34) {
+        const valStart = p + 1;
+        let valEnd = valStart;
+        while (valEnd < s.length) {
+          const ch = s.charCodeAt(valEnd);
+          if (ch === 92) { valEnd += 2; continue; }
+          if (ch === 34) break;
+          valEnd++;
+        }
+        out += s.slice(last, valStart) + '[REDACTED]';
+        last = Math.min(valEnd, s.length);
+        i = Math.min(valEnd + 1, s.length);
+        continue;
+      }
+    }
+    i = q2 + 1;
+  }
+  return last === 0 ? s : out + s.slice(last);
 }
 
 function redactJsonValue(val, depth = 0) {
@@ -204,9 +426,9 @@ function redactJsonValue(val, depth = 0) {
     if (depth < 4 && ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']')))) {
       try {
         return JSON.stringify(redactJsonValue(JSON.parse(trimmed), depth + 1));
-      } catch { /* fall through to text redaction */ }
+      } catch { /* fall through */ }
     }
-    return redactPiiAndSecrets(val);
+    return redactPiiAndSecrets(maskTruncatedJsonSecrets(val));
   }
   if (Array.isArray(val)) return val.map((item) => redactJsonValue(item, depth + 1));
   if (typeof val === 'object') {
@@ -227,9 +449,8 @@ export function redactBody(body) {
   if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
     try {
       return JSON.stringify(redactJsonValue(JSON.parse(trimmed)));
-    } catch { /* fall through */ }
+    } catch { /* fall through to truncated/linear scan */ }
   }
-  // Form-urlencoded key=value scrubbing (linear pre-check avoids regex backtracking)
   if (trimmed.includes('=') && !/[\s{}]/.test(trimmed)) {
     try {
       const sp = new URLSearchParams(trimmed);
@@ -239,7 +460,61 @@ export function redactBody(body) {
       return redactPiiAndSecrets(sp.toString());
     } catch { /* fall through */ }
   }
-  return redactPiiAndSecrets(str);
+  return redactPiiAndSecrets(maskTruncatedJsonSecrets(str));
+}
+
+export function collectCredentialValues(creds = {}) {
+  const vals = new Set();
+  const addVal = (v) => {
+    const s = String(v || '').trim();
+    if (s.length < 4) return;
+    vals.add(s);
+    // Extract cookie values & bearer tokens
+    if (s.includes('=')) {
+      for (const part of s.split(';')) {
+        const eq = part.indexOf('=');
+        if (eq > 0) {
+          const cv = part.slice(eq + 1).trim();
+          if (cv.length >= 4) vals.add(cv);
+        }
+      }
+    }
+    const m = /^(?:Bearer|Basic)\s+(\S+)$/i.exec(s);
+    if (m && m[1].length >= 4) vals.add(m[1]);
+  };
+  for (const slot of ['A', 'B']) {
+    const c = creds && creds[slot];
+    if (!c || typeof c !== 'object') continue;
+    addVal(c.cookieHeader);
+    addVal(c.authorization);
+    if (c.extraHeaders && typeof c.extraHeaders === 'object') {
+      for (const v of Object.values(c.extraHeaders)) addVal(v);
+    }
+  }
+  return [...vals];
+}
+
+export function scrubKnownSecrets(input, secretValues = []) {
+  let s = String(input ?? '');
+  if (!s || !Array.isArray(secretValues) || !secretValues.length) return s;
+  const variants = new Set();
+  for (const raw of secretValues) {
+    const v = String(raw || '');
+    if (v.length < 4) continue;
+    variants.add(v);
+    try { variants.add(encodeURIComponent(v)); } catch { /* ignore */ }
+    const esc = JSON.stringify(v).slice(1, -1);
+    if (esc && esc !== v) variants.add(esc);
+    if (v.length >= 6) {
+      const b64 = Buffer.from(v, 'utf8').toString('base64');
+      if (b64.length >= 6) variants.add(b64);
+    }
+  }
+  const sorted = [...variants].filter((v) => v.length >= 4).sort((a, b) => b.length - a.length);
+  for (const tok of sorted) {
+    if (s.includes(tok)) s = s.split(tok).join('[REDACTED]');
+  }
+  return s;
 }
 
 export function canonicalRequestHash({ method = 'GET', url = '', headers = {}, body = '' } = {}) {
@@ -276,8 +551,9 @@ export function createPerHostRateLimiter({ maxPer10s = DEFAULT_RATE_LIMIT_PER_10
   };
 }
 
-function singleHttpRequest({ method, urlObj, connectAddress, family, headers, body, maxBodyBytes, timeoutMs }) {
+function singleHttpRequest({ method, urlObj, connectAddress, family, headers, body, maxBodyBytes, timeoutMs, activeRequests, isPaused }) {
   return new Promise((resolve) => {
+    if (isPaused && isPaused()) { resolve({ ok: false, code: 'PAUSED', error: 'Paused (STOP is active)' }); return; }
     const isHttps = urlObj.protocol === 'https:';
     const lib = isHttps ? https : http;
     const bodyBuf = body === null || body === undefined || body === ''
@@ -288,7 +564,11 @@ function singleHttpRequest({ method, urlObj, connectAddress, family, headers, bo
       reqHeaders['Content-Length'] = String(bodyBuf.length);
     }
     let settled = false;
-    const done = (val) => { if (!settled) { settled = true; resolve(val); } };
+    let reqRef = null;
+    const done = (val) => {
+      if (activeRequests && reqRef) activeRequests.delete(reqRef);
+      if (!settled) { settled = true; resolve(val); }
+    };
     const req = lib.request({
       protocol: urlObj.protocol,
       hostname: connectAddress,
@@ -306,6 +586,11 @@ function singleHttpRequest({ method, urlObj, connectAddress, family, headers, bo
       let keptBytes = 0;
       let truncated = false;
       res.on('data', (chunk) => {
+        if (isPaused && isPaused()) {
+          res.destroy();
+          done({ ok: false, code: 'PAUSED', error: 'Paused (STOP is active)' });
+          return;
+        }
         receivedBytes += chunk.length;
         if (keptBytes < maxBodyBytes) {
           const slice = chunk.length > (maxBodyBytes - keptBytes)
@@ -340,6 +625,7 @@ function singleHttpRequest({ method, urlObj, connectAddress, family, headers, bo
         });
       });
       res.on('error', (err) => {
+        if (isPaused && isPaused()) { done({ ok: false, code: 'PAUSED', error: 'Paused (STOP is active)' }); return; }
         if (truncated) {
           done({
             ok: true,
@@ -355,17 +641,32 @@ function singleHttpRequest({ method, urlObj, connectAddress, family, headers, bo
         }
       });
     });
+    reqRef = req;
+    if (activeRequests) activeRequests.add(req);
     req.on('timeout', () => {
       req.destroy();
       done({ ok: false, code: 'REQUEST_TIMEOUT', error: `request timed out after ${timeoutMs}ms` });
     });
     req.on('error', (err) => {
+      if ((isPaused && isPaused()) || (err && err.message === 'PAUSED')) {
+        done({ ok: false, code: 'PAUSED', error: 'Paused (STOP is active)' });
+        return;
+      }
       const code = err && err.code ? String(err.code) : '';
       done({ ok: false, code: 'NETWORK_ERROR', causeCode: code || undefined, error: redactText(String((err && err.message) || err)).slice(0, 180) });
     });
     if (bodyBuf) req.write(bodyBuf);
     req.end();
   });
+}
+
+function stripCredentialHeaders(hdrs) {
+  const out = {};
+  for (const [k, v] of Object.entries(hdrs || {})) {
+    if (isCredentialHeaderName(k)) continue;
+    out[k] = v;
+  }
+  return out;
 }
 
 export async function sendScopedRequest({
@@ -375,6 +676,7 @@ export async function sendScopedRequest({
   body = '',
   authHeaders = null,
   scopeHosts = [],
+  getScopeHosts = null,
   allowedLocalHosts = {},
   rateLimiter = null,
   maxBodyBytes = MAX_RESPONSE_BYTES,
@@ -384,13 +686,16 @@ export async function sendScopedRequest({
   deadlineMs = Infinity,
   dnsLookup = dns.promises.lookup,
   timeoutMs = 15_000,
+  activeRequests = null,
 } = {}) {
   const cap = Math.max(256, Math.min(MAX_RESPONSE_BYTES, Number(maxBodyBytes) || MAX_RESPONSE_BYTES));
   const hopCap = Math.max(0, Math.min(MAX_REDIRECTS, Number(maxRedirects) || MAX_REDIRECTS));
+  const readScope = () => (typeof getScopeHosts === 'function' ? getScopeHosts() : scopeHosts);
   const redirectChain = [];
   let curMethod = String(method || 'GET').trim().toUpperCase();
   let curUrlStr = String(url || '').trim();
   let curBody = body;
+  let curHeaders = { ...(headers && typeof headers === 'object' ? headers : {}) };
   let curAuth = authHeaders && typeof authHeaders === 'object' ? { ...authHeaders } : {};
   let initialOrigin = null;
 
@@ -405,7 +710,7 @@ export async function sendScopedRequest({
     if (urlObj.protocol !== 'http:' && urlObj.protocol !== 'https:') {
       return { ok: false, code: hop > 0 ? 'REDIRECT_OUT_OF_SCOPE' : 'INVALID_URL', error: 'only http(s) URLs are allowed', redirectChain };
     }
-    if (!isExplicitlyInScope(urlObj.hostname, scopeHosts)) {
+    if (!isExplicitlyInScope(urlObj.hostname, readScope())) {
       return {
         ok: false,
         code: hop > 0 ? 'REDIRECT_OUT_OF_SCOPE' : 'SCOPE_DENIED',
@@ -417,17 +722,34 @@ export async function sendScopedRequest({
     if (!dnsRes.ok) {
       return { ...dnsRes, redirectChain };
     }
+    if (isPaused()) return { ok: false, code: 'PAUSED', error: 'Paused (STOP is active)', redirectChain };
+    if (!isExplicitlyInScope(urlObj.hostname, readScope())) {
+      return {
+        ok: false,
+        code: hop > 0 ? 'REDIRECT_OUT_OF_SCOPE' : 'SCOPE_DENIED',
+        error: `host ${urlObj.hostname} is not explicitly in scopeHosts`,
+        redirectChain,
+      };
+    }
     if (rateLimiter) {
       const rl = rateLimiter.allow(urlObj.hostname);
       if (!rl.ok) return { ...rl, redirectChain };
     }
 
     if (initialOrigin === null) initialOrigin = urlObj.origin;
-    else if (urlObj.origin !== initialOrigin) curAuth = {};
+    else if (urlObj.origin !== initialOrigin) {
+      curAuth = {};
+      curHeaders = stripCredentialHeaders(curHeaders);
+    }
 
-    const reqHeaders = { ...headers };
+    const reqHeaders = { ...curHeaders };
     if (curAuth.cookieHeader) reqHeaders.Cookie = curAuth.cookieHeader;
     if (curAuth.authorization) reqHeaders.Authorization = curAuth.authorization;
+    if (curAuth.extraHeaders && typeof curAuth.extraHeaders === 'object') {
+      for (const [k, v] of Object.entries(curAuth.extraHeaders)) {
+        if (v !== undefined && v !== null && String(v) !== '') reqHeaders[k] = String(v);
+      }
+    }
 
     const remMs = Number.isFinite(deadlineMs) ? Math.max(50, Math.min(timeoutMs, deadlineMs - Date.now())) : timeoutMs;
     const res = await singleHttpRequest({
@@ -439,19 +761,32 @@ export async function sendScopedRequest({
       body: curBody,
       maxBodyBytes: cap,
       timeoutMs: remMs,
+      activeRequests,
+      isPaused,
     });
     if (!res.ok) return { ...res, redirectChain };
 
     const loc = res.headers && (res.headers.location || res.headers.Location);
     const isRedirect = [301, 302, 303, 307, 308].includes(res.status) && typeof loc === 'string' && loc.trim();
     if (!isRedirect || !followRedirects) {
+      return { ...res, url: urlObj.toString(), method: curMethod, redirectChain };
+    }
+
+    // Effective non-GET/HEAD requests NEVER auto-follow redirects (Approved === Sent).
+    const effMethod = effectiveHttpMethod({ method: curMethod, headers: curHeaders, url: urlObj.toString(), body: curBody });
+    if (effMethod !== 'GET' && effMethod !== 'HEAD') {
+      let nextLoc = loc.trim();
+      try { nextLoc = new URL(nextLoc, urlObj).toString(); } catch { /* keep raw */ }
       return {
         ...res,
         url: urlObj.toString(),
         method: curMethod,
+        redirectNotFollowed: true,
+        location: redactUrlSecrets(nextLoc),
         redirectChain,
       };
     }
+
     if (hop >= hopCap) {
       return { ok: false, code: 'TOO_MANY_REDIRECTS', error: `exceeded max ${hopCap} redirect hops`, redirectChain };
     }
@@ -459,12 +794,18 @@ export async function sendScopedRequest({
     try { nextUrl = new URL(loc.trim(), urlObj).toString(); } catch {
       return { ok: false, code: 'REDIRECT_OUT_OF_SCOPE', error: 'invalid redirect Location header', redirectChain };
     }
+    if (isDestructiveGetUrl(nextUrl)) {
+      redirectChain.push({ from: redactUrlSecrets(urlObj.toString()), status: res.status, to: redactUrlSecrets(nextUrl) });
+      return {
+        ok: false,
+        code: 'REDIRECT_DESTRUCTIVE_REQUIRES_CONFIRM',
+        location: redactUrlSecrets(nextUrl),
+        error: `redirect target ${redactUrlSecrets(nextUrl)} appears destructive and requires fresh confirmation`,
+        redirectChain,
+      };
+    }
     redirectChain.push({ from: redactUrlSecrets(urlObj.toString()), status: res.status, to: redactUrlSecrets(nextUrl) });
     curUrlStr = nextUrl;
-    if (res.status === 303 || ((res.status === 301 || res.status === 302) && curMethod === 'POST')) {
-      curMethod = 'GET';
-      curBody = '';
-    }
   }
   return { ok: false, code: 'TOO_MANY_REDIRECTS', error: `exceeded max ${hopCap} redirect hops`, redirectChain };
 }
@@ -487,22 +828,32 @@ function flattenJson(obj, prefix = '', out = {}) {
   return out;
 }
 
-function summarizeSessionResp(res, fields = [], ignoreKeys = new Set()) {
+function summarizeSessionResp(res, fields = [], ignoreKeys = new Set(), knownSecrets = []) {
   const rawBody = typeof res.body === 'string' ? res.body : '';
-  let parsed = null;
   let jsonKeys = [];
   let flat = null;
-  try {
-    parsed = JSON.parse(rawBody);
-    if (parsed && typeof parsed === 'object') {
-      flat = flattenJson(parsed);
-      jsonKeys = Object.keys(flat).sort();
-    }
-  } catch { /* non-JSON body */ }
+  if (!res.truncated) {
+    try {
+      const parsed = JSON.parse(rawBody);
+      if (parsed && typeof parsed === 'object') {
+        flat = flattenJson(parsed);
+        jsonKeys = Object.keys(flat).sort();
+      }
+    } catch { /* non-JSON body */ }
+  }
   const selectedFields = {};
   if (flat && Array.isArray(fields) && fields.length) {
     for (const f of fields) {
-      if (Object.hasOwn(flat, f)) selectedFields[f] = redactJsonValue(flat[f]);
+      if (Object.hasOwn(flat, f)) {
+        const lastSeg = f.split('.').pop() || f;
+        if (SENSITIVE_FIELD_RE.test(lastSeg) || SENSITIVE_FIELD_RE.test(f)) {
+          selectedFields[f] = '[REDACTED]';
+        } else {
+          selectedFields[f] = typeof flat[f] === 'string'
+            ? scrubKnownSecrets(redactPiiAndSecrets(flat[f]), knownSecrets)
+            : redactJsonValue(flat[f]);
+        }
+      }
     }
   }
   let normalized = rawBody;
@@ -530,26 +881,139 @@ function stripFlat(summary) {
   return out;
 }
 
+function hasAnyCreds(c) {
+  if (!c || typeof c !== 'object') return false;
+  if (c.cookieHeader && String(c.cookieHeader).trim()) return true;
+  if (c.authorization && String(c.authorization).trim()) return true;
+  if (c.extraHeaders && typeof c.extraHeaders === 'object') {
+    for (const v of Object.values(c.extraHeaders)) {
+      if (v !== undefined && v !== null && String(v).trim()) return true;
+    }
+  }
+  return false;
+}
+
+function credsFingerprint(c) {
+  if (!c || typeof c !== 'object') return '';
+  const extra = Object.entries(c.extraHeaders && typeof c.extraHeaders === 'object' ? c.extraHeaders : {})
+    .map(([k, v]) => [k.toLowerCase(), String(v ?? '').trim()])
+    .filter(([, v]) => Boolean(v))
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  return crypto.createHash('sha256').update(JSON.stringify({
+    cookie: String(c.cookieHeader || '').trim(),
+    auth: String(c.authorization || '').trim(),
+    extra,
+  })).digest('hex');
+}
+
+export function extractRequiredCustomCreds(headers = {}) {
+  const required = [];
+  for (const k of Object.keys(headers || {})) {
+    const low = k.toLowerCase();
+    if (low === 'cookie' || low === 'authorization' || low === 'host') continue;
+    if (isCredentialHeaderName(k)) required.push(low);
+  }
+  return required;
+}
+
+export function missingRequiredHeaders(credsSlot, requiredHeaderLows = []) {
+  if (!requiredHeaderLows.length) return [];
+  const avail = new Set();
+  if (credsSlot && credsSlot.extraHeaders && typeof credsSlot.extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(credsSlot.extraHeaders)) {
+      if (v !== undefined && v !== null && String(v).trim()) avail.add(k.toLowerCase());
+    }
+  }
+  return requiredHeaderLows.filter((h) => !avail.has(h));
+}
+
+function stripAuthFromTemplate({ headers = {}, url = '', body = '' }) {
+  const cleanHeaders = stripCredentialHeaders(headers);
+  let cleanUrl = url;
+  try {
+    const u = new URL(String(url));
+    for (const [k] of [...u.searchParams.entries()]) {
+      if (SENSITIVE_QUERY_RE.test(k)) u.searchParams.delete(k);
+    }
+    cleanUrl = u.toString();
+  } catch { /* keep */ }
+  let cleanBody = body;
+  if (typeof body === 'string' && body.trim()) {
+    const t = body.trim();
+    if (t.startsWith('{') && t.endsWith('}')) {
+      try {
+        const j = JSON.parse(t);
+        if (j && typeof j === 'object' && !Array.isArray(j)) {
+          for (const k of Object.keys(j)) {
+            if (SENSITIVE_FIELD_RE.test(k)) delete j[k];
+          }
+          cleanBody = JSON.stringify(j);
+        }
+      } catch { /* keep */ }
+    }
+  }
+  return { cleanHeaders, cleanUrl, cleanBody };
+}
+
 export async function runAuthzDiff({
   request,
   creds = {},
   fields = [],
   scopeHosts = [],
+  getScopeHosts = null,
   allowedLocalHosts = {},
   rateLimiter = null,
   maxBodyBytes = MAX_RESPONSE_BYTES,
   isPaused = () => false,
   deadlineMs = Infinity,
   dnsLookup = dns.promises.lookup,
+  activeRequests = null,
   sendFn = sendScopedRequest,
 } = {}) {
+  const requiredCustom = extractRequiredCustomCreds(request.headers || {});
+  const { cleanHeaders, cleanUrl, cleanBody } = stripAuthFromTemplate({
+    headers: request.headers || {},
+    url: request.url,
+    body: request.body || '',
+  });
+  const knownSecrets = collectCredentialValues(creds);
+
+  const baseResp = {
+    ok: true,
+    isCandidate: false,
+    label: 'not-candidate',
+    notice: AUTHZ_DIFF_NOTICE,
+    request: {
+      method: String(request.method || 'GET').toUpperCase(),
+      url: scrubKnownSecrets(redactUrlSecrets(request.url), knownSecrets),
+    },
+    dynamicFieldsIgnored: [],
+    matchedFields: [],
+  };
+
+  if (!hasAnyCreds(creds.B)) {
+    return { ...baseResp, classification: 'session-missing', sessions: {} };
+  }
+  if (missingRequiredHeaders(creds.B, requiredCustom).length > 0) {
+    return {
+      ...baseResp,
+      classification: 'credentials-incomplete',
+      missingHeaders: missingRequiredHeaders(creds.B, requiredCustom),
+      sessions: {},
+    };
+  }
+  if (hasAnyCreds(creds.A) && credsFingerprint(creds.A) === credsFingerprint(creds.B)) {
+    return { ...baseResp, classification: 'same-session', sessions: {} };
+  }
+
   const runOne = (authHeaders) => sendFn({
     method: request.method || 'GET',
-    url: request.url,
-    headers: request.headers || {},
-    body: request.body || '',
+    url: cleanUrl,
+    headers: cleanHeaders,
+    body: cleanBody,
     authHeaders,
     scopeHosts,
+    getScopeHosts,
     allowedLocalHosts,
     rateLimiter,
     maxBodyBytes,
@@ -557,62 +1021,82 @@ export async function runAuthzDiff({
     isPaused,
     deadlineMs,
     dnsLookup,
+    activeRequests,
   });
 
   const rA1 = await runOne(creds.A || {});
-  if (!rA1.ok) return { ok: false, code: rA1.code || 'DIFF_FAILED', error: rA1.error, session: 'A' };
+  if (!rA1.ok) return { ok: false, code: rA1.code || 'DIFF_FAILED', error: scrubKnownSecrets(rA1.error, knownSecrets), session: 'A' };
   const rA2 = await runOne(creds.A || {});
-  if (!rA2.ok) return { ok: false, code: rA2.code || 'DIFF_FAILED', error: rA2.error, session: 'A_control' };
+  if (!rA2.ok) return { ok: false, code: rA2.code || 'DIFF_FAILED', error: scrubKnownSecrets(rA2.error, knownSecrets), session: 'A_control' };
   const rB = await runOne(creds.B || {});
-  if (!rB.ok) return { ok: false, code: rB.code || 'DIFF_FAILED', error: rB.error, session: 'B' };
+  if (!rB.ok) return { ok: false, code: rB.code || 'DIFF_FAILED', error: scrubKnownSecrets(rB.error, knownSecrets), session: 'B' };
   const rAnon = await runOne({});
-  if (!rAnon.ok) return { ok: false, code: rAnon.code || 'DIFF_FAILED', error: rAnon.error, session: 'Anon' };
+  if (!rAnon.ok) return { ok: false, code: rAnon.code || 'DIFF_FAILED', error: scrubKnownSecrets(rAnon.error, knownSecrets), session: 'Anon' };
 
-  const sA1raw = summarizeSessionResp(rA1, fields);
-  const sA2raw = summarizeSessionResp(rA2, fields);
+  const anyTruncated = Boolean(rA1.truncated || rA2.truncated || rB.truncated || rAnon.truncated);
+  const sA1raw = summarizeSessionResp(rA1, fields, new Set(), knownSecrets);
+  const sA2raw = summarizeSessionResp(rA2, fields, new Set(), knownSecrets);
   const dynamicKeys = new Set();
-  const VOLATILE_KEY_RE = /(?:^|\.)(?:servertime|timestamp|ts|nonce|requestid|request_id|reqid|traceid|trace_id|date|generatedat|generated_at|csrf|csrftoken|csrf_token)$/i;
   if (sA1raw._flat && sA2raw._flat) {
     const allKeys = new Set([...Object.keys(sA1raw._flat), ...Object.keys(sA2raw._flat)]);
     for (const k of allKeys) {
       if (JSON.stringify(sA1raw._flat[k]) !== JSON.stringify(sA2raw._flat[k])) dynamicKeys.add(k);
-      else if (VOLATILE_KEY_RE.test(k)) dynamicKeys.add(k);
+      else if (VOLATILE_KEY_RE.test(k) || VIEWER_FIELD_RE.test(k)) dynamicKeys.add(k);
     }
   }
-  const sA = stripFlat(summarizeSessionResp(rA1, fields, dynamicKeys));
-  const sA2 = stripFlat(summarizeSessionResp(rA2, fields, dynamicKeys));
-  const sB = stripFlat(summarizeSessionResp(rB, fields, dynamicKeys));
-  const sAnon = stripFlat(summarizeSessionResp(rAnon, fields, dynamicKeys));
+  const sAraw = summarizeSessionResp(rA1, fields, dynamicKeys, knownSecrets);
+  const sA2 = stripFlat(summarizeSessionResp(rA2, fields, dynamicKeys, knownSecrets));
+  const sBraw = summarizeSessionResp(rB, fields, dynamicKeys, knownSecrets);
+  const sAnonRaw = summarizeSessionResp(rAnon, fields, dynamicKeys, knownSecrets);
+  const sA = stripFlat(sAraw);
+  const sB = stripFlat(sBraw);
+  const sAnon = stripFlat(sAnonRaw);
 
   const aOk = sA.status >= 200 && sA.status < 300;
+  const a2Ok = sA2.status >= 200 && sA2.status < 300;
   const bOk = sB.status >= 200 && sB.status < 300;
   const anonOk = sAnon.status >= 200 && sAnon.status < 300;
+  const aStable = aOk && a2Ok && sA.contentHash === sA2.contentHash;
+
+  // Field-level comparison (respect caller `fields` if specified)
+  const matchedFields = [];
+  if (sAraw._flat && sBraw._flat) {
+    const candidateKeys = Array.isArray(fields) && fields.length
+      ? fields.filter((f) => Object.hasOwn(sAraw._flat, f))
+      : Object.keys(sAraw._flat).filter((k) => !dynamicKeys.has(k));
+    for (const k of candidateKeys) {
+      if (Object.hasOwn(sBraw._flat, k) && JSON.stringify(sAraw._flat[k]) === JSON.stringify(sBraw._flat[k])) {
+        matchedFields.push(k);
+      }
+    }
+  }
 
   let classification = 'inconclusive';
   let isCandidate = false;
-  if (!aOk) {
+  if (anyTruncated || !aStable) {
     classification = 'inconclusive';
-  } else if (sB.status === 401 || sB.status === 403 || !bOk) {
+  } else if (sB.status === 401 || sB.status === 403) {
     classification = 'protected';
+  } else if (!bOk) {
+    // 500, 404, 429, 3xx -> inconclusive (NEVER falsely 'protected')
+    classification = 'inconclusive';
   } else if (anonOk && sAnon.contentHash === sA.contentHash) {
     classification = 'public-content';
-  } else if (bOk && sB.contentHash === sA.contentHash && (!anonOk || sAnon.contentHash !== sA.contentHash)) {
+  } else if (bOk && (
+    (Array.isArray(fields) && fields.length ? matchedFields.length > 0 : sB.contentHash === sA.contentHash)
+  ) && (!anonOk || sAnon.contentHash !== sA.contentHash)) {
     classification = 'idor-candidate';
     isCandidate = true;
   }
 
   return {
-    ok: true,
+    ...baseResp,
     isCandidate,
     label: isCandidate ? 'candidate' : 'not-candidate',
     classification,
-    notice: AUTHZ_DIFF_NOTICE,
-    request: {
-      method: String(request.method || 'GET').toUpperCase(),
-      url: redactUrlSecrets(request.url),
-    },
     sessions: { A: sA, A_control: sA2, B: sB, Anon: sAnon },
     dynamicFieldsIgnored: [...dynamicKeys].sort(),
+    matchedFields,
   };
 }
 
@@ -623,6 +1107,7 @@ export function writeEvidencePack({
   steps = [],
   notes = '',
   screenshotBase64 = '',
+  knownSecrets = [],
   assertPathFn = null,
 } = {}) {
   const safeName = String(packName || `pack-${Date.now()}`).trim();
@@ -640,15 +1125,16 @@ export function writeEvidencePack({
   }
   fs.mkdirSync(packDir, { recursive: true });
 
+  const cleanStr = (v) => scrubKnownSecrets(v, knownSecrets);
   const redactedEntries = (Array.isArray(entries) ? entries : []).map((e) => ({
     id: e.id ? String(e.id) : undefined,
     method: e.method ? String(e.method).toUpperCase() : undefined,
-    url: redactUrlSecrets(e.url || ''),
+    url: cleanStr(redactUrlSecrets(e.url || '')),
     status: e.status !== undefined ? Number(e.status) : undefined,
-    reqHeaders: redactHeaders(e.reqHeaders || e.headers || {}),
-    respHeaders: redactHeaders(e.respHeaders || {}),
-    reqBody: redactBody(e.reqBody || e.body || ''),
-    respBody: redactBody(e.respBody || ''),
+    reqHeaders: Object.fromEntries(Object.entries(redactHeaders(e.reqHeaders || e.headers || {})).map(([k, v]) => [k, cleanStr(v)])),
+    respHeaders: Object.fromEntries(Object.entries(redactHeaders(e.respHeaders || {})).map(([k, v]) => [k, cleanStr(v)])),
+    reqBody: cleanStr(redactBody(e.reqBody || e.body || '')),
+    respBody: cleanStr(redactBody(e.respBody || '')),
     resourceType: e.resourceType || undefined,
     durationMs: e.durationMs !== undefined ? Number(e.durationMs) : undefined,
     ts: e.ts || new Date().toISOString(),
@@ -668,7 +1154,7 @@ export function writeEvidencePack({
 
   writeTracked('requests.json', JSON.stringify(redactedEntries, null, 2) + '\n');
   const mdLines = [
-    `# Evidence Pack: ${redactPiiAndSecrets(safeName)}`,
+    `# Evidence Pack: ${cleanStr(redactPiiAndSecrets(safeName))}`,
     '',
     `Created: ${new Date().toISOString()}`,
     '',
@@ -676,10 +1162,10 @@ export function writeEvidencePack({
     '',
     '## Reproduction Steps',
     ...(Array.isArray(steps) && steps.length
-      ? steps.map((s, i) => `${i + 1}. ${redactPiiAndSecrets(s)}`)
+      ? steps.map((s, i) => `${i + 1}. ${cleanStr(redactPiiAndSecrets(s))}`)
       : ['1. Capture and review requests.json.']),
     '',
-    ...(notes ? ['## Notes', redactPiiAndSecrets(notes), ''] : []),
+    ...(notes ? ['## Notes', cleanStr(redactPiiAndSecrets(notes)), ''] : []),
     '## Captured Requests',
     ...redactedEntries.map((e, i) => `- ${i + 1}. \`${e.method || 'GET'} ${e.url}\` (status ${e.status ?? 'n/a'})`),
     '',

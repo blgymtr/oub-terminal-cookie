@@ -95,6 +95,7 @@
   let liveSrc = [];
   let pendingConfirms = [];
   let activeConfirmId = null;
+  let expandedConfirmId = null;
   let pendingApprovals = [];
   let activeApprovalId = null;
 
@@ -105,13 +106,93 @@
     el.className = isErr ? 'muted sync-err' : 'muted';
   }
 
+  function formatRequestPreview(rp) {
+    const lines = [];
+    const m = String(rp.method || 'GET').toUpperCase();
+    const em = String(rp.effectiveMethod || m).toUpperCase();
+    let head = m;
+    if (rp.methodOverride || em !== m) head += ' -> ' + em + ' [METHOD OVERRIDE]';
+    if (rp.sessionSlot) head += ' [' + String(rp.sessionSlot) + ']';
+    if (rp.destructiveGet) head += ' [DESTRUCTIVE GET]';
+    lines.push(head);
+    lines.push('URL: ' + String(rp.url || ''));
+    if (rp.reason) lines.push('Reason: ' + String(rp.reason));
+    if (Array.isArray(rp.proxyHeaders) && rp.proxyHeaders.length) {
+      lines.push('Proxy Headers: ' + rp.proxyHeaders.join(', '));
+    }
+    const hdrs = Array.isArray(rp.headers) ? rp.headers : [];
+    lines.push('--- Headers (' + hdrs.length + ') ---');
+    if (!hdrs.length) {
+      lines.push('(none)');
+    } else {
+      for (const h of hdrs) {
+        if (!h || !h.name) continue;
+        if (h.redacted) {
+          const olen = Number.isFinite(Number(h.originalLength)) ? Number(h.originalLength) : 0;
+          lines.push(String(h.name) + ': [REDACTED len=' + olen + ']');
+        } else {
+          lines.push(String(h.name) + ': ' + String(h.value == null ? '' : h.value));
+        }
+      }
+    }
+    const body = typeof rp.body === 'string' ? rp.body : '';
+    const bLen = Number.isFinite(Number(rp.bodyLength)) ? Number(rp.bodyLength) : body.length;
+    lines.push('--- Body (' + bLen + ' bytes' + (rp.bodyTruncated ? ', truncated' : '') + ') ---');
+    lines.push(body || '(empty)');
+    return lines.join('\n');
+  }
+
   function renderConfirms() {
     const bar = $('confirmBar');
     if (!bar) return;
+    const yesBtn = $('confirmYes');
+    const warnEl = $('confirmWarn');
+    const previewEl = $('confirmPreview');
+    const expandBtn = $('confirmExpand');
     const next = pendingConfirms.length ? pendingConfirms[0] : null;
-    if (!next) { activeConfirmId = null; bar.classList.remove('show'); return; }
-    activeConfirmId = next.id;
+    if (!next) {
+      activeConfirmId = null;
+      expandedConfirmId = null;
+      bar.classList.remove('show');
+      if (yesBtn) yesBtn.disabled = false;
+      if (warnEl) { warnEl.textContent = ''; warnEl.classList.add('confirm-hidden'); }
+      if (previewEl) { previewEl.textContent = ''; previewEl.classList.add('confirm-hidden'); }
+      if (expandBtn) expandBtn.classList.add('confirm-hidden');
+      return;
+    }
+    if (activeConfirmId !== next.id) {
+      activeConfirmId = next.id;
+      if (expandedConfirmId !== next.id) expandedConfirmId = null;
+    }
     $('confirmText').textContent = '[MCP CONFIRM] ' + next.op + ': ' + next.summary;
+    const rp = next.requestPreview && typeof next.requestPreview === 'object' ? next.requestPreview : null;
+    if (rp && previewEl) {
+      const fullText = formatRequestPreview(rp);
+      const allLines = fullText.split('\n');
+      const needsExpand = fullText.length > 2000 || allLines.length > 30;
+      const isExpanded = expandedConfirmId === next.id;
+      previewEl.classList.remove('confirm-hidden');
+      if (needsExpand && !isExpanded) {
+        const collapsed = allLines.slice(0, 30).join('\n').slice(0, 2000);
+        previewEl.textContent = collapsed;
+        if (warnEl) {
+          warnEl.textContent = 'Showing first ' + collapsed.length + ' of ' + fullText.length + ' chars -- click \'Show Full Request\' before approving';
+          warnEl.classList.remove('confirm-hidden');
+        }
+        if (expandBtn) expandBtn.classList.remove('confirm-hidden');
+        if (yesBtn) yesBtn.disabled = true;
+      } else {
+        previewEl.textContent = fullText;
+        if (warnEl) { warnEl.textContent = ''; warnEl.classList.add('confirm-hidden'); }
+        if (expandBtn) expandBtn.classList.add('confirm-hidden');
+        if (yesBtn) yesBtn.disabled = false;
+      }
+    } else {
+      if (warnEl) { warnEl.textContent = ''; warnEl.classList.add('confirm-hidden'); }
+      if (previewEl) { previewEl.textContent = ''; previewEl.classList.add('confirm-hidden'); }
+      if (expandBtn) expandBtn.classList.add('confirm-hidden');
+      if (yesBtn) yesBtn.disabled = false;
+    }
     bar.classList.add('show');
   }
 
@@ -521,8 +602,13 @@
   $('btn-clear-feed').addEventListener('click', () => { clearNode(feed); out.textContent = 'Ready.'; if ($('shotPreview')) $('shotPreview').classList.remove('show'); });
 
   // HITL confirmation buttons
-  if ($('confirmYes')) $('confirmYes').addEventListener('click', async () => {
+  if ($('confirmExpand')) $('confirmExpand').addEventListener('click', () => {
     if (!activeConfirmId) return;
+    expandedConfirmId = activeConfirmId;
+    renderConfirms();
+  });
+  if ($('confirmYes')) $('confirmYes').addEventListener('click', async () => {
+    if (!activeConfirmId || $('confirmYes').disabled) return;
     const id = activeConfirmId;
     pendingConfirms = pendingConfirms.filter((c) => c.id !== id);
     await send({ type: 'oub-confirm-reply', id, allow: true });

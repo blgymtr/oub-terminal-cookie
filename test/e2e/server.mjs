@@ -32,10 +32,52 @@ export async function startFixtureServer({ port = 0 } = {}) {
     faz4Stats.deleteAccountGets = 0;
     faz4Stats.rateProbes = 0;
   };
+  const faz41Stats = {
+    destructiveHits: 0,
+    destructiveByPath: {},
+    safeActionHits: 0,
+    post307TargetHits: 0,
+    post307ApiKey: '',
+    echoApiKey: '',
+    echoAuth: '',
+    echoCookie: '',
+    echoXAuthToken: '',
+    slowTargetHits: 0,
+    largePostHits: 0,
+    customSawATokenOnAnon: false,
+    customTokensSeen: [],
+  };
+  const resetFaz41Stats = () => {
+    faz41Stats.destructiveHits = 0;
+    faz41Stats.destructiveByPath = {};
+    faz41Stats.safeActionHits = 0;
+    faz41Stats.post307TargetHits = 0;
+    faz41Stats.post307ApiKey = '';
+    faz41Stats.echoApiKey = '';
+    faz41Stats.echoAuth = '';
+    faz41Stats.echoCookie = '';
+    faz41Stats.echoXAuthToken = '';
+    faz41Stats.slowTargetHits = 0;
+    faz41Stats.largePostHits = 0;
+    faz41Stats.customSawATokenOnAnon = false;
+    faz41Stats.customTokensSeen = [];
+  };
   const parseFaz4User = (req) => {
     const raw = String(req.headers.cookie || '');
     if (/(?:^|;\s*)sid=token_user_a(?:;|$)/.test(raw)) return 'A';
     if (/(?:^|;\s*)sid=token_user_b(?:;|$)/.test(raw)) return 'B';
+    return null;
+  };
+  const parseBearerUser = (req) => {
+    const raw = String(req.headers.authorization || '');
+    if (/^Bearer\s+bearer_tok_a$/i.test(raw.trim())) return 'A';
+    if (/^Bearer\s+bearer_tok_b$/i.test(raw.trim())) return 'B';
+    return null;
+  };
+  const parseCustomUser = (req) => {
+    const raw = String(req.headers['x-auth-token'] || '').trim();
+    if (raw === 'custom_tok_a') return 'A';
+    if (raw === 'custom_tok_b') return 'B';
     return null;
   };
   const setCors = (req, res) => {
@@ -43,7 +85,7 @@ export async function startFixtureServer({ port = 0 } = {}) {
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Api-Key');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Api-Key, X-Auth-Token, X-HTTP-Method-Override, X-Forwarded-Host, X-Original-URL');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     }
   };
@@ -54,9 +96,205 @@ export async function startFixtureServer({ port = 0 } = {}) {
 
   const server = http.createServer((req, res) => {
     const rawUrl = String(req.url || '/');
+    const rawPathOnly = rawUrl.split('?')[0];
     const urlObj = new URL(rawUrl, `http://127.0.0.1:${boundPort || 80}`);
     const pathname = urlObj.pathname;
     const reqHost = String(req.headers.host || '').toLowerCase();
+
+    // FAZ 4.1 destructive GET endpoints (including raw percent-encoded /%64elete)
+    if (
+      pathname === '/account/delete' ||
+      pathname === '/deleteAccount' ||
+      pathname === '/removeUser' ||
+      pathname === '/users/1/deactivated' ||
+      pathname === '/delete' ||
+      rawPathOnly.toLowerCase() === '/%64elete'
+    ) {
+      faz41Stats.destructiveHits += 1;
+      const key = rawPathOnly.toLowerCase() === '/%64elete' ? '/%64elete' : pathname;
+      faz41Stats.destructiveByPath[key] = (faz41Stats.destructiveByPath[key] || 0) + 1;
+      sendJson(res, 200, { ok: true, destroyed: key });
+      return;
+    }
+
+    if (pathname.startsWith('/api/faz41/')) {
+      setCors(req, res);
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (pathname === '/api/faz41/stats') {
+        sendJson(res, 200, { ok: true, stats: faz41Stats });
+        return;
+      }
+      if (pathname === '/api/faz41/stats/reset' && req.method === 'POST') {
+        resetFaz41Stats();
+        sendJson(res, 200, { ok: true, stats: faz41Stats });
+        return;
+      }
+      // Auth Model 1: Cookie sid
+      if (pathname === '/api/faz41/cookie/notes/1') {
+        const u = parseFaz4User(req);
+        if (!u) { sendJson(res, 401, { ok: false, error: 'cookie auth required' }); return; }
+        sendJson(res, 200, { id: 1, owner: 'userA', viewer: u, secretNote: 'cookie-idor-secret', serverTime: Date.now() });
+        return;
+      }
+      if (pathname === '/api/faz41/cookie/vault/1') {
+        const u = parseFaz4User(req);
+        if (!u) { sendJson(res, 401, { ok: false, error: 'cookie auth required' }); return; }
+        if (u !== 'A') { sendJson(res, 403, { ok: false, error: 'forbidden' }); return; }
+        sendJson(res, 200, { id: 1, viewer: u, vault: 'cookie-vault-only-a' });
+        return;
+      }
+      if (pathname === '/api/faz41/cookie/public') {
+        sendJson(res, 200, { ok: true, status: 'public-cookie', serverTime: Date.now() });
+        return;
+      }
+      // Auth Model 2: Authorization: Bearer
+      if (pathname === '/api/faz41/bearer/notes/1') {
+        const u = parseBearerUser(req);
+        if (!u) { sendJson(res, 401, { ok: false, error: 'bearer auth required' }); return; }
+        sendJson(res, 200, { id: 1, owner: 'userA', currentUser: u, secretNote: 'bearer-idor-secret', serverTime: Date.now() });
+        return;
+      }
+      if (pathname === '/api/faz41/bearer/vault/1') {
+        const u = parseBearerUser(req);
+        if (!u) { sendJson(res, 401, { ok: false, error: 'bearer auth required' }); return; }
+        if (u !== 'A') { sendJson(res, 403, { ok: false, error: 'forbidden' }); return; }
+        sendJson(res, 200, { id: 1, currentUser: u, vault: 'bearer-vault-only-a' });
+        return;
+      }
+      if (pathname === '/api/faz41/bearer/public') {
+        sendJson(res, 200, { ok: true, status: 'public-bearer', serverTime: Date.now() });
+        return;
+      }
+      // Auth Model 3: Custom Header X-Auth-Token
+      if (pathname.startsWith('/api/faz41/custom/')) {
+        const rawTok = String(req.headers['x-auth-token'] || '').trim();
+        faz41Stats.customTokensSeen.push(rawTok || 'NONE');
+        if (!rawTok && pathname !== '/api/faz41/custom/public') {
+          sendJson(res, 401, { ok: false, error: 'x-auth-token required' });
+          return;
+        }
+        const u = parseCustomUser(req);
+        if (pathname === '/api/faz41/custom/notes/1') {
+          if (!u) { sendJson(res, 401, { ok: false, error: 'invalid x-auth-token' }); return; }
+          sendJson(res, 200, { id: 1, owner: 'userA', viewer: u, secretNote: 'custom-idor-secret', serverTime: Date.now() });
+          return;
+        }
+        if (pathname === '/api/faz41/custom/vault/1') {
+          if (!u) { sendJson(res, 401, { ok: false, error: 'invalid x-auth-token' }); return; }
+          if (u !== 'A') { sendJson(res, 403, { ok: false, error: 'forbidden' }); return; }
+          sendJson(res, 200, { id: 1, viewer: u, vault: 'custom-vault-only-a' });
+          return;
+        }
+        if (pathname === '/api/faz41/custom/public') {
+          if (rawTok === 'custom_tok_a') faz41Stats.customSawATokenOnAnon = true;
+          sendJson(res, 200, { ok: true, status: 'public-custom', serverTime: Date.now() });
+          return;
+        }
+      }
+      // Attack & edge routes
+      if (pathname === '/api/faz41/benign-redir') {
+        res.writeHead(302, { Location: `http://app.acme.example:${boundPort}/account/delete`, 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (pathname === '/api/faz41/post-307' && req.method === 'POST') {
+        res.writeHead(307, { Location: `http://api.acme.example:${boundPort}/api/faz41/post-307-target`, 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (pathname === '/api/faz41/post-307-target') {
+        faz41Stats.post307TargetHits += 1;
+        faz41Stats.post307ApiKey = String(req.headers['x-api-key'] || '');
+        sendJson(res, 200, { ok: true, target: 'post-307-target' });
+        return;
+      }
+      if (pathname === '/api/faz41/xorigin-key-redir') {
+        res.writeHead(302, { Location: `http://api.acme.example:${boundPort}/api/faz41/echo-headers`, 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      if (pathname === '/api/faz41/echo-headers') {
+        faz41Stats.echoApiKey = String(req.headers['x-api-key'] || '');
+        faz41Stats.echoAuth = String(req.headers.authorization || '');
+        faz41Stats.echoCookie = String(req.headers.cookie || '');
+        faz41Stats.echoXAuthToken = String(req.headers['x-auth-token'] || '');
+        sendJson(res, 200, {
+          ok: true,
+          receivedApiKey: faz41Stats.echoApiKey,
+          receivedAuth: faz41Stats.echoAuth,
+          receivedCookie: faz41Stats.echoCookie,
+          receivedXAuthToken: faz41Stats.echoXAuthToken,
+        });
+        return;
+      }
+      if (pathname === '/api/faz41/safe-action') {
+        faz41Stats.safeActionHits += 1;
+        sendJson(res, 200, { ok: true, method: req.method, hits: faz41Stats.safeActionHits });
+        return;
+      }
+      if (pathname === '/api/faz41/slow-redir') {
+        setTimeout(() => {
+          if (res.writableEnded || res.destroyed) return;
+          res.writeHead(302, { Location: `http://api.acme.example:${boundPort}/api/faz41/slow-target`, 'Cache-Control': 'no-store' });
+          res.end();
+        }, 650);
+        return;
+      }
+      if (pathname === '/api/faz41/slow-target') {
+        faz41Stats.slowTargetHits += 1;
+        sendJson(res, 200, { ok: true, slowTarget: true });
+        return;
+      }
+      if (pathname === '/api/faz41/echo-cookie') {
+        sendJson(res, 200, {
+          ok: true,
+          rawCookie: String(req.headers.cookie || ''),
+          rawAuth: String(req.headers.authorization || ''),
+          rawXAuthToken: String(req.headers['x-auth-token'] || ''),
+        });
+        return;
+      }
+      if (pathname === '/api/faz41/trunc-json') {
+        const prefix = '{"ok":true,"password":"trunc_pw_secret","pad":"';
+        const padLen = 280 * 1024;
+        const body = prefix + 'Z'.repeat(padLen) + '"}';
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': String(body.length) });
+        res.end(body);
+        return;
+      }
+      if (pathname === '/api/faz41/b-500') {
+        const u = parseFaz4User(req);
+        if (!u) { sendJson(res, 401, { ok: false, error: 'auth required' }); return; }
+        if (u === 'B') { sendJson(res, 500, { ok: false, error: 'backend boom' }); return; }
+        sendJson(res, 200, { ok: true, secret: 'only-on-a' });
+        return;
+      }
+      if (pathname === '/api/faz41/user-pw') {
+        sendJson(res, 200, { ok: true, user: { name: 'alice', password: 'pw_field_secret' } });
+        return;
+      }
+      if (pathname === '/api/faz41/redos-body') {
+        const body = 'eyJ'.repeat(85000);
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': String(body.length) });
+        res.end(body);
+        return;
+      }
+      if (pathname === '/api/faz41/large-post' && req.method === 'POST') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          faz41Stats.largePostHits += 1;
+          sendJson(res, 200, { ok: true, bytes: Buffer.concat(chunks).length });
+        });
+        return;
+      }
+      sendJson(res, 404, { ok: false, error: 'unknown faz41 route' });
+      return;
+    }
 
     if (pathname.startsWith('/api/faz4/')) {
       setCors(req, res);
@@ -234,6 +472,8 @@ export async function startFixtureServer({ port = 0 } = {}) {
     widgetBaseUrl: `http://widget.third.example:${boundPort}`,
     faz4Stats,
     resetFaz4Stats,
+    faz41Stats,
+    resetFaz41Stats,
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
 }

@@ -27,6 +27,14 @@ import {
   DEFAULT_RATE_LIMIT_PER_10S,
   isExplicitlyInScope,
   isDestructiveGetUrl,
+  effectiveHttpMethod,
+  detectProxyHeaders,
+  buildRequestPreview,
+  isCredentialHeaderName,
+  extractRequiredCustomCreds,
+  missingRequiredHeaders,
+  collectCredentialValues,
+  scrubKnownSecrets,
   validateCallerHeaders,
   redactUrlSecrets,
   redactHeaders,
@@ -1387,6 +1395,13 @@ export async function startStandaloneBridge({
   const extOpenDialogs = new Map();
   const cancelledActions = [];
   const faz4Limiter = createPerHostRateLimiter({ maxPer10s: faz4RateLimit });
+  const faz4ActiveRequests = new Set();
+  const abortFaz4Requests = () => {
+    for (const r of faz4ActiveRequests) {
+      try { r.destroy(new Error('PAUSED')); } catch { /* ignore */ }
+    }
+    faz4ActiveRequests.clear();
+  };
   let pendingEnqueueTtl = null;
   let suppressPolicyBroadcast = false;
   let allowedHosts = new Set();
@@ -1655,7 +1670,7 @@ export async function startStandaloneBridge({
         if (!e) { answer(400, { ok: false, error: 'bad id' }); return; }
         if (Array.isArray(body.openDialogs)) updateExtOpenDialogs(e.id, body.openDialogs);
         // Local extension pause is sticky on the bridge as well.
-        if (body.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); pushState(); }
+        if (body.paused === true && !paused) { paused = true; policyRevision++; abortFaz4Requests(); extBridge.setPaused('all', true); persistState(); pushState(); }
         let pendingAction = null;
         while (true) {
           const cand = extBridge.claimPendingAction(e.id, e.account);
@@ -1676,7 +1691,7 @@ export async function startStandaloneBridge({
         pruneCancelledActions();
         answer(200, {
           ok: true, instanceId, paused: paused || e.paused, policyRevision, activeTarget,
-          scopeHosts: hosts, freeBrowse: unrestricted, vault: { A: null, B: null }, authPlan: null,
+          scopeHosts: hosts, freeBrowse: unrestricted, authPlan: null,
           dbTargets: [], history: [], cookieFindings: [],
           burp: { configured: false, up: false, count: 0 },
           mcpPolicy: extBridge.getMcpPolicy(),
@@ -1717,6 +1732,7 @@ export async function startStandaloneBridge({
       if (u.pathname === '/api/ext/set-paused') {
         const nextPaused = Boolean(body.paused);
         paused = nextPaused;
+        if (paused) abortFaz4Requests();
         policyRevision++;
         extBridge.setPaused('all', paused);
         persistState();
@@ -1762,6 +1778,7 @@ export async function startStandaloneBridge({
           }
           if (action === 'pause') {
             paused = true;
+            abortFaz4Requests();
             policyRevision++;
             extBridge.setPaused('all', true);
             persistState();
@@ -1824,6 +1841,15 @@ export async function startStandaloneBridge({
           // Strip caller-supplied requireConfirm: false so extension policy always decides.
           if (p.requireConfirm === false) delete p.requireConfirm;
           const driveOp = String(p.op || '').trim().toLowerCase();
+          if (driveOp === 'network-get' || driveOp === 'session-creds-for-host' || driveOp === 'confirm-request') {
+            answer(403, {
+              ok: false,
+              code: 'FORBIDDEN_INTERNAL_OP',
+              instanceId,
+              error: `Internal bridge op "${driveOp}" is forbidden over MCP`,
+            });
+            return;
+          }
           const curMode = extBridge.getMcpPolicy().mode;
           const isReadOp = Boolean(OubGuards.DRIVE_READ_OPS && OubGuards.DRIVE_READ_OPS.has(driveOp));
           if (curMode === 'read-only' && !isReadOp) {
@@ -1993,25 +2019,36 @@ export async function startStandaloneBridge({
             return;
           }
 
-          const destructiveGet = (finalMethod === 'GET' || finalMethod === 'HEAD') && isDestructiveGetUrl(finalUrl);
-          const needsConfirm = (finalMethod !== 'GET' && finalMethod !== 'HEAD') || destructiveGet;
+          const requiredCustom = extractRequiredCustomCreds(finalHeaders);
+          const effMethod = effectiveHttpMethod({ method: finalMethod, headers: finalHeaders, url: finalUrl, body: finalBody });
+          const methodOverride = effMethod !== finalMethod;
+          const proxyHeaders = detectProxyHeaders(finalHeaders);
+          const destructiveGet = (effMethod === 'GET' || effMethod === 'HEAD') && isDestructiveGetUrl(finalUrl);
+          const needsConfirm = (effMethod !== 'GET' && effMethod !== 'HEAD') || destructiveGet || proxyHeaders.length > 0;
+          const confirmReason = methodOverride
+            ? 'method-override'
+            : (proxyHeaders.length > 0 ? 'proxy-header' : (destructiveGet ? 'destructive-get' : 'mutating-request'));
           const approvedHash = canonicalRequestHash({ method: finalMethod, url: finalUrl, headers: finalHeaders, body: finalBody });
           const startRev = policyRevision;
 
           if (op === 'replay') {
             const slot = body.slot === 'B' ? 'B' : 'A';
             if (needsConfirm) {
+              const preview = buildRequestPreview({
+                method: finalMethod,
+                effectiveMethod: effMethod,
+                url: finalUrl,
+                headers: finalHeaders,
+                body: finalBody,
+                sessionSlot: slot,
+                reason: confirmReason,
+                destructiveGet,
+                methodOverride,
+                proxyHeaders,
+              });
               const conf = await runExtAction({
                 op: 'confirm-request',
-                summary: {
-                  method: finalMethod,
-                  url: redactUrlSecrets(finalUrl),
-                  headers: redactHeaders(finalHeaders),
-                  body: redactBody(finalBody),
-                  sessionSlot: slot,
-                  reason: destructiveGet ? 'destructive-get' : 'mutating-request',
-                  destructiveGet,
-                },
+                summary: preview,
                 confirmHash: approvedHash,
               }, confirmTimeoutMs, slot);
               if (!conf || !conf.ok || !conf.approved) {
@@ -2036,35 +2073,69 @@ export async function startStandaloneBridge({
               return;
             }
             const authHeaders = slot === 'B' ? (credsRes.B || {}) : (credsRes.A || {});
+            // Enforce zero A/B session bleed on custom auth/CSRF/API-key headers
+            const replayHeaders = {};
+            for (const [k, v] of Object.entries(finalHeaders)) {
+              if (isCredentialHeaderName(k)) continue;
+              replayHeaders[k] = v;
+            }
+            if (slot === 'B' && requiredCustom.length > 0) {
+              const missing = missingRequiredHeaders(authHeaders, requiredCustom);
+              if (missing.length > 0) {
+                answer(403, { ok: false, code: 'CREDENTIALS_INCOMPLETE', missingHeaders: missing, error: `session B is missing required auth headers: ${missing.join(', ')}`, instanceId });
+                return;
+              }
+            } else if (slot === 'A' && requiredCustom.length > 0 && (!authHeaders.extraHeaders || !Object.keys(authHeaders.extraHeaders).length)) {
+              // Keep captured A-slot custom headers only for slot A when vault didn't override them
+              for (const [k, v] of Object.entries(finalHeaders)) {
+                if (isCredentialHeaderName(k)) replayHeaders[k] = v;
+              }
+            }
+            const knownSecrets = collectCredentialValues({ A: credsRes.A, B: credsRes.B });
+            for (const [k, v] of Object.entries(replayHeaders)) {
+              if (isCredentialHeaderName(k)) knownSecrets.push(String(v || ''));
+            }
+            if (paused) { answer(403, { ok: false, code: 'PAUSED', error: 'STOP active before send', instanceId }); return; }
             const sendRes = await sendScopedRequest({
               method: finalMethod,
               url: finalUrl,
-              headers: finalHeaders,
+              headers: replayHeaders,
               body: finalBody,
               authHeaders,
-              scopeHosts: hosts,
+              getScopeHosts: () => hosts,
               allowedLocalHosts,
               rateLimiter: faz4Limiter,
               maxBodyBytes: faz4MaxBodyBytes,
               followRedirects: body.followRedirects !== false,
               isPaused: () => paused,
               deadlineMs: Date.now() + 30_000,
+              activeRequests: faz4ActiveRequests,
             });
             if (!sendRes.ok) {
-              answer(403, { ok: false, ...sendRes, instanceId });
+              answer(403, {
+                ok: false,
+                ...sendRes,
+                error: sendRes.error ? scrubKnownSecrets(sendRes.error, knownSecrets) : undefined,
+                instanceId,
+              });
               return;
             }
+            const redRespHeaders = redactHeaders(sendRes.headers);
+            for (const k of Object.keys(redRespHeaders)) redRespHeaders[k] = scrubKnownSecrets(redRespHeaders[k], knownSecrets);
             answer(200, {
               ok: true,
               instanceId,
               method: sendRes.method,
-              url: redactUrlSecrets(sendRes.url),
+              effectiveMethod: effMethod,
+              url: scrubKnownSecrets(redactUrlSecrets(sendRes.url), knownSecrets),
               status: sendRes.status,
-              headers: redactHeaders(sendRes.headers),
-              body: redactBody(sendRes.body),
+              headers: redRespHeaders,
+              body: scrubKnownSecrets(redactBody(sendRes.body), knownSecrets),
               truncated: Boolean(sendRes.truncated),
               maxBodyBytes: sendRes.maxBodyBytes,
               receivedBytes: sendRes.receivedBytes,
+              redirectNotFollowed: Boolean(sendRes.redirectNotFollowed),
+              location: sendRes.location ? scrubKnownSecrets(sendRes.location, knownSecrets) : undefined,
               redirectChain: sendRes.redirectChain,
               slot,
             });
@@ -2080,17 +2151,21 @@ export async function startStandaloneBridge({
           const sessionCreds = { A: credsRes.A || {}, B: credsRes.B || {} };
           if (needsConfirm) {
             for (const sLabel of ['A', 'B', 'Anon']) {
+              const preview = buildRequestPreview({
+                method: finalMethod,
+                effectiveMethod: effMethod,
+                url: finalUrl,
+                headers: finalHeaders,
+                body: finalBody,
+                sessionSlot: sLabel,
+                reason: destructiveGet ? 'destructive-get-diff' : (methodOverride ? 'method-override' : 'mutating-authz-diff'),
+                destructiveGet,
+                methodOverride,
+                proxyHeaders,
+              });
               const conf = await runExtAction({
                 op: 'confirm-request',
-                summary: {
-                  method: finalMethod,
-                  url: redactUrlSecrets(finalUrl),
-                  headers: redactHeaders(finalHeaders),
-                  body: redactBody(finalBody),
-                  sessionSlot: sLabel,
-                  reason: destructiveGet ? 'destructive-get-diff' : 'mutating-authz-diff',
-                  destructiveGet,
-                },
+                summary: preview,
                 confirmHash: approvedHash,
               }, confirmTimeoutMs);
               if (!conf || !conf.ok || !conf.approved) {
@@ -2106,12 +2181,13 @@ export async function startStandaloneBridge({
             request: { method: finalMethod, url: finalUrl, headers: finalHeaders, body: finalBody },
             creds: sessionCreds,
             fields: Array.isArray(body.fields) ? body.fields : [],
-            scopeHosts: hosts,
+            getScopeHosts: () => hosts,
             allowedLocalHosts,
             rateLimiter: faz4Limiter,
             maxBodyBytes: faz4MaxBodyBytes,
             isPaused: () => paused,
             deadlineMs: Date.now() + 30_000,
+            activeRequests: faz4ActiveRequests,
           });
           answer(diffRes.ok ? 200 : 403, { instanceId, ...diffRes });
           return;
@@ -2193,7 +2269,7 @@ export async function startStandaloneBridge({
         if (!extBridge.attachSocket(ent.id, ws)) {
           clearTimeout(t); ws.close(1008, 'extId already connected'); return;
         }
-        if (msg.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); }
+        if (msg.paused === true && !paused) { paused = true; abortFaz4Requests(); policyRevision++; extBridge.setPaused('all', true); persistState(); }
         if (Array.isArray(msg.openDialogs)) updateExtOpenDialogs(ent.id, msg.openDialogs);
         clearTimeout(t);
         decUnauthed();
@@ -2210,7 +2286,7 @@ export async function startStandaloneBridge({
         return;
       }
       if (msg.t === 'ext-heartbeat') {
-        if (msg.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); pushState(); }
+        if (msg.paused === true && !paused) { paused = true; abortFaz4Requests(); policyRevision++; extBridge.setPaused('all', true); persistState(); pushState(); }
         if (Array.isArray(msg.openDialogs)) updateExtOpenDialogs(extId, msg.openDialogs);
         extBridge.heartbeat({ ...msg, id: extId });
         return;

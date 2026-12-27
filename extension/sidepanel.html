@@ -25,9 +25,14 @@
   </header>
 
   <div class="confirm-bar" id="confirmBar">
-    <span class="ctext" id="confirmText"></span>
-    <button class="btn ok" id="confirmYes" type="button">Allow</button>
-    <button class="btn danger" id="confirmNo" type="button">Deny</button>
+    <div class="confirm-top">
+      <span class="ctext" id="confirmText"></span>
+      <button class="btn warn confirm-hidden" id="confirmExpand" type="button">Show Full Request</button>
+      <button class="btn ok" id="confirmYes" type="button">Allow</button>
+      <button class="btn danger" id="confirmNo" type="button">Deny</button>
+    </div>
+    <div class="confirm-warn confirm-hidden" id="confirmWarn"></div>
+    <pre class="confirm-preview confirm-hidden" id="confirmPreview"></pre>
   </div>
 
   <div class="approval-card" id="approvalCard">

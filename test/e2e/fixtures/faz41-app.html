@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 4.1 Hardening Test App</title>
+  <style>
+    body { margin: 12px; font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; }
+  </style>
+</head>
+<body>
+  <h1>FAZ 4.1 Hardening Target</h1>
+  <div id="status">loading</div>
+  <script>
+    window.__f41 = { ready: false };
+    window.__runF41 = async (mode) => {
+      try {
+        if (mode === 'B') {
+          await fetch('/api/faz41/bearer/notes/1', { headers: { 'Authorization': 'Bearer bearer_tok_b' } });
+          await fetch('/api/faz41/cookie/notes/1');
+          return true;
+        }
+        if (mode === 'B_custom') {
+          await fetch('/api/faz41/cookie/notes/1');
+          await fetch('/api/faz41/bearer/notes/1', { headers: { 'Authorization': 'Bearer bearer_tok_b' } });
+          await fetch('/api/faz41/custom/notes/1', { headers: { 'X-Auth-Token': 'custom_tok_b' } });
+          return true;
+        }
+        await fetch('/api/faz41/cookie/notes/1');
+        await fetch('/api/faz41/cookie/vault/1');
+        await fetch('/api/faz41/cookie/public');
+        await fetch('/api/faz41/bearer/notes/1', { headers: { 'Authorization': 'Bearer bearer_tok_a' } });
+        await fetch('/api/faz41/bearer/vault/1', { headers: { 'Authorization': 'Bearer bearer_tok_a' } });
+        await fetch('/api/faz41/bearer/public');
+        await fetch('/api/faz41/custom/notes/1', { headers: { 'X-Auth-Token': 'custom_tok_a' } });
+        await fetch('/api/faz41/custom/vault/1', { headers: { 'X-Auth-Token': 'custom_tok_a' } });
+        await fetch('/api/faz41/custom/public');
+        await fetch('/api/faz41/echo-cookie', { headers: { 'X-Auth-Token': 'custom_tok_a' } });
+        await fetch('/api/faz41/b-500');
+        await fetch('/api/faz41/user-pw');
+        await fetch('/api/faz41/redos-body');
+        await fetch('/api/faz41/trunc-json');
+      } catch {}
+      window.__f41.ready = true;
+      document.getElementById('status').textContent = 'ready';
+      return true;
+    };
+  </script>
+</body>
+</html>
