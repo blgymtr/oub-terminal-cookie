@@ -1,0 +1,11 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Hover</title><script src="/bench/beacon.js"></script>
+<style>#menu { display: none; } #wrap:hover #menu, #wrap.open #menu { display: block; }</style>
+</head><body>
+<div id="wrap" style="padding:12px;border:1px solid #000;width:200px;">
+  <button id="trig" type="button">Actions Menu</button>
+  <div id="menu"><button id="item" type="button">Open Details</button></div>
+</div>
+<script>
+document.getElementById('trig').addEventListener('mouseenter', () => { document.getElementById('wrap').classList.add('open'); });
+document.getElementById('item').addEventListener('click', () => { window.__benchSend('hover', 'clicked', true); });
+</script></body></html>

@@ -1,0 +1,5 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Popup Target</title><script src="/bench/beacon.js"></script></head><body>
+<h1>Popup Opened</h1><button id="pop-ok" type="button">Confirm Popup</button>
+<script>
+document.getElementById('pop-ok').addEventListener('click', () => { window.__benchSend('popup', 'confirmed', true); });
+</script></body></html>

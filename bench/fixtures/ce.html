@@ -1,0 +1,7 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>ContentEditable</title><script src="/bench/beacon.js"></script></head><body>
+<div id="ce-box" contenteditable="true" role="textbox" aria-label="Rich Editor" style="border:1px solid #333;padding:8px;min-height:40px;"></div>
+<script>
+document.getElementById('ce-box').addEventListener('input', (e) => {
+  window.__benchSend('ce', (e.target.textContent || '').trim(), true);
+});
+</script></body></html>

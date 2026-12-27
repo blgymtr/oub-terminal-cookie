@@ -6,30 +6,30 @@
 
 <p align="center">
   <strong>Real-browser Bug Bounty MCP for OpenCode, Claude Code, Codex &amp; Cursor -- paired with a zero-gradient Technical Comic-Ink Chrome Side Panel.</strong><br/>
-  Zero npm dependencies. Sub-15 ms WebSocket bridge. Fail-closed Scope Guard. Multi-account A/B/C Vault. BYO-AI.
+  Zero runtime npm dependencies. Loopback WebSocket bridge. Fail-closed Scope Guard. Multi-account A/B/C Vault. BYO-AI.
 </p>
 
 <p align="center">
   <img alt="Version 2.1.0" src="https://img.shields.io/badge/version-2.1.0-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=facc15" />
   <img alt="Dependencies: Zero" src="https://img.shields.io/badge/npm_deps-0-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=22c55e" />
-  <img alt="MCP Tools: 16" src="https://img.shields.io/badge/MCP_Tools-16-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=ff3b5c" />
+  <img alt="MCP Tools: 24" src="https://img.shields.io/badge/MCP_Tools-24-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=ff3b5c" />
   <img alt="Zero Telemetry" src="https://img.shields.io/badge/telemetry-ZERO-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=f6f2e9" />
 </p>
 
 ---
 
-## Why OUB Cookie MCP Beats Generic Playwright MCP for Bug Bounty
+## OUB Cookie MCP vs `@playwright/mcp`
 
-Playwright launches a clean automation Chromium (`webdriver` signals) that hits WAF/SSO/2FA walls, has no scope boundary, and knows nothing about A/B sessions or client-side security sinks. **OUB Cookie v2.1** lives directly inside your real Chrome/Edge profile and talks over a persistent loopback WebSocket (`/ext-ws`) to a zero-dependency stdio MCP server.
+`@playwright/mcp` supports `--extension` mode to connect to a real Chrome profile, and scored `10/10` on **21/21** jointly supported benchmark tasks with smaller JSON/text outputs on `network-read`, `console-read`, and frame snapshots. **OUB Cookie v2.1** focuses on authorized bug bounty workflows: strict explicit `scopeHosts` guardrails, A/B/C session isolation, CDP network capture, scoped replay, differential authz testing, and redacted evidence packs. See [docs/BENCHMARK.md](docs/BENCHMARK.md) for the full measured comparison (including OUB's losses and ties first).
 
 | Capability | OUB Cookie MCP v2.1 |
 | :--- | :--- |
-| **Speed (`<15 ms`)** | Persistent loopback `/ext-ws` WebSocket bridge + 15-step `browser_batch` macros (cuts form/flow LLM turns by 4x-6x). |
-| **Skyvern-Style Grounding** | `browser_observe` returns stable element IDs (`o1..oN`) with `[x,y,w,h]` bounding boxes, recent network/console deltas, and optional **Set-of-Marks (`annotate: true`)** JPEG screenshots. |
-| **REB-Lite Forensics** | Live JS **Request Lineage** (`browser_lineage`: exact file/stack frame behind every `fetch`/`XHR` call), loaded JS/Wasm inventory (`browser_sources`), and `browser_console`. |
-| **4 Live Permission Modes** | Flip live between `read-only`, `ask`, `balanced` (default), and `auto` right inside the Side Panel without restarting OpenCode. `eval`, `file-upload`, `scope`, and `STOP` remain human-gated. |
-| **Bug Bounty Vault & Audit** | Local A/B/C multi-account session vault, JWT crypto/claim inspector, live scoped Cookie editor, passive DOM-XSS/cookie-reflection/WCD signals, and optional BYO-AI (Ollama / OpenRouter / DeepSeek / OpenAI). |
-| **Hard Fail-Closed Guardrails** | Strict `scopeHosts` allowlist + permanent `PROTECTED_HOSTS` (Gmail, banks, GitHub, bounty platforms, password managers), `DESTRUCTIVE_CLICK_RE`, 128 KiB MCP budget, content withholding (`{"omitted":"content"}`), and instant red `STOP`. |
+| **Loopback Transport & Measured Speed** | Persistent loopback `/ext-ws` WebSocket bridge + `browser_batch` macros. In [docs/BENCHMARK.md](docs/BENCHMARK.md) (10 reps, `--headless=new`, `8ffccaf`), OUB scored `10/10` on 19/21 shared tasks (losses: `js-dialog` and `same-origin-iframe` `0/10`), with p50 `27-696 ms` on interactive tasks and `8 ms` / `13 ms` on local loopback `browser_replay` / `browser_authz_diff`. |
+| **Skyvern-Style Grounding** | `browser_observe` returns stable element IDs (`o1..oN`) with `[x,y,w,h]` bounding boxes, pagination (`limit`/`cursor`), and optional **Set-of-Marks (`annotate: true`)** JPEG screenshots. |
+| **Bug Bounty Tools (24 MCP Tools Total)** | Upgraded CDP **`browser_network`** capture (explicit scope only, default-redacted), **`browser_replay`** (monotonic method-override guard, manual redirects, cross-origin credential stripping, per-host rate limit), **`browser_authz_diff`** (A/A_control/B/Anon diff, `privateMatchedFields` vs `publicMatchedFields`, optional `csrfSource` and same-origin `identityUrl`), and **`browser_evidence_pack`** (SHA-256 manifest, redacted text + `screenshot.png`). |
+| **REB-Lite Forensics** | Live JS **Request Lineage** (`browser_lineage`: stack frame behind `fetch`/`XHR` calls), loaded JS/Wasm inventory (`browser_sources`), and `browser_console`. |
+| **4 Live Permission Modes** | Flip live between `read-only`, `ask`, `balanced` (default), and `auto` right inside the Side Panel without restarting OpenCode. `eval`, `file-upload`, mutating/destructive HTTP replay, `scope`, and `STOP` remain human-gated with scrollable expand-before-allow confirm cards. |
+| **Hard Fail-Closed Guardrails** | Strict `scopeHosts` allowlist + permanent `PROTECTED_HOSTS` + full IANA special-purpose IPv4/IPv6 blocking, `DESTRUCTIVE_CLICK_RE`, linear `O(N)` secret/PII redaction, 128 KiB MCP budget, content withholding, and instant red `STOP` (aborts active HTTP sockets). |
 
 <p align="center">
   <img src="docs/oub-cookie-promo.gif" alt="OUB Cookie Side Panel walkthrough" width="82%" />

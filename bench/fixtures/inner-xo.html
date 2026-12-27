@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>XO Inner</title><script src="http://app.acme.example:__PORT__/bench/beacon.js"></script></head><body>
+<label for="xo-inp">XO Input</label><input id="xo-inp" type="text">
+<button id="xo-btn" type="button">XO Go</button>
+<script>
+document.getElementById('xo-btn').addEventListener('click', () => {
+  window.__benchSend('xo', { val: document.getElementById('xo-inp').value, clicked: true }, true);
+});
+</script></body></html>

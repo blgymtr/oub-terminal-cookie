@@ -1,0 +1,18 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Keys</title><script src="/bench/beacon.js"></script></head><body>
+<label for="k1">Key Input</label><input id="k1" type="text" value="ab">
+<button id="k2" type="button">Next Button</button>
+<script>
+const seen = [];
+const inp = document.getElementById('k1');
+inp.addEventListener('keydown', (e) => {
+  seen.push(e.key);
+  window.__benchSend('keys', { val: inp.value, keys: seen.slice() }, true);
+});
+inp.addEventListener('input', () => {
+  window.__benchSend('keys', { val: inp.value, keys: seen.slice() }, true);
+});
+document.getElementById('k2').addEventListener('focus', () => {
+  seen.push('FOCUSED_NEXT');
+  window.__benchSend('keys', { val: inp.value, keys: seen.slice() }, true);
+});
+</script></body></html>

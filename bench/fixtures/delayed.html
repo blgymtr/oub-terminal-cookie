@@ -1,0 +1,12 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Delayed</title><script src="/bench/beacon.js"></script></head><body>
+<div id="host"></div>
+<script>
+setTimeout(() => {
+  const b = document.createElement('button');
+  b.id = 'late-btn';
+  b.type = 'button';
+  b.textContent = 'Ready Now';
+  b.addEventListener('click', () => window.__benchSend('delayed', 'clicked', true));
+  document.getElementById('host').appendChild(b);
+}, 600);
+</script></body></html>

@@ -1,0 +1,18 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Scroll</title><script src="/bench/beacon.js"></script></head><body>
+<div style="height:1400px;background:#f1f5f9;">Scroll down</div>
+<div id="batch2"></div>
+<script>
+let loaded = false;
+window.addEventListener('scroll', () => {
+  if (!loaded && window.scrollY >= 500) {
+    loaded = true;
+    const b = document.createElement('button');
+    b.id = 'batch2-btn';
+    b.type = 'button';
+    b.textContent = 'Batch 2 Loaded';
+    b.addEventListener('click', () => window.__benchSend('scroll', 'loaded-and-clicked', true));
+    document.getElementById('batch2').appendChild(b);
+    window.__benchSend('scroll', 'loaded', true);
+  }
+});
+</script></body></html>

@@ -1,0 +1,3497 @@
+{
+  "meta": {
+    "date": "2026-12-27",
+    "timestamp": "2026-12-27T15:37:11.999Z",
+    "oubCommit": "8ffccaf",
+    "nodeVersion": "v24.22.3",
+    "platform": "win32-x64",
+    "chromiumExecutable": "<LOCALAPPDATA>\\ms-playwright\\chromium-1260\\chrome-win64\\chrome.exe",
+    "playwrightMcpVersion": "0.0.88",
+    "viewport": "1280x800",
+    "headless": true,
+    "reps": 10,
+    "retries": 0,
+    "alternatingOrder": true
+  },
+  "summary": {
+    "form-fill-submit": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 106,
+        "p95Ms": 134,
+        "avgCalls": 3,
+        "avgBytes": 620,
+        "approxTokens": 155,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 625,
+        "p95Ms": 1112,
+        "avgCalls": 4,
+        "avgBytes": 860,
+        "approxTokens": 215,
+        "errors": {}
+      }
+    },
+    "react-controlled": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 38,
+        "p95Ms": 41,
+        "avgCalls": 1,
+        "avgBytes": 222,
+        "approxTokens": 56,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 63,
+        "p95Ms": 69,
+        "avgCalls": 2,
+        "avgBytes": 385,
+        "approxTokens": 97,
+        "errors": {}
+      }
+    },
+    "contenteditable": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 35,
+        "p95Ms": 341,
+        "avgCalls": 1,
+        "avgBytes": 222,
+        "approxTokens": 56,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 61,
+        "p95Ms": 3567,
+        "avgCalls": 2,
+        "avgBytes": 332,
+        "approxTokens": 83,
+        "errors": {}
+      }
+    },
+    "select-option": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 27,
+        "p95Ms": 1296,
+        "avgCalls": 1,
+        "avgBytes": 810,
+        "approxTokens": 203,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 66,
+        "p95Ms": 2487,
+        "avgCalls": 2,
+        "avgBytes": 610,
+        "approxTokens": 153,
+        "errors": {}
+      }
+    },
+    "checkbox-toggle": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 57,
+        "p95Ms": 654,
+        "avgCalls": 2,
+        "avgBytes": 457,
+        "approxTokens": 115,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 2124,
+        "p95Ms": 2432,
+        "avgCalls": 3,
+        "avgBytes": 866,
+        "approxTokens": 217,
+        "errors": {}
+      }
+    },
+    "file-upload": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 76,
+        "p95Ms": 936,
+        "avgCalls": 1,
+        "avgBytes": 196,
+        "approxTokens": 49,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 1098,
+        "p95Ms": 1381,
+        "avgCalls": 3,
+        "avgBytes": 965,
+        "approxTokens": 242,
+        "errors": {}
+      }
+    },
+    "drag-and-drop": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 64,
+        "p95Ms": 974,
+        "avgCalls": 1,
+        "avgBytes": 195,
+        "approxTokens": 49,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 1120,
+        "p95Ms": 2006,
+        "avgCalls": 2,
+        "avgBytes": 593,
+        "approxTokens": 149,
+        "errors": {}
+      }
+    },
+    "keyboard-combos": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 60,
+        "p95Ms": 68,
+        "avgCalls": 4,
+        "avgBytes": 704,
+        "approxTokens": 176,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 586,
+        "p95Ms": 1183,
+        "avgCalls": 5,
+        "avgBytes": 940,
+        "approxTokens": 235,
+        "errors": {}
+      }
+    },
+    "hover-menu": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 49,
+        "p95Ms": 55,
+        "avgCalls": 2,
+        "avgBytes": 369,
+        "approxTokens": 93,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 1117,
+        "p95Ms": 1127,
+        "avgCalls": 4,
+        "avgBytes": 1044,
+        "approxTokens": 261,
+        "errors": {}
+      }
+    },
+    "js-dialog": {
+      "oub": {
+        "status": "fail",
+        "ok": 0,
+        "total": 10,
+        "p50Ms": null,
+        "p95Ms": null,
+        "avgCalls": 2,
+        "avgBytes": 965,
+        "approxTokens": 242,
+        "errors": {
+          "browser_handle_dialog: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"NO_DIALOG\",\"error\":\"No JavaScript dialog is currentl": 10
+        }
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 1085,
+        "p95Ms": 1096,
+        "avgCalls": 3,
+        "avgBytes": 690,
+        "approxTokens": 173,
+        "errors": {}
+      }
+    },
+    "new-tab-popup": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 271,
+        "p95Ms": 282,
+        "avgCalls": 4,
+        "avgBytes": 1221,
+        "approxTokens": 306,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 1854,
+        "p95Ms": 1877,
+        "avgCalls": 7,
+        "avgBytes": 2048,
+        "approxTokens": 512,
+        "errors": {}
+      }
+    },
+    "history-back-forward": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 218,
+        "p95Ms": 237,
+        "avgCalls": 3,
+        "avgBytes": 1578,
+        "approxTokens": 395,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "unsupported",
+        "ok": 0,
+        "total": 10,
+        "p50Ms": null,
+        "p95Ms": null,
+        "avgCalls": null,
+        "avgBytes": null,
+        "approxTokens": null,
+        "errors": {}
+      }
+    },
+    "delayed-element": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 696,
+        "p95Ms": 704,
+        "avgCalls": 2,
+        "avgBytes": 442,
+        "approxTokens": 111,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 1909,
+        "p95Ms": 1926,
+        "avgCalls": 3,
+        "avgBytes": 837,
+        "approxTokens": 210,
+        "errors": {}
+      }
+    },
+    "infinite-scroll": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 42,
+        "p95Ms": 139,
+        "avgCalls": 3,
+        "avgBytes": 1033,
+        "approxTokens": 259,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "unsupported",
+        "ok": 0,
+        "total": 10,
+        "p50Ms": null,
+        "p95Ms": null,
+        "avgCalls": null,
+        "avgBytes": null,
+        "approxTokens": null,
+        "errors": {}
+      }
+    },
+    "same-origin-iframe": {
+      "oub": {
+        "status": "fail",
+        "ok": 0,
+        "total": 10,
+        "p50Ms": null,
+        "p95Ms": null,
+        "avgCalls": 3,
+        "avgBytes": 2114,
+        "approxTokens": 529,
+        "errors": {
+          "browser_act: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"FOCUS_MOVED\",\"actualFrameId\":0,\"error\":\"focus moved ": 10
+        }
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 1148,
+        "p95Ms": 1177,
+        "avgCalls": 3,
+        "avgBytes": 980,
+        "approxTokens": 245,
+        "errors": {}
+      }
+    },
+    "oopif-cross-origin": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 308,
+        "p95Ms": 339,
+        "avgCalls": 3,
+        "avgBytes": 1857,
+        "approxTokens": 465,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 1379,
+        "p95Ms": 1389,
+        "avgCalls": 3,
+        "avgBytes": 982,
+        "approxTokens": 246,
+        "errors": {}
+      }
+    },
+    "nested-iframe": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 390,
+        "p95Ms": 406,
+        "avgCalls": 3,
+        "avgBytes": 2174,
+        "approxTokens": 544,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 1474,
+        "p95Ms": 1497,
+        "avgCalls": 3,
+        "avgBytes": 1262,
+        "approxTokens": 316,
+        "errors": {}
+      }
+    },
+    "open-shadow-dom": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 56,
+        "p95Ms": 66,
+        "avgCalls": 3,
+        "avgBytes": 1584,
+        "approxTokens": 396,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 1108,
+        "p95Ms": 1122,
+        "avgCalls": 3,
+        "avgBytes": 715,
+        "approxTokens": 179,
+        "errors": {}
+      }
+    },
+    "long-page-snapshot": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 62,
+        "p95Ms": 66,
+        "avgCalls": 3,
+        "avgBytes": 30323,
+        "approxTokens": 7581,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 105,
+        "p95Ms": 123,
+        "avgCalls": 1,
+        "avgBytes": 47279,
+        "approxTokens": 11820,
+        "errors": {}
+      }
+    },
+    "network-read": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 239,
+        "p95Ms": 243,
+        "avgCalls": 2,
+        "avgBytes": 20408,
+        "approxTokens": 5102,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 1283,
+        "p95Ms": 1299,
+        "avgCalls": 3,
+        "avgBytes": 793,
+        "approxTokens": 199,
+        "errors": {}
+      }
+    },
+    "console-read": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 127,
+        "p95Ms": 130,
+        "avgCalls": 1,
+        "avgBytes": 2196,
+        "approxTokens": 549,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 147,
+        "p95Ms": 152,
+        "avgCalls": 1,
+        "avgBytes": 247,
+        "approxTokens": 62,
+        "errors": {}
+      }
+    },
+    "screenshot": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 43,
+        "p95Ms": 50,
+        "avgCalls": 1,
+        "avgBytes": 13633,
+        "approxTokens": 3409,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 58,
+        "p95Ms": 86,
+        "avgCalls": 1,
+        "avgBytes": 13884,
+        "approxTokens": 3471,
+        "errors": {}
+      }
+    },
+    "stale-ref-recovery": {
+      "oub": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 61,
+        "p95Ms": 74,
+        "avgCalls": 5,
+        "avgBytes": 3078,
+        "approxTokens": 770,
+        "errors": {}
+      },
+      "playwright": {
+        "status": "pass",
+        "ok": 10,
+        "total": 10,
+        "p50Ms": 1616,
+        "p95Ms": 1637,
+        "avgCalls": 5,
+        "avgBytes": 1266,
+        "approxTokens": 317,
+        "errors": {}
+      }
+    }
+  },
+  "oubOnly": {
+    "browser_replay": {
+      "ok": true,
+      "p50Ms": 8,
+      "samplesMs": [
+        22,
+        8,
+        7
+      ]
+    },
+    "browser_authz_diff": {
+      "ok": true,
+      "classification": "idor-candidate",
+      "samplesMs": [
+        13
+      ]
+    },
+    "browser_evidence_pack": {
+      "ok": true,
+      "files": 3,
+      "samplesMs": [
+        32
+      ]
+    }
+  },
+  "rawRuns": {
+    "oub": {
+      "form-fill-submit": [
+        {
+          "status": "pass",
+          "ms": 121,
+          "calls": 3,
+          "bytes": 620
+        },
+        {
+          "status": "pass",
+          "ms": 108,
+          "calls": 3,
+          "bytes": 620
+        },
+        {
+          "status": "pass",
+          "ms": 105,
+          "calls": 3,
+          "bytes": 620
+        },
+        {
+          "status": "pass",
+          "ms": 105,
+          "calls": 3,
+          "bytes": 620
+        },
+        {
+          "status": "pass",
+          "ms": 104,
+          "calls": 3,
+          "bytes": 620
+        },
+        {
+          "status": "pass",
+          "ms": 118,
+          "calls": 3,
+          "bytes": 620
+        },
+        {
+          "status": "pass",
+          "ms": 134,
+          "calls": 3,
+          "bytes": 620
+        },
+        {
+          "status": "pass",
+          "ms": 90,
+          "calls": 3,
+          "bytes": 620
+        },
+        {
+          "status": "pass",
+          "ms": 106,
+          "calls": 3,
+          "bytes": 620
+        },
+        {
+          "status": "pass",
+          "ms": 106,
+          "calls": 3,
+          "bytes": 620
+        }
+      ],
+      "react-controlled": [
+        {
+          "status": "pass",
+          "ms": 40,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 37,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 40,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 38,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 36,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 39,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 41,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 32,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 41,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 37,
+          "calls": 1,
+          "bytes": 222
+        }
+      ],
+      "contenteditable": [
+        {
+          "status": "pass",
+          "ms": 34,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 36,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 38,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 34,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 38,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 35,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 38,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 341,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 33,
+          "calls": 1,
+          "bytes": 222
+        },
+        {
+          "status": "pass",
+          "ms": 32,
+          "calls": 1,
+          "bytes": 222
+        }
+      ],
+      "select-option": [
+        {
+          "status": "pass",
+          "ms": 33,
+          "calls": 1,
+          "bytes": 810
+        },
+        {
+          "status": "pass",
+          "ms": 27,
+          "calls": 1,
+          "bytes": 810
+        },
+        {
+          "status": "pass",
+          "ms": 26,
+          "calls": 1,
+          "bytes": 810
+        },
+        {
+          "status": "pass",
+          "ms": 25,
+          "calls": 1,
+          "bytes": 810
+        },
+        {
+          "status": "pass",
+          "ms": 27,
+          "calls": 1,
+          "bytes": 810
+        },
+        {
+          "status": "pass",
+          "ms": 29,
+          "calls": 1,
+          "bytes": 810
+        },
+        {
+          "status": "pass",
+          "ms": 30,
+          "calls": 1,
+          "bytes": 810
+        },
+        {
+          "status": "pass",
+          "ms": 1296,
+          "calls": 1,
+          "bytes": 810
+        },
+        {
+          "status": "pass",
+          "ms": 29,
+          "calls": 1,
+          "bytes": 810
+        },
+        {
+          "status": "pass",
+          "ms": 27,
+          "calls": 1,
+          "bytes": 810
+        }
+      ],
+      "checkbox-toggle": [
+        {
+          "status": "pass",
+          "ms": 62,
+          "calls": 2,
+          "bytes": 457
+        },
+        {
+          "status": "pass",
+          "ms": 55,
+          "calls": 2,
+          "bytes": 457
+        },
+        {
+          "status": "pass",
+          "ms": 62,
+          "calls": 2,
+          "bytes": 457
+        },
+        {
+          "status": "pass",
+          "ms": 57,
+          "calls": 2,
+          "bytes": 457
+        },
+        {
+          "status": "pass",
+          "ms": 60,
+          "calls": 2,
+          "bytes": 457
+        },
+        {
+          "status": "pass",
+          "ms": 56,
+          "calls": 2,
+          "bytes": 457
+        },
+        {
+          "status": "pass",
+          "ms": 69,
+          "calls": 2,
+          "bytes": 457
+        },
+        {
+          "status": "pass",
+          "ms": 654,
+          "calls": 2,
+          "bytes": 457
+        },
+        {
+          "status": "pass",
+          "ms": 56,
+          "calls": 2,
+          "bytes": 457
+        },
+        {
+          "status": "pass",
+          "ms": 53,
+          "calls": 2,
+          "bytes": 457
+        }
+      ],
+      "file-upload": [
+        {
+          "status": "pass",
+          "ms": 72,
+          "calls": 1,
+          "bytes": 196
+        },
+        {
+          "status": "pass",
+          "ms": 74,
+          "calls": 1,
+          "bytes": 196
+        },
+        {
+          "status": "pass",
+          "ms": 76,
+          "calls": 1,
+          "bytes": 196
+        },
+        {
+          "status": "pass",
+          "ms": 76,
+          "calls": 1,
+          "bytes": 196
+        },
+        {
+          "status": "pass",
+          "ms": 76,
+          "calls": 1,
+          "bytes": 196
+        },
+        {
+          "status": "pass",
+          "ms": 72,
+          "calls": 1,
+          "bytes": 196
+        },
+        {
+          "status": "pass",
+          "ms": 84,
+          "calls": 1,
+          "bytes": 196
+        },
+        {
+          "status": "pass",
+          "ms": 936,
+          "calls": 1,
+          "bytes": 196
+        },
+        {
+          "status": "pass",
+          "ms": 76,
+          "calls": 1,
+          "bytes": 196
+        },
+        {
+          "status": "pass",
+          "ms": 80,
+          "calls": 1,
+          "bytes": 196
+        }
+      ],
+      "drag-and-drop": [
+        {
+          "status": "pass",
+          "ms": 64,
+          "calls": 1,
+          "bytes": 195
+        },
+        {
+          "status": "pass",
+          "ms": 65,
+          "calls": 1,
+          "bytes": 195
+        },
+        {
+          "status": "pass",
+          "ms": 68,
+          "calls": 1,
+          "bytes": 195
+        },
+        {
+          "status": "pass",
+          "ms": 66,
+          "calls": 1,
+          "bytes": 195
+        },
+        {
+          "status": "pass",
+          "ms": 59,
+          "calls": 1,
+          "bytes": 195
+        },
+        {
+          "status": "pass",
+          "ms": 58,
+          "calls": 1,
+          "bytes": 195
+        },
+        {
+          "status": "pass",
+          "ms": 67,
+          "calls": 1,
+          "bytes": 195
+        },
+        {
+          "status": "pass",
+          "ms": 974,
+          "calls": 1,
+          "bytes": 195
+        },
+        {
+          "status": "pass",
+          "ms": 58,
+          "calls": 1,
+          "bytes": 195
+        },
+        {
+          "status": "pass",
+          "ms": 62,
+          "calls": 1,
+          "bytes": 195
+        }
+      ],
+      "keyboard-combos": [
+        {
+          "status": "pass",
+          "ms": 68,
+          "calls": 4,
+          "bytes": 704
+        },
+        {
+          "status": "pass",
+          "ms": 58,
+          "calls": 4,
+          "bytes": 704
+        },
+        {
+          "status": "pass",
+          "ms": 60,
+          "calls": 4,
+          "bytes": 704
+        },
+        {
+          "status": "pass",
+          "ms": 63,
+          "calls": 4,
+          "bytes": 704
+        },
+        {
+          "status": "pass",
+          "ms": 60,
+          "calls": 4,
+          "bytes": 704
+        },
+        {
+          "status": "pass",
+          "ms": 64,
+          "calls": 4,
+          "bytes": 704
+        },
+        {
+          "status": "pass",
+          "ms": 59,
+          "calls": 4,
+          "bytes": 704
+        },
+        {
+          "status": "pass",
+          "ms": 53,
+          "calls": 4,
+          "bytes": 704
+        },
+        {
+          "status": "pass",
+          "ms": 58,
+          "calls": 4,
+          "bytes": 704
+        },
+        {
+          "status": "pass",
+          "ms": 61,
+          "calls": 4,
+          "bytes": 704
+        }
+      ],
+      "hover-menu": [
+        {
+          "status": "pass",
+          "ms": 53,
+          "calls": 2,
+          "bytes": 369
+        },
+        {
+          "status": "pass",
+          "ms": 49,
+          "calls": 2,
+          "bytes": 369
+        },
+        {
+          "status": "pass",
+          "ms": 55,
+          "calls": 2,
+          "bytes": 369
+        },
+        {
+          "status": "pass",
+          "ms": 52,
+          "calls": 2,
+          "bytes": 369
+        },
+        {
+          "status": "pass",
+          "ms": 54,
+          "calls": 2,
+          "bytes": 369
+        },
+        {
+          "status": "pass",
+          "ms": 48,
+          "calls": 2,
+          "bytes": 369
+        },
+        {
+          "status": "pass",
+          "ms": 48,
+          "calls": 2,
+          "bytes": 369
+        },
+        {
+          "status": "pass",
+          "ms": 47,
+          "calls": 2,
+          "bytes": 369
+        },
+        {
+          "status": "pass",
+          "ms": 54,
+          "calls": 2,
+          "bytes": 369
+        },
+        {
+          "status": "pass",
+          "ms": 49,
+          "calls": 2,
+          "bytes": 369
+        }
+      ],
+      "js-dialog": [
+        {
+          "status": "fail",
+          "ms": 2284,
+          "calls": 2,
+          "bytes": 965,
+          "error": "browser_handle_dialog: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"NO_DIALOG\",\"error\":\"No JavaScript dialog is currentl"
+        },
+        {
+          "status": "fail",
+          "ms": 2294,
+          "calls": 2,
+          "bytes": 965,
+          "error": "browser_handle_dialog: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"NO_DIALOG\",\"error\":\"No JavaScript dialog is currentl"
+        },
+        {
+          "status": "fail",
+          "ms": 2286,
+          "calls": 2,
+          "bytes": 965,
+          "error": "browser_handle_dialog: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"NO_DIALOG\",\"error\":\"No JavaScript dialog is currentl"
+        },
+        {
+          "status": "fail",
+          "ms": 2289,
+          "calls": 2,
+          "bytes": 965,
+          "error": "browser_handle_dialog: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"NO_DIALOG\",\"error\":\"No JavaScript dialog is currentl"
+        },
+        {
+          "status": "fail",
+          "ms": 2298,
+          "calls": 2,
+          "bytes": 965,
+          "error": "browser_handle_dialog: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"NO_DIALOG\",\"error\":\"No JavaScript dialog is currentl"
+        },
+        {
+          "status": "fail",
+          "ms": 2299,
+          "calls": 2,
+          "bytes": 965,
+          "error": "browser_handle_dialog: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"NO_DIALOG\",\"error\":\"No JavaScript dialog is currentl"
+        },
+        {
+          "status": "fail",
+          "ms": 2292,
+          "calls": 2,
+          "bytes": 965,
+          "error": "browser_handle_dialog: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"NO_DIALOG\",\"error\":\"No JavaScript dialog is currentl"
+        },
+        {
+          "status": "fail",
+          "ms": 2288,
+          "calls": 2,
+          "bytes": 965,
+          "error": "browser_handle_dialog: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"NO_DIALOG\",\"error\":\"No JavaScript dialog is currentl"
+        },
+        {
+          "status": "fail",
+          "ms": 2288,
+          "calls": 2,
+          "bytes": 965,
+          "error": "browser_handle_dialog: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"NO_DIALOG\",\"error\":\"No JavaScript dialog is currentl"
+        },
+        {
+          "status": "fail",
+          "ms": 2297,
+          "calls": 2,
+          "bytes": 965,
+          "error": "browser_handle_dialog: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"NO_DIALOG\",\"error\":\"No JavaScript dialog is currentl"
+        }
+      ],
+      "new-tab-popup": [
+        {
+          "status": "pass",
+          "ms": 265,
+          "calls": 4,
+          "bytes": 1221
+        },
+        {
+          "status": "pass",
+          "ms": 277,
+          "calls": 4,
+          "bytes": 1221
+        },
+        {
+          "status": "pass",
+          "ms": 282,
+          "calls": 4,
+          "bytes": 1221
+        },
+        {
+          "status": "pass",
+          "ms": 277,
+          "calls": 4,
+          "bytes": 1221
+        },
+        {
+          "status": "pass",
+          "ms": 266,
+          "calls": 4,
+          "bytes": 1221
+        },
+        {
+          "status": "pass",
+          "ms": 276,
+          "calls": 4,
+          "bytes": 1221
+        },
+        {
+          "status": "pass",
+          "ms": 261,
+          "calls": 4,
+          "bytes": 1221
+        },
+        {
+          "status": "pass",
+          "ms": 261,
+          "calls": 4,
+          "bytes": 1221
+        },
+        {
+          "status": "pass",
+          "ms": 282,
+          "calls": 4,
+          "bytes": 1221
+        },
+        {
+          "status": "pass",
+          "ms": 271,
+          "calls": 4,
+          "bytes": 1221
+        }
+      ],
+      "history-back-forward": [
+        {
+          "status": "pass",
+          "ms": 215,
+          "calls": 3,
+          "bytes": 1578
+        },
+        {
+          "status": "pass",
+          "ms": 223,
+          "calls": 3,
+          "bytes": 1578
+        },
+        {
+          "status": "pass",
+          "ms": 218,
+          "calls": 3,
+          "bytes": 1578
+        },
+        {
+          "status": "pass",
+          "ms": 232,
+          "calls": 3,
+          "bytes": 1578
+        },
+        {
+          "status": "pass",
+          "ms": 215,
+          "calls": 3,
+          "bytes": 1578
+        },
+        {
+          "status": "pass",
+          "ms": 220,
+          "calls": 3,
+          "bytes": 1578
+        },
+        {
+          "status": "pass",
+          "ms": 218,
+          "calls": 3,
+          "bytes": 1578
+        },
+        {
+          "status": "pass",
+          "ms": 222,
+          "calls": 3,
+          "bytes": 1578
+        },
+        {
+          "status": "pass",
+          "ms": 216,
+          "calls": 3,
+          "bytes": 1578
+        },
+        {
+          "status": "pass",
+          "ms": 237,
+          "calls": 3,
+          "bytes": 1578
+        }
+      ],
+      "delayed-element": [
+        {
+          "status": "pass",
+          "ms": 704,
+          "calls": 2,
+          "bytes": 442
+        },
+        {
+          "status": "pass",
+          "ms": 694,
+          "calls": 2,
+          "bytes": 442
+        },
+        {
+          "status": "pass",
+          "ms": 698,
+          "calls": 2,
+          "bytes": 442
+        },
+        {
+          "status": "pass",
+          "ms": 702,
+          "calls": 2,
+          "bytes": 442
+        },
+        {
+          "status": "pass",
+          "ms": 695,
+          "calls": 2,
+          "bytes": 442
+        },
+        {
+          "status": "pass",
+          "ms": 698,
+          "calls": 2,
+          "bytes": 442
+        },
+        {
+          "status": "pass",
+          "ms": 694,
+          "calls": 2,
+          "bytes": 442
+        },
+        {
+          "status": "pass",
+          "ms": 692,
+          "calls": 2,
+          "bytes": 442
+        },
+        {
+          "status": "pass",
+          "ms": 696,
+          "calls": 2,
+          "bytes": 442
+        },
+        {
+          "status": "pass",
+          "ms": 698,
+          "calls": 2,
+          "bytes": 442
+        }
+      ],
+      "infinite-scroll": [
+        {
+          "status": "pass",
+          "ms": 41,
+          "calls": 3,
+          "bytes": 1033
+        },
+        {
+          "status": "pass",
+          "ms": 43,
+          "calls": 3,
+          "bytes": 1033
+        },
+        {
+          "status": "pass",
+          "ms": 42,
+          "calls": 3,
+          "bytes": 1033
+        },
+        {
+          "status": "pass",
+          "ms": 139,
+          "calls": 3,
+          "bytes": 1034
+        },
+        {
+          "status": "pass",
+          "ms": 44,
+          "calls": 3,
+          "bytes": 1033
+        },
+        {
+          "status": "pass",
+          "ms": 42,
+          "calls": 3,
+          "bytes": 1033
+        },
+        {
+          "status": "pass",
+          "ms": 41,
+          "calls": 3,
+          "bytes": 1033
+        },
+        {
+          "status": "pass",
+          "ms": 139,
+          "calls": 3,
+          "bytes": 1035
+        },
+        {
+          "status": "pass",
+          "ms": 42,
+          "calls": 3,
+          "bytes": 1033
+        },
+        {
+          "status": "pass",
+          "ms": 43,
+          "calls": 3,
+          "bytes": 1033
+        }
+      ],
+      "same-origin-iframe": [
+        {
+          "status": "fail",
+          "ms": 2071,
+          "calls": 3,
+          "bytes": 2108,
+          "error": "browser_act: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"FOCUS_MOVED\",\"actualFrameId\":0,\"error\":\"focus moved "
+        },
+        {
+          "status": "fail",
+          "ms": 2083,
+          "calls": 3,
+          "bytes": 2115,
+          "error": "browser_act: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"FOCUS_MOVED\",\"actualFrameId\":0,\"error\":\"focus moved "
+        },
+        {
+          "status": "fail",
+          "ms": 2072,
+          "calls": 3,
+          "bytes": 2115,
+          "error": "browser_act: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"FOCUS_MOVED\",\"actualFrameId\":0,\"error\":\"focus moved "
+        },
+        {
+          "status": "fail",
+          "ms": 2082,
+          "calls": 3,
+          "bytes": 2115,
+          "error": "browser_act: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"FOCUS_MOVED\",\"actualFrameId\":0,\"error\":\"focus moved "
+        },
+        {
+          "status": "fail",
+          "ms": 2094,
+          "calls": 3,
+          "bytes": 2115,
+          "error": "browser_act: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"FOCUS_MOVED\",\"actualFrameId\":0,\"error\":\"focus moved "
+        },
+        {
+          "status": "fail",
+          "ms": 2084,
+          "calls": 3,
+          "bytes": 2115,
+          "error": "browser_act: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"FOCUS_MOVED\",\"actualFrameId\":0,\"error\":\"focus moved "
+        },
+        {
+          "status": "fail",
+          "ms": 2081,
+          "calls": 3,
+          "bytes": 2115,
+          "error": "browser_act: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"FOCUS_MOVED\",\"actualFrameId\":0,\"error\":\"focus moved "
+        },
+        {
+          "status": "fail",
+          "ms": 2080,
+          "calls": 3,
+          "bytes": 2115,
+          "error": "browser_act: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"FOCUS_MOVED\",\"actualFrameId\":0,\"error\":\"focus moved "
+        },
+        {
+          "status": "fail",
+          "ms": 2086,
+          "calls": 3,
+          "bytes": 2115,
+          "error": "browser_act: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"FOCUS_MOVED\",\"actualFrameId\":0,\"error\":\"focus moved "
+        },
+        {
+          "status": "fail",
+          "ms": 2081,
+          "calls": 3,
+          "bytes": 2115,
+          "error": "browser_act: {\"instanceId\":\"standalone-faf0e95ac011\",\"mcpPolicy\":{\"mode\":\"auto\",\"allowContent\":false},\"ok\":false,\"code\":\"FOCUS_MOVED\",\"actualFrameId\":0,\"error\":\"focus moved "
+        }
+      ],
+      "oopif-cross-origin": [
+        {
+          "status": "pass",
+          "ms": 303,
+          "calls": 3,
+          "bytes": 1852
+        },
+        {
+          "status": "pass",
+          "ms": 289,
+          "calls": 3,
+          "bytes": 1858
+        },
+        {
+          "status": "pass",
+          "ms": 287,
+          "calls": 3,
+          "bytes": 1858
+        },
+        {
+          "status": "pass",
+          "ms": 316,
+          "calls": 3,
+          "bytes": 1858
+        },
+        {
+          "status": "pass",
+          "ms": 303,
+          "calls": 3,
+          "bytes": 1858
+        },
+        {
+          "status": "pass",
+          "ms": 321,
+          "calls": 3,
+          "bytes": 1858
+        },
+        {
+          "status": "pass",
+          "ms": 316,
+          "calls": 3,
+          "bytes": 1858
+        },
+        {
+          "status": "pass",
+          "ms": 308,
+          "calls": 3,
+          "bytes": 1858
+        },
+        {
+          "status": "pass",
+          "ms": 320,
+          "calls": 3,
+          "bytes": 1858
+        },
+        {
+          "status": "pass",
+          "ms": 339,
+          "calls": 3,
+          "bytes": 1858
+        }
+      ],
+      "nested-iframe": [
+        {
+          "status": "pass",
+          "ms": 372,
+          "calls": 3,
+          "bytes": 2166
+        },
+        {
+          "status": "pass",
+          "ms": 392,
+          "calls": 3,
+          "bytes": 2175
+        },
+        {
+          "status": "pass",
+          "ms": 381,
+          "calls": 3,
+          "bytes": 2175
+        },
+        {
+          "status": "pass",
+          "ms": 394,
+          "calls": 3,
+          "bytes": 2175
+        },
+        {
+          "status": "pass",
+          "ms": 385,
+          "calls": 3,
+          "bytes": 2175
+        },
+        {
+          "status": "pass",
+          "ms": 406,
+          "calls": 3,
+          "bytes": 2175
+        },
+        {
+          "status": "pass",
+          "ms": 379,
+          "calls": 3,
+          "bytes": 2175
+        },
+        {
+          "status": "pass",
+          "ms": 395,
+          "calls": 3,
+          "bytes": 2175
+        },
+        {
+          "status": "pass",
+          "ms": 390,
+          "calls": 3,
+          "bytes": 2175
+        },
+        {
+          "status": "pass",
+          "ms": 400,
+          "calls": 3,
+          "bytes": 2175
+        }
+      ],
+      "open-shadow-dom": [
+        {
+          "status": "pass",
+          "ms": 64,
+          "calls": 3,
+          "bytes": 1584
+        },
+        {
+          "status": "pass",
+          "ms": 57,
+          "calls": 3,
+          "bytes": 1584
+        },
+        {
+          "status": "pass",
+          "ms": 54,
+          "calls": 3,
+          "bytes": 1584
+        },
+        {
+          "status": "pass",
+          "ms": 60,
+          "calls": 3,
+          "bytes": 1584
+        },
+        {
+          "status": "pass",
+          "ms": 55,
+          "calls": 3,
+          "bytes": 1584
+        },
+        {
+          "status": "pass",
+          "ms": 53,
+          "calls": 3,
+          "bytes": 1584
+        },
+        {
+          "status": "pass",
+          "ms": 59,
+          "calls": 3,
+          "bytes": 1584
+        },
+        {
+          "status": "pass",
+          "ms": 66,
+          "calls": 3,
+          "bytes": 1584
+        },
+        {
+          "status": "pass",
+          "ms": 56,
+          "calls": 3,
+          "bytes": 1584
+        },
+        {
+          "status": "pass",
+          "ms": 53,
+          "calls": 3,
+          "bytes": 1584
+        }
+      ],
+      "long-page-snapshot": [
+        {
+          "status": "pass",
+          "ms": 66,
+          "calls": 3,
+          "bytes": 30323
+        },
+        {
+          "status": "pass",
+          "ms": 58,
+          "calls": 3,
+          "bytes": 30323
+        },
+        {
+          "status": "pass",
+          "ms": 62,
+          "calls": 3,
+          "bytes": 30323
+        },
+        {
+          "status": "pass",
+          "ms": 63,
+          "calls": 3,
+          "bytes": 30323
+        },
+        {
+          "status": "pass",
+          "ms": 61,
+          "calls": 3,
+          "bytes": 30323
+        },
+        {
+          "status": "pass",
+          "ms": 62,
+          "calls": 3,
+          "bytes": 30323
+        },
+        {
+          "status": "pass",
+          "ms": 59,
+          "calls": 3,
+          "bytes": 30323
+        },
+        {
+          "status": "pass",
+          "ms": 66,
+          "calls": 3,
+          "bytes": 30323
+        },
+        {
+          "status": "pass",
+          "ms": 64,
+          "calls": 3,
+          "bytes": 30323
+        },
+        {
+          "status": "pass",
+          "ms": 65,
+          "calls": 3,
+          "bytes": 30323
+        }
+      ],
+      "network-read": [
+        {
+          "status": "pass",
+          "ms": 238,
+          "calls": 2,
+          "bytes": 20518
+        },
+        {
+          "status": "pass",
+          "ms": 239,
+          "calls": 2,
+          "bytes": 20540
+        },
+        {
+          "status": "pass",
+          "ms": 233,
+          "calls": 2,
+          "bytes": 20108
+        },
+        {
+          "status": "pass",
+          "ms": 240,
+          "calls": 2,
+          "bytes": 20540
+        },
+        {
+          "status": "pass",
+          "ms": 232,
+          "calls": 2,
+          "bytes": 20108
+        },
+        {
+          "status": "pass",
+          "ms": 241,
+          "calls": 2,
+          "bytes": 20540
+        },
+        {
+          "status": "pass",
+          "ms": 233,
+          "calls": 2,
+          "bytes": 20539
+        },
+        {
+          "status": "pass",
+          "ms": 241,
+          "calls": 2,
+          "bytes": 20540
+        },
+        {
+          "status": "pass",
+          "ms": 243,
+          "calls": 2,
+          "bytes": 20108
+        },
+        {
+          "status": "pass",
+          "ms": 240,
+          "calls": 2,
+          "bytes": 20540
+        }
+      ],
+      "console-read": [
+        {
+          "status": "pass",
+          "ms": 127,
+          "calls": 1,
+          "bytes": 737
+        },
+        {
+          "status": "pass",
+          "ms": 129,
+          "calls": 1,
+          "bytes": 1061
+        },
+        {
+          "status": "pass",
+          "ms": 130,
+          "calls": 1,
+          "bytes": 1385
+        },
+        {
+          "status": "pass",
+          "ms": 127,
+          "calls": 1,
+          "bytes": 1709
+        },
+        {
+          "status": "pass",
+          "ms": 129,
+          "calls": 1,
+          "bytes": 2034
+        },
+        {
+          "status": "pass",
+          "ms": 127,
+          "calls": 1,
+          "bytes": 2358
+        },
+        {
+          "status": "pass",
+          "ms": 128,
+          "calls": 1,
+          "bytes": 2682
+        },
+        {
+          "status": "pass",
+          "ms": 127,
+          "calls": 1,
+          "bytes": 3006
+        },
+        {
+          "status": "pass",
+          "ms": 126,
+          "calls": 1,
+          "bytes": 3330
+        },
+        {
+          "status": "pass",
+          "ms": 128,
+          "calls": 1,
+          "bytes": 3654
+        }
+      ],
+      "screenshot": [
+        {
+          "status": "pass",
+          "ms": 47,
+          "calls": 1,
+          "bytes": 13633
+        },
+        {
+          "status": "pass",
+          "ms": 47,
+          "calls": 1,
+          "bytes": 13633
+        },
+        {
+          "status": "pass",
+          "ms": 40,
+          "calls": 1,
+          "bytes": 13633
+        },
+        {
+          "status": "pass",
+          "ms": 43,
+          "calls": 1,
+          "bytes": 13633
+        },
+        {
+          "status": "pass",
+          "ms": 40,
+          "calls": 1,
+          "bytes": 13633
+        },
+        {
+          "status": "pass",
+          "ms": 40,
+          "calls": 1,
+          "bytes": 13633
+        },
+        {
+          "status": "pass",
+          "ms": 42,
+          "calls": 1,
+          "bytes": 13633
+        },
+        {
+          "status": "pass",
+          "ms": 44,
+          "calls": 1,
+          "bytes": 13633
+        },
+        {
+          "status": "pass",
+          "ms": 49,
+          "calls": 1,
+          "bytes": 13633
+        },
+        {
+          "status": "pass",
+          "ms": 50,
+          "calls": 1,
+          "bytes": 13633
+        }
+      ],
+      "stale-ref-recovery": [
+        {
+          "status": "pass",
+          "ms": 74,
+          "calls": 5,
+          "bytes": 3078
+        },
+        {
+          "status": "pass",
+          "ms": 63,
+          "calls": 5,
+          "bytes": 3078
+        },
+        {
+          "status": "pass",
+          "ms": 61,
+          "calls": 5,
+          "bytes": 3078
+        },
+        {
+          "status": "pass",
+          "ms": 59,
+          "calls": 5,
+          "bytes": 3078
+        },
+        {
+          "status": "pass",
+          "ms": 61,
+          "calls": 5,
+          "bytes": 3078
+        },
+        {
+          "status": "pass",
+          "ms": 63,
+          "calls": 5,
+          "bytes": 3078
+        },
+        {
+          "status": "pass",
+          "ms": 54,
+          "calls": 5,
+          "bytes": 3078
+        },
+        {
+          "status": "pass",
+          "ms": 62,
+          "calls": 5,
+          "bytes": 3078
+        },
+        {
+          "status": "pass",
+          "ms": 60,
+          "calls": 5,
+          "bytes": 3078
+        },
+        {
+          "status": "pass",
+          "ms": 60,
+          "calls": 5,
+          "bytes": 3078
+        }
+      ]
+    },
+    "playwright": {
+      "form-fill-submit": [
+        {
+          "status": "pass",
+          "ms": 1112,
+          "calls": 4,
+          "bytes": 873
+        },
+        {
+          "status": "pass",
+          "ms": 624,
+          "calls": 4,
+          "bytes": 854
+        },
+        {
+          "status": "pass",
+          "ms": 628,
+          "calls": 4,
+          "bytes": 854
+        },
+        {
+          "status": "pass",
+          "ms": 620,
+          "calls": 4,
+          "bytes": 856
+        },
+        {
+          "status": "pass",
+          "ms": 625,
+          "calls": 4,
+          "bytes": 860
+        },
+        {
+          "status": "pass",
+          "ms": 627,
+          "calls": 4,
+          "bytes": 860
+        },
+        {
+          "status": "pass",
+          "ms": 640,
+          "calls": 4,
+          "bytes": 860
+        },
+        {
+          "status": "pass",
+          "ms": 625,
+          "calls": 4,
+          "bytes": 860
+        },
+        {
+          "status": "pass",
+          "ms": 623,
+          "calls": 4,
+          "bytes": 860
+        },
+        {
+          "status": "pass",
+          "ms": 621,
+          "calls": 4,
+          "bytes": 860
+        }
+      ],
+      "react-controlled": [
+        {
+          "status": "pass",
+          "ms": 69,
+          "calls": 2,
+          "bytes": 380
+        },
+        {
+          "status": "pass",
+          "ms": 60,
+          "calls": 2,
+          "bytes": 383
+        },
+        {
+          "status": "pass",
+          "ms": 67,
+          "calls": 2,
+          "bytes": 383
+        },
+        {
+          "status": "pass",
+          "ms": 63,
+          "calls": 2,
+          "bytes": 384
+        },
+        {
+          "status": "pass",
+          "ms": 62,
+          "calls": 2,
+          "bytes": 386
+        },
+        {
+          "status": "pass",
+          "ms": 65,
+          "calls": 2,
+          "bytes": 386
+        },
+        {
+          "status": "pass",
+          "ms": 68,
+          "calls": 2,
+          "bytes": 386
+        },
+        {
+          "status": "pass",
+          "ms": 62,
+          "calls": 2,
+          "bytes": 386
+        },
+        {
+          "status": "pass",
+          "ms": 63,
+          "calls": 2,
+          "bytes": 386
+        },
+        {
+          "status": "pass",
+          "ms": 61,
+          "calls": 2,
+          "bytes": 386
+        }
+      ],
+      "contenteditable": [
+        {
+          "status": "pass",
+          "ms": 62,
+          "calls": 2,
+          "bytes": 329
+        },
+        {
+          "status": "pass",
+          "ms": 64,
+          "calls": 2,
+          "bytes": 331
+        },
+        {
+          "status": "pass",
+          "ms": 59,
+          "calls": 2,
+          "bytes": 331
+        },
+        {
+          "status": "pass",
+          "ms": 61,
+          "calls": 2,
+          "bytes": 332
+        },
+        {
+          "status": "pass",
+          "ms": 59,
+          "calls": 2,
+          "bytes": 333
+        },
+        {
+          "status": "pass",
+          "ms": 60,
+          "calls": 2,
+          "bytes": 333
+        },
+        {
+          "status": "pass",
+          "ms": 66,
+          "calls": 2,
+          "bytes": 333
+        },
+        {
+          "status": "pass",
+          "ms": 3567,
+          "calls": 2,
+          "bytes": 333
+        },
+        {
+          "status": "pass",
+          "ms": 58,
+          "calls": 2,
+          "bytes": 333
+        },
+        {
+          "status": "pass",
+          "ms": 62,
+          "calls": 2,
+          "bytes": 333
+        }
+      ],
+      "select-option": [
+        {
+          "status": "pass",
+          "ms": 71,
+          "calls": 2,
+          "bytes": 604
+        },
+        {
+          "status": "pass",
+          "ms": 66,
+          "calls": 2,
+          "bytes": 608
+        },
+        {
+          "status": "pass",
+          "ms": 67,
+          "calls": 2,
+          "bytes": 608
+        },
+        {
+          "status": "pass",
+          "ms": 65,
+          "calls": 2,
+          "bytes": 610
+        },
+        {
+          "status": "pass",
+          "ms": 61,
+          "calls": 2,
+          "bytes": 612
+        },
+        {
+          "status": "pass",
+          "ms": 67,
+          "calls": 2,
+          "bytes": 612
+        },
+        {
+          "status": "pass",
+          "ms": 75,
+          "calls": 2,
+          "bytes": 612
+        },
+        {
+          "status": "pass",
+          "ms": 2487,
+          "calls": 2,
+          "bytes": 612
+        },
+        {
+          "status": "pass",
+          "ms": 62,
+          "calls": 2,
+          "bytes": 612
+        },
+        {
+          "status": "pass",
+          "ms": 64,
+          "calls": 2,
+          "bytes": 612
+        }
+      ],
+      "checkbox-toggle": [
+        {
+          "status": "pass",
+          "ms": 2114,
+          "calls": 3,
+          "bytes": 858
+        },
+        {
+          "status": "pass",
+          "ms": 2116,
+          "calls": 3,
+          "bytes": 863
+        },
+        {
+          "status": "pass",
+          "ms": 2118,
+          "calls": 3,
+          "bytes": 863
+        },
+        {
+          "status": "pass",
+          "ms": 2125,
+          "calls": 3,
+          "bytes": 866
+        },
+        {
+          "status": "pass",
+          "ms": 2124,
+          "calls": 3,
+          "bytes": 868
+        },
+        {
+          "status": "pass",
+          "ms": 2134,
+          "calls": 3,
+          "bytes": 868
+        },
+        {
+          "status": "pass",
+          "ms": 2138,
+          "calls": 3,
+          "bytes": 868
+        },
+        {
+          "status": "pass",
+          "ms": 2432,
+          "calls": 3,
+          "bytes": 868
+        },
+        {
+          "status": "pass",
+          "ms": 2117,
+          "calls": 3,
+          "bytes": 868
+        },
+        {
+          "status": "pass",
+          "ms": 2139,
+          "calls": 3,
+          "bytes": 868
+        }
+      ],
+      "file-upload": [
+        {
+          "status": "pass",
+          "ms": 1100,
+          "calls": 3,
+          "bytes": 961
+        },
+        {
+          "status": "pass",
+          "ms": 1097,
+          "calls": 3,
+          "bytes": 963
+        },
+        {
+          "status": "pass",
+          "ms": 1091,
+          "calls": 3,
+          "bytes": 963
+        },
+        {
+          "status": "pass",
+          "ms": 1102,
+          "calls": 3,
+          "bytes": 965
+        },
+        {
+          "status": "pass",
+          "ms": 1106,
+          "calls": 3,
+          "bytes": 967
+        },
+        {
+          "status": "pass",
+          "ms": 1099,
+          "calls": 3,
+          "bytes": 967
+        },
+        {
+          "status": "pass",
+          "ms": 1098,
+          "calls": 3,
+          "bytes": 967
+        },
+        {
+          "status": "pass",
+          "ms": 1381,
+          "calls": 3,
+          "bytes": 967
+        },
+        {
+          "status": "pass",
+          "ms": 1093,
+          "calls": 3,
+          "bytes": 967
+        },
+        {
+          "status": "pass",
+          "ms": 1086,
+          "calls": 3,
+          "bytes": 967
+        }
+      ],
+      "drag-and-drop": [
+        {
+          "status": "pass",
+          "ms": 1120,
+          "calls": 2,
+          "bytes": 586
+        },
+        {
+          "status": "pass",
+          "ms": 1122,
+          "calls": 2,
+          "bytes": 589
+        },
+        {
+          "status": "pass",
+          "ms": 1122,
+          "calls": 2,
+          "bytes": 589
+        },
+        {
+          "status": "pass",
+          "ms": 1121,
+          "calls": 2,
+          "bytes": 592
+        },
+        {
+          "status": "pass",
+          "ms": 1095,
+          "calls": 2,
+          "bytes": 595
+        },
+        {
+          "status": "pass",
+          "ms": 1114,
+          "calls": 2,
+          "bytes": 595
+        },
+        {
+          "status": "pass",
+          "ms": 1117,
+          "calls": 2,
+          "bytes": 595
+        },
+        {
+          "status": "pass",
+          "ms": 2006,
+          "calls": 2,
+          "bytes": 595
+        },
+        {
+          "status": "pass",
+          "ms": 1111,
+          "calls": 2,
+          "bytes": 595
+        },
+        {
+          "status": "pass",
+          "ms": 1123,
+          "calls": 2,
+          "bytes": 595
+        }
+      ],
+      "keyboard-combos": [
+        {
+          "status": "pass",
+          "ms": 586,
+          "calls": 5,
+          "bytes": 934
+        },
+        {
+          "status": "pass",
+          "ms": 584,
+          "calls": 5,
+          "bytes": 937
+        },
+        {
+          "status": "pass",
+          "ms": 595,
+          "calls": 5,
+          "bytes": 937
+        },
+        {
+          "status": "pass",
+          "ms": 585,
+          "calls": 5,
+          "bytes": 939
+        },
+        {
+          "status": "pass",
+          "ms": 590,
+          "calls": 5,
+          "bytes": 942
+        },
+        {
+          "status": "pass",
+          "ms": 592,
+          "calls": 5,
+          "bytes": 942
+        },
+        {
+          "status": "pass",
+          "ms": 609,
+          "calls": 5,
+          "bytes": 942
+        },
+        {
+          "status": "pass",
+          "ms": 1183,
+          "calls": 5,
+          "bytes": 942
+        },
+        {
+          "status": "pass",
+          "ms": 577,
+          "calls": 5,
+          "bytes": 942
+        },
+        {
+          "status": "pass",
+          "ms": 586,
+          "calls": 5,
+          "bytes": 942
+        }
+      ],
+      "hover-menu": [
+        {
+          "status": "pass",
+          "ms": 1120,
+          "calls": 4,
+          "bytes": 1035
+        },
+        {
+          "status": "pass",
+          "ms": 1101,
+          "calls": 4,
+          "bytes": 1039
+        },
+        {
+          "status": "pass",
+          "ms": 1120,
+          "calls": 4,
+          "bytes": 1039
+        },
+        {
+          "status": "pass",
+          "ms": 1127,
+          "calls": 4,
+          "bytes": 1043
+        },
+        {
+          "status": "pass",
+          "ms": 1123,
+          "calls": 4,
+          "bytes": 1047
+        },
+        {
+          "status": "pass",
+          "ms": 1110,
+          "calls": 4,
+          "bytes": 1047
+        },
+        {
+          "status": "pass",
+          "ms": 1112,
+          "calls": 4,
+          "bytes": 1047
+        },
+        {
+          "status": "pass",
+          "ms": 1093,
+          "calls": 4,
+          "bytes": 1047
+        },
+        {
+          "status": "pass",
+          "ms": 1119,
+          "calls": 4,
+          "bytes": 1047
+        },
+        {
+          "status": "pass",
+          "ms": 1117,
+          "calls": 4,
+          "bytes": 1047
+        }
+      ],
+      "js-dialog": [
+        {
+          "status": "pass",
+          "ms": 1094,
+          "calls": 3,
+          "bytes": 689
+        },
+        {
+          "status": "pass",
+          "ms": 1070,
+          "calls": 3,
+          "bytes": 689
+        },
+        {
+          "status": "pass",
+          "ms": 1096,
+          "calls": 3,
+          "bytes": 690
+        },
+        {
+          "status": "pass",
+          "ms": 1085,
+          "calls": 3,
+          "bytes": 690
+        },
+        {
+          "status": "pass",
+          "ms": 1091,
+          "calls": 3,
+          "bytes": 691
+        },
+        {
+          "status": "pass",
+          "ms": 1089,
+          "calls": 3,
+          "bytes": 691
+        },
+        {
+          "status": "pass",
+          "ms": 1092,
+          "calls": 3,
+          "bytes": 691
+        },
+        {
+          "status": "pass",
+          "ms": 1066,
+          "calls": 3,
+          "bytes": 691
+        },
+        {
+          "status": "pass",
+          "ms": 1081,
+          "calls": 3,
+          "bytes": 691
+        },
+        {
+          "status": "pass",
+          "ms": 1084,
+          "calls": 3,
+          "bytes": 691
+        }
+      ],
+      "new-tab-popup": [
+        {
+          "status": "pass",
+          "ms": 1854,
+          "calls": 7,
+          "bytes": 2044
+        },
+        {
+          "status": "pass",
+          "ms": 1830,
+          "calls": 7,
+          "bytes": 2044
+        },
+        {
+          "status": "pass",
+          "ms": 1870,
+          "calls": 7,
+          "bytes": 2048
+        },
+        {
+          "status": "pass",
+          "ms": 1877,
+          "calls": 7,
+          "bytes": 2048
+        },
+        {
+          "status": "pass",
+          "ms": 1855,
+          "calls": 7,
+          "bytes": 2049
+        },
+        {
+          "status": "pass",
+          "ms": 1827,
+          "calls": 7,
+          "bytes": 2049
+        },
+        {
+          "status": "pass",
+          "ms": 1860,
+          "calls": 7,
+          "bytes": 2049
+        },
+        {
+          "status": "pass",
+          "ms": 1834,
+          "calls": 7,
+          "bytes": 2049
+        },
+        {
+          "status": "pass",
+          "ms": 1867,
+          "calls": 7,
+          "bytes": 2049
+        },
+        {
+          "status": "pass",
+          "ms": 1846,
+          "calls": 7,
+          "bytes": 2049
+        }
+      ],
+      "history-back-forward": [
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes browser_navigate_back but no browser_navigate_forward tool",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes browser_navigate_back but no browser_navigate_forward tool",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes browser_navigate_back but no browser_navigate_forward tool",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes browser_navigate_back but no browser_navigate_forward tool",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes browser_navigate_back but no browser_navigate_forward tool",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes browser_navigate_back but no browser_navigate_forward tool",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes browser_navigate_back but no browser_navigate_forward tool",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes browser_navigate_back but no browser_navigate_forward tool",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes browser_navigate_back but no browser_navigate_forward tool",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes browser_navigate_back but no browser_navigate_forward tool",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        }
+      ],
+      "delayed-element": [
+        {
+          "status": "pass",
+          "ms": 1919,
+          "calls": 3,
+          "bytes": 834
+        },
+        {
+          "status": "pass",
+          "ms": 1905,
+          "calls": 3,
+          "bytes": 834
+        },
+        {
+          "status": "pass",
+          "ms": 1926,
+          "calls": 3,
+          "bytes": 837
+        },
+        {
+          "status": "pass",
+          "ms": 1907,
+          "calls": 3,
+          "bytes": 837
+        },
+        {
+          "status": "pass",
+          "ms": 1910,
+          "calls": 3,
+          "bytes": 838
+        },
+        {
+          "status": "pass",
+          "ms": 1905,
+          "calls": 3,
+          "bytes": 838
+        },
+        {
+          "status": "pass",
+          "ms": 1919,
+          "calls": 3,
+          "bytes": 838
+        },
+        {
+          "status": "pass",
+          "ms": 1903,
+          "calls": 3,
+          "bytes": 838
+        },
+        {
+          "status": "pass",
+          "ms": 1919,
+          "calls": 3,
+          "bytes": 838
+        },
+        {
+          "status": "pass",
+          "ms": 1909,
+          "calls": 3,
+          "bytes": 838
+        }
+      ],
+      "infinite-scroll": [
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes no dedicated scroll tool (requires browser_evaluate or mouse wheel via run_code_unsafe)",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes no dedicated scroll tool (requires browser_evaluate or mouse wheel via run_code_unsafe)",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes no dedicated scroll tool (requires browser_evaluate or mouse wheel via run_code_unsafe)",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes no dedicated scroll tool (requires browser_evaluate or mouse wheel via run_code_unsafe)",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes no dedicated scroll tool (requires browser_evaluate or mouse wheel via run_code_unsafe)",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes no dedicated scroll tool (requires browser_evaluate or mouse wheel via run_code_unsafe)",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes no dedicated scroll tool (requires browser_evaluate or mouse wheel via run_code_unsafe)",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes no dedicated scroll tool (requires browser_evaluate or mouse wheel via run_code_unsafe)",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes no dedicated scroll tool (requires browser_evaluate or mouse wheel via run_code_unsafe)",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        },
+        {
+          "status": "unsupported",
+          "reason": "@playwright/mcp 0.0.88 exposes no dedicated scroll tool (requires browser_evaluate or mouse wheel via run_code_unsafe)",
+          "ms": 0,
+          "calls": 0,
+          "bytes": 0
+        }
+      ],
+      "same-origin-iframe": [
+        {
+          "status": "pass",
+          "ms": 1155,
+          "calls": 3,
+          "bytes": 975
+        },
+        {
+          "status": "pass",
+          "ms": 1144,
+          "calls": 3,
+          "bytes": 975
+        },
+        {
+          "status": "pass",
+          "ms": 1152,
+          "calls": 3,
+          "bytes": 977
+        },
+        {
+          "status": "pass",
+          "ms": 1152,
+          "calls": 3,
+          "bytes": 977
+        },
+        {
+          "status": "pass",
+          "ms": 1148,
+          "calls": 3,
+          "bytes": 983
+        },
+        {
+          "status": "pass",
+          "ms": 1152,
+          "calls": 3,
+          "bytes": 983
+        },
+        {
+          "status": "pass",
+          "ms": 1177,
+          "calls": 3,
+          "bytes": 983
+        },
+        {
+          "status": "pass",
+          "ms": 1135,
+          "calls": 3,
+          "bytes": 983
+        },
+        {
+          "status": "pass",
+          "ms": 1133,
+          "calls": 3,
+          "bytes": 983
+        },
+        {
+          "status": "pass",
+          "ms": 1137,
+          "calls": 3,
+          "bytes": 983
+        }
+      ],
+      "oopif-cross-origin": [
+        {
+          "status": "pass",
+          "ms": 1376,
+          "calls": 3,
+          "bytes": 977
+        },
+        {
+          "status": "pass",
+          "ms": 1377,
+          "calls": 3,
+          "bytes": 977
+        },
+        {
+          "status": "pass",
+          "ms": 1371,
+          "calls": 3,
+          "bytes": 979
+        },
+        {
+          "status": "pass",
+          "ms": 1387,
+          "calls": 3,
+          "bytes": 979
+        },
+        {
+          "status": "pass",
+          "ms": 1389,
+          "calls": 3,
+          "bytes": 985
+        },
+        {
+          "status": "pass",
+          "ms": 1380,
+          "calls": 3,
+          "bytes": 985
+        },
+        {
+          "status": "pass",
+          "ms": 1386,
+          "calls": 3,
+          "bytes": 985
+        },
+        {
+          "status": "pass",
+          "ms": 1380,
+          "calls": 3,
+          "bytes": 985
+        },
+        {
+          "status": "pass",
+          "ms": 1362,
+          "calls": 3,
+          "bytes": 985
+        },
+        {
+          "status": "pass",
+          "ms": 1379,
+          "calls": 3,
+          "bytes": 985
+        }
+      ],
+      "nested-iframe": [
+        {
+          "status": "pass",
+          "ms": 1486,
+          "calls": 3,
+          "bytes": 1255
+        },
+        {
+          "status": "pass",
+          "ms": 1459,
+          "calls": 3,
+          "bytes": 1255
+        },
+        {
+          "status": "pass",
+          "ms": 1475,
+          "calls": 3,
+          "bytes": 1257
+        },
+        {
+          "status": "pass",
+          "ms": 1497,
+          "calls": 3,
+          "bytes": 1257
+        },
+        {
+          "status": "pass",
+          "ms": 1460,
+          "calls": 3,
+          "bytes": 1266
+        },
+        {
+          "status": "pass",
+          "ms": 1463,
+          "calls": 3,
+          "bytes": 1266
+        },
+        {
+          "status": "pass",
+          "ms": 1478,
+          "calls": 3,
+          "bytes": 1266
+        },
+        {
+          "status": "pass",
+          "ms": 1474,
+          "calls": 3,
+          "bytes": 1266
+        },
+        {
+          "status": "pass",
+          "ms": 1472,
+          "calls": 3,
+          "bytes": 1266
+        },
+        {
+          "status": "pass",
+          "ms": 1483,
+          "calls": 3,
+          "bytes": 1266
+        }
+      ],
+      "open-shadow-dom": [
+        {
+          "status": "pass",
+          "ms": 1100,
+          "calls": 3,
+          "bytes": 712
+        },
+        {
+          "status": "pass",
+          "ms": 1096,
+          "calls": 3,
+          "bytes": 712
+        },
+        {
+          "status": "pass",
+          "ms": 1112,
+          "calls": 3,
+          "bytes": 714
+        },
+        {
+          "status": "pass",
+          "ms": 1116,
+          "calls": 3,
+          "bytes": 714
+        },
+        {
+          "status": "pass",
+          "ms": 1104,
+          "calls": 3,
+          "bytes": 717
+        },
+        {
+          "status": "pass",
+          "ms": 1114,
+          "calls": 3,
+          "bytes": 717
+        },
+        {
+          "status": "pass",
+          "ms": 1122,
+          "calls": 3,
+          "bytes": 717
+        },
+        {
+          "status": "pass",
+          "ms": 1116,
+          "calls": 3,
+          "bytes": 717
+        },
+        {
+          "status": "pass",
+          "ms": 1107,
+          "calls": 3,
+          "bytes": 717
+        },
+        {
+          "status": "pass",
+          "ms": 1108,
+          "calls": 3,
+          "bytes": 717
+        }
+      ],
+      "long-page-snapshot": [
+        {
+          "status": "pass",
+          "ms": 105,
+          "calls": 1,
+          "bytes": 46552
+        },
+        {
+          "status": "pass",
+          "ms": 110,
+          "calls": 1,
+          "bytes": 46552
+        },
+        {
+          "status": "pass",
+          "ms": 101,
+          "calls": 1,
+          "bytes": 46553
+        },
+        {
+          "status": "pass",
+          "ms": 113,
+          "calls": 1,
+          "bytes": 46553
+        },
+        {
+          "status": "pass",
+          "ms": 101,
+          "calls": 1,
+          "bytes": 47763
+        },
+        {
+          "status": "pass",
+          "ms": 123,
+          "calls": 1,
+          "bytes": 47763
+        },
+        {
+          "status": "pass",
+          "ms": 101,
+          "calls": 1,
+          "bytes": 47763
+        },
+        {
+          "status": "pass",
+          "ms": 107,
+          "calls": 1,
+          "bytes": 47763
+        },
+        {
+          "status": "pass",
+          "ms": 102,
+          "calls": 1,
+          "bytes": 47763
+        },
+        {
+          "status": "pass",
+          "ms": 116,
+          "calls": 1,
+          "bytes": 47763
+        }
+      ],
+      "network-read": [
+        {
+          "status": "pass",
+          "ms": 1286,
+          "calls": 3,
+          "bytes": 788
+        },
+        {
+          "status": "pass",
+          "ms": 1283,
+          "calls": 3,
+          "bytes": 789
+        },
+        {
+          "status": "pass",
+          "ms": 1288,
+          "calls": 3,
+          "bytes": 791
+        },
+        {
+          "status": "pass",
+          "ms": 1280,
+          "calls": 3,
+          "bytes": 794
+        },
+        {
+          "status": "pass",
+          "ms": 1293,
+          "calls": 3,
+          "bytes": 794
+        },
+        {
+          "status": "pass",
+          "ms": 1299,
+          "calls": 3,
+          "bytes": 794
+        },
+        {
+          "status": "pass",
+          "ms": 1266,
+          "calls": 3,
+          "bytes": 794
+        },
+        {
+          "status": "pass",
+          "ms": 1272,
+          "calls": 3,
+          "bytes": 794
+        },
+        {
+          "status": "pass",
+          "ms": 1285,
+          "calls": 3,
+          "bytes": 794
+        },
+        {
+          "status": "pass",
+          "ms": 1272,
+          "calls": 3,
+          "bytes": 794
+        }
+      ],
+      "console-read": [
+        {
+          "status": "pass",
+          "ms": 152,
+          "calls": 1,
+          "bytes": 247
+        },
+        {
+          "status": "pass",
+          "ms": 150,
+          "calls": 1,
+          "bytes": 247
+        },
+        {
+          "status": "pass",
+          "ms": 140,
+          "calls": 1,
+          "bytes": 247
+        },
+        {
+          "status": "pass",
+          "ms": 152,
+          "calls": 1,
+          "bytes": 247
+        },
+        {
+          "status": "pass",
+          "ms": 139,
+          "calls": 1,
+          "bytes": 247
+        },
+        {
+          "status": "pass",
+          "ms": 147,
+          "calls": 1,
+          "bytes": 247
+        },
+        {
+          "status": "pass",
+          "ms": 140,
+          "calls": 1,
+          "bytes": 247
+        },
+        {
+          "status": "pass",
+          "ms": 150,
+          "calls": 1,
+          "bytes": 247
+        },
+        {
+          "status": "pass",
+          "ms": 138,
+          "calls": 1,
+          "bytes": 247
+        },
+        {
+          "status": "pass",
+          "ms": 148,
+          "calls": 1,
+          "bytes": 247
+        }
+      ],
+      "screenshot": [
+        {
+          "status": "pass",
+          "ms": 65,
+          "calls": 1,
+          "bytes": 13884
+        },
+        {
+          "status": "pass",
+          "ms": 61,
+          "calls": 1,
+          "bytes": 13884
+        },
+        {
+          "status": "pass",
+          "ms": 58,
+          "calls": 1,
+          "bytes": 13884
+        },
+        {
+          "status": "pass",
+          "ms": 61,
+          "calls": 1,
+          "bytes": 13884
+        },
+        {
+          "status": "pass",
+          "ms": 57,
+          "calls": 1,
+          "bytes": 13884
+        },
+        {
+          "status": "pass",
+          "ms": 61,
+          "calls": 1,
+          "bytes": 13884
+        },
+        {
+          "status": "pass",
+          "ms": 58,
+          "calls": 1,
+          "bytes": 13884
+        },
+        {
+          "status": "pass",
+          "ms": 56,
+          "calls": 1,
+          "bytes": 13884
+        },
+        {
+          "status": "pass",
+          "ms": 58,
+          "calls": 1,
+          "bytes": 13884
+        },
+        {
+          "status": "pass",
+          "ms": 86,
+          "calls": 1,
+          "bytes": 13884
+        }
+      ],
+      "stale-ref-recovery": [
+        {
+          "status": "pass",
+          "ms": 1624,
+          "calls": 5,
+          "bytes": 1258
+        },
+        {
+          "status": "pass",
+          "ms": 1620,
+          "calls": 5,
+          "bytes": 1258
+        },
+        {
+          "status": "pass",
+          "ms": 1604,
+          "calls": 5,
+          "bytes": 1262
+        },
+        {
+          "status": "pass",
+          "ms": 1613,
+          "calls": 5,
+          "bytes": 1269
+        },
+        {
+          "status": "pass",
+          "ms": 1637,
+          "calls": 5,
+          "bytes": 1269
+        },
+        {
+          "status": "pass",
+          "ms": 1618,
+          "calls": 5,
+          "bytes": 1269
+        },
+        {
+          "status": "pass",
+          "ms": 1616,
+          "calls": 5,
+          "bytes": 1269
+        },
+        {
+          "status": "pass",
+          "ms": 1614,
+          "calls": 5,
+          "bytes": 1269
+        },
+        {
+          "status": "pass",
+          "ms": 1609,
+          "calls": 5,
+          "bytes": 1269
+        },
+        {
+          "status": "pass",
+          "ms": 1630,
+          "calls": 5,
+          "bytes": 1269
+        }
+      ]
+    }
+  }
+}

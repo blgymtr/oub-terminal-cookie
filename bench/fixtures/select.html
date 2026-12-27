@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Select</title><script src="/bench/beacon.js"></script></head><body>
+<label for="sel">Role</label>
+<select id="sel"><option value="viewer">Viewer</option><option value="editor">Editor</option><option value="admin">Admin</option></select>
+<script>
+document.getElementById('sel').addEventListener('change', (e) => {
+  window.__benchSend('select', e.target.value, true);
+});
+</script></body></html>

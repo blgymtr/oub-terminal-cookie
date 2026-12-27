@@ -1,0 +1,9 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Checkbox</title><script src="/bench/beacon.js"></script></head><body>
+<label><input id="chk" type="checkbox"> Enable Option</label>
+<script>
+const log = [];
+document.getElementById('chk').addEventListener('change', (e) => {
+  log.push(Boolean(e.target.checked));
+  window.__benchSend('checkbox', log.slice(), true);
+});
+</script></body></html>

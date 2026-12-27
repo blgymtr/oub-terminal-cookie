@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>React</title><script src="/bench/beacon.js"></script></head><body>
+<label for="r-inp">React Input</label><input id="r-inp" type="text">
+<div id="r-state"></div>
+<script>
+const el = document.getElementById('r-inp');
+const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+let state = '';
+Object.defineProperty(el, 'value', { get() { return desc.get.call(this); }, set(v) { desc.set.call(this, v); } });
+el.addEventListener('input', () => { state = el.value; document.getElementById('r-state').textContent = state; window.__benchSend('react', state, true); });
+</script></body></html>

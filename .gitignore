@@ -11,5 +11,6 @@ auto-config.json
 # dependencies & OS files
 node_modules/
 oob-files/
+bench/.playwright-mcp/
 .DS_Store
 Thumbs.db

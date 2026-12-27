@@ -1,0 +1,13 @@
+{
+  "name": "oub-cookie-benchmark",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated reproducible benchmark comparing OUB Cookie MCP v2.1 against @playwright/mcp over stdio JSON-RPC.",
+  "scripts": {
+    "bench": "node run.mjs"
+  },
+  "dependencies": {
+    "@playwright/mcp": "0.0.88"
+  }
+}

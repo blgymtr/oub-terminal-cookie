@@ -1,0 +1,9 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Network</title></head><body>
+<h1>Network Capture</h1><button id="net-btn" type="button">Fetch Secret</button><div id="net-out"></div>
+<script>
+document.getElementById('net-btn').addEventListener('click', async () => {
+  const r = await fetch('/api/bench/secret-item?tag=BENCH_NET_42');
+  const j = await r.json();
+  document.getElementById('net-out').textContent = j.data;
+});
+</script></body></html>

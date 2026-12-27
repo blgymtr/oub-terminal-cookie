@@ -1,0 +1,9 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Shadow</title><script src="/bench/beacon.js"></script></head><body>
+<div id="sh-host"></div>
+<script>
+const root = document.getElementById('sh-host').attachShadow({ mode: 'open' });
+root.innerHTML = '<label for="sh-inp">Shadow Input</label><input id="sh-inp" type="text"><button id="sh-btn" type="button">Shadow Go</button>';
+root.getElementById('sh-btn').addEventListener('click', () => {
+  window.__benchSend('shadow', { val: root.getElementById('sh-inp').value, clicked: true }, true);
+});
+</script></body></html>

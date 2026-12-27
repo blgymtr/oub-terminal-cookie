@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Dialog</title><script src="/bench/beacon.js"></script></head><body>
+<button id="dlg-btn" type="button">Open Prompt</button>
+<script>
+document.getElementById('dlg-btn').addEventListener('click', () => {
+  const v = window.prompt('Enter note', 'default');
+  window.__benchSend('dialog', v === null ? 'CANCEL' : String(v), true);
+});
+</script></body></html>

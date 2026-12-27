@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Upload</title><script src="/bench/beacon.js"></script></head><body>
+<label for="up">Upload File</label><input id="up" type="file">
+<script>
+document.getElementById('up').addEventListener('change', (e) => {
+  const names = Array.from(e.target.files || []).map((f) => f.name);
+  window.__benchSend('upload', names, true);
+});
+</script></body></html>

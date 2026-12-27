@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>SO Inner</title><script src="/bench/beacon.js"></script></head><body>
+<label for="so-inp">SO Input</label><input id="so-inp" type="text">
+<button id="so-btn" type="button">SO Go</button>
+<script>
+document.getElementById('so-btn').addEventListener('click', () => {
+  window.__benchSend('so', { val: document.getElementById('so-inp').value, clicked: true }, true);
+});
+</script></body></html>

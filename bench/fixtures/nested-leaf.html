@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Nested Leaf</title><script src="http://app.acme.example:__PORT__/bench/beacon.js"></script></head><body>
+<label for="leaf-inp">Leaf Input</label><input id="leaf-inp" type="text">
+<button id="leaf-btn" type="button">Leaf Go</button>
+<script>
+document.getElementById('leaf-btn').addEventListener('click', () => {
+  window.__benchSend('nested', { val: document.getElementById('leaf-inp').value, clicked: true }, true);
+});
+</script></body></html>

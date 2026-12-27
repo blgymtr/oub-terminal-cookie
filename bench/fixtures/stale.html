@@ -1,0 +1,19 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Stale</title><script src="/bench/beacon.js"></script></head><body>
+<div id="wrap"><button id="stale-btn" type="button">Dynamic Action</button></div>
+<button id="rerender" type="button">Replace Button</button>
+<script>
+function bind(btn, gen) {
+  btn.addEventListener('click', () => window.__benchSend('stale', { gen: gen, clicked: true }, true));
+}
+bind(document.getElementById('stale-btn'), 1);
+document.getElementById('rerender').addEventListener('click', () => {
+  const wrap = document.getElementById('wrap');
+  wrap.innerHTML = '';
+  const fresh = document.createElement('button');
+  fresh.id = 'fresh-btn';
+  fresh.type = 'button';
+  fresh.textContent = 'Dynamic Action';
+  bind(fresh, 2);
+  wrap.appendChild(fresh);
+});
+</script></body></html>
