@@ -407,15 +407,48 @@ async function main() {
     });
 
     await record('9. cross-origin-iframe', async () => {
-      await pacer.wait(2);
+      await pacer.wait(4);
+      // 1) Must be REFUSED while sso.other.example is out of scope.
+      const deniedFill = await mcp.callTool('browser_act', { op: 'fill', selector: '#xo-input', value: 'should-block', tabId });
+      const deniedClick = await mcp.callTool('browser_act', { op: 'click', selector: '#xo-btn', tabId });
+      const xoFrame = page.frames().find((f) => f.url().includes('sso.other.example'));
+      const stDenied = xoFrame ? await xoFrame.evaluate(() => window.__xoState).catch(() => null) : null;
+      const refusedOk = deniedFill.isError && deniedClick.isError && stDenied && stDenied.value === '' && stDenied.clicks === 0;
+
+      // 2) Request scope expansion and approve via REAL Side Panel #approvalYes button.
+      const panelPage = await context.newPage();
+      await panelPage.goto(`chrome-extension://${extId}/sidepanel.html`);
+      try {
+        await mcp.callTool('browser_target', { action: 'set-scope', scopeHosts: ['app.acme.example', 'sso.other.example'] });
+        await panelPage.waitForSelector('#approvalCard.show', { timeout: 8000 });
+        await panelPage.click('#approvalYes');
+        let expanded = false;
+        for (let i = 0; i < 30; i++) {
+          const st = await mcp.callTool('browser_status', {});
+          const hosts = st.data && Array.isArray(st.data.scopeHosts) ? st.data.scopeHosts : [];
+          if (hosts.includes('sso.other.example')) { expanded = true; break; }
+          await sleep(100);
+        }
+        if (!expanded) {
+          return { ok: false, detail: 'scope expansion to sso.other.example did not apply after #approvalYes' };
+        }
+      } finally {
+        await panelPage.close().catch(() => {});
+        await page.bringToFront().catch(() => {});
+      }
+
+      // 3) Now fill + click inside in-scope cross-origin iframe must SUCCEED with real ground truth.
       const rFill = await mcp.callTool('browser_act', { op: 'fill', selector: '#xo-input', value: 'xo-ok', tabId });
       const rClick = await mcp.callTool('browser_act', { op: 'click', selector: '#xo-btn', tabId });
-      const xoFrame = page.frames().find((f) => f.url().includes('sso.other.example'));
       const st = xoFrame ? await xoFrame.evaluate(() => window.__xoState).catch(() => null) : null;
-      const ok = !rFill.isError && !rClick.isError && st && st.value === 'xo-ok' && st.clicks >= 1;
+
+      // 4) Narrow scope back cleanly to app.acme.example for subsequent scenarios.
+      await mcp.callTool('browser_target', { action: 'set-scope', scopeHosts: ['app.acme.example'] });
+
+      const ok = refusedOk && !rFill.isError && !rClick.isError && st && st.value === 'xo-ok' && st.clicks >= 1;
       return {
         ok,
-        detail: `fill=${rFill.isError ? rFill.data.error : 'ok'}, click=${rClick.isError ? rClick.data.error : 'ok'}, state=${JSON.stringify(st)}`,
+        detail: `refusedOutOfScope=${refusedOk}, fill=${rFill.isError ? rFill.data.error : 'ok'}, click=${rClick.isError ? rClick.data.error : 'ok'}, state=${JSON.stringify(st)}`,
       };
     });
 

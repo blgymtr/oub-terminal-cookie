@@ -80,6 +80,7 @@ export async function startFixtureServer({ port = 0 } = {}) {
     port: boundPort,
     appBaseUrl: `http://app.acme.example:${boundPort}`,
     ssoBaseUrl: `http://sso.other.example:${boundPort}`,
+    widgetBaseUrl: `http://widget.third.example:${boundPort}`,
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
 }

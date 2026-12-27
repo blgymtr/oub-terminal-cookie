@@ -129,3 +129,27 @@ Notes:
 - `test/e2e/run.mjs` harness fixes approved for FAZ 2 (zero assertion weakening):
   - `14. drag-and-drop`: removed the old `browser_eval` hack that wrote fake `data-oub-id` attributes (incompatible with `EVAL_DISABLED` and FAZ 2's isolated-world element registry); now calls `browser_act` with `selector: '#drag-src', toSelector: '#drop-zone'` and keeps `!rDrag.isError && st.dropped >= 1`.
   - `16. js-dialog`: registers a temporary no-op `page.on('dialog', holdDialog)` inside `record('16. js-dialog', ...)` (removed in `finally`) so Playwright's internal CDP client stops auto-dismissing `prompt()` before the extension's `browser_handle_dialog` accepts it; keeps `!handleRes.isError && dlgState === 'prompt:hello-oub'`.
+
+## 6. FAZ 3 Compact A11y Observe & Cross-Origin OOPIF Benchmark (`8af0549` vs FAZ 3)
+
+Measured on the same machine (Windows, Node.js `v24.22.3`, `--headless=new`, real unpacked extension over `/ext-ws`). The `8af0549` baseline ran against a clean detached temporary `git worktree` of commit `8af0549`; the `faz3-final` measurement ran against the final FAZ 3 code.
+
+### 6a. Default `browser_observe` Response Size
+
+| Fixture | `8af0549` bytes | `8af0549` items | FAZ 3 bytes | FAZ 3 items | Delta |
+|---|---|---|---|---|---|
+| `basic.html` | `2208` | `9` | `2157` | `9` | `-51` (`-2.3%`) |
+| `advanced.html` | `1844` | `7` | `1788` | `7` | `-56` (`-3.0%`) |
+
+### 6b. `bench-faz2.mjs --reps 50` Action Latency
+
+| Op | `8af0549` p50 | `8af0549` p95 | `8af0549` min..max | FAZ 3 p50 | FAZ 3 p95 | FAZ 3 min..max | Failures (both) |
+|---|---|---|---|---|---|---|---|
+| `click` | `13.84ms` | `19.72ms` | `9.10..56.64ms` | `13.81ms` | `20.77ms` | `7.41..58.45ms` | `0 / 50` |
+| `fill` | `7.13ms` | `13.33ms` | `5.79..14.07ms` | `7.20ms` | `14.13ms` | `6.29..14.57ms` | `0 / 50` |
+| `press` | `4.20ms` | `5.79ms` | `3.23..6.12ms` | `3.42ms` | `5.77ms` | `2.96..5.87ms` | `0 / 50` |
+
+Notes:
+- Default `browser_observe` shrinks response size on small fixtures (`-2.3%` on `basic.html`, `-3.0%` on `advanced.html`) while preserving backward-compatible `tag`, `name`, `text`, and `valueState` fields needed by existing tests (`faz17`, `faz18`, `faz2`) and omitting `href`, `rect`, `inViewport`, `type`, `disabled`, `headings`, `recentNetwork`, and `recentConsole` (larger gains on complex pages via default `limit: 40` and `textSummary` cap). Pre-compat compact-only sizes were `1835` bytes (`-16.9%`) on `basic.html` and `1569` bytes (`-14.9%`) on `advanced.html`.
+- `click`/`fill`/`press` median latencies stay essentially identical (`13.81ms`/`7.20ms`/`3.42ms`, zero failures).
+- `test/e2e/run.mjs` scenario `9. cross-origin-iframe` now verifies out-of-scope refusal first, approves `sso.other.example` via the real Side Panel `#approvalYes` button, verifies in-scope `fill`/`click` succeed (`st.value === 'xo-ok' && st.clicks >= 1`), and narrows scope back to `['app.acme.example']`.

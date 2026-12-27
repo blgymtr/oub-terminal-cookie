@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 3 SSO Cross-Origin Full Matrix</title>
+  <style>
+    body { margin: 6px; font-family: system-ui, sans-serif; background: #fff7ed; }
+    input, select, button { margin: 3px; padding: 4px 6px; font-size: 12px; }
+    #xo-drag-src { display: inline-block; padding: 4px 8px; background: #dbeafe; border: 1px solid #1d4ed8; }
+    #xo-drop-zone { display: inline-block; padding: 4px 10px; background: #f1f5f9; border: 1px dashed #475569; }
+    #xo-nested-frame { width: 320px; height: 50px; border: 1px solid #059669; display: block; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <div id="xo-secret-banner">SUPER_SECRET_XO_TEXT_DO_NOT_LEAK</div>
+  <input id="xo-in" type="text" placeholder="XO Text">
+  <input id="xo-pw" type="password" value="XoSecretPw123">
+  <select id="xo-sel"><option value="user">User</option><option value="admin">Admin</option></select>
+  <input id="xo-chk" type="checkbox">
+  <button id="xo-btn" type="button">XO Submit</button>
+  <button id="xo-hover" type="button">XO Hover</button>
+  <button id="xo-del" type="button">Delete account</button>
+  <button id="xo-dlg-prompt" type="button">XO Prompt</button>
+  <button id="xo-dlg-destr" type="button">XO Destr Confirm</button>
+  <div id="xo-drag-src" draggable="true">XO Drag</div>
+  <div id="xo-drop-zone">XO Drop</div>
+  <iframe id="xo-nested-frame" src="http://widget.third.example:__PORT__/faz3-widget-inner.html" title="Nested Third Origin"></iframe>
+  <script>
+    window.__xo3 = {
+      val: '', clicks: 0, trustedClicks: [], hovers: 0, checks: [],
+      selVal: 'user', delClicks: 0, dragStart: 0, dropped: 0,
+      dlgResult: null, keys: [],
+    };
+    const byId = (id) => document.getElementById(id);
+    byId('xo-in').addEventListener('input', (e) => {
+      window.__xo3.val = e.target.value;
+      if (window.__redirOnLen && e.target.value.length >= window.__redirOnLen.len) {
+        const target = window.__redirOnLen.url;
+        window.__redirOnLen = null;
+        location.href = target;
+      }
+    });
+    byId('xo-in').addEventListener('keydown', (e) => {
+      window.__xo3.keys.push({ k: e.key, t: Boolean(e.isTrusted) });
+    });
+    byId('xo-btn').addEventListener('click', (e) => { window.__xo3.clicks += 1; window.__xo3.trustedClicks.push(Boolean(e.isTrusted)); });
+    byId('xo-hover').addEventListener('mouseover', (e) => { if (e.isTrusted) window.__xo3.hovers += 1; });
+    byId('xo-sel').addEventListener('change', (e) => { window.__xo3.selVal = e.target.value; });
+    byId('xo-chk').addEventListener('change', (e) => { window.__xo3.checks.push({ c: e.target.checked, t: Boolean(e.isTrusted) }); });
+    byId('xo-del').addEventListener('click', () => { window.__xo3.delClicks += 1; });
+    byId('xo-dlg-prompt').addEventListener('click', () => {
+      window.__xo3.dlgResult = 'prompt:' + String(prompt('XO prompt?', 'init'));
+    });
+    byId('xo-dlg-destr').addEventListener('click', () => {
+      window.__xo3.dlgResult = 'destr:' + String(confirm('Permanently delete SSO account?'));
+    });
+    byId('xo-drag-src').addEventListener('dragstart', (e) => {
+      window.__xo3.dragStart += 1;
+      try { e.dataTransfer.setData('text/plain', 'xo'); } catch {}
+    });
+    byId('xo-drop-zone').addEventListener('dragover', (e) => e.preventDefault());
+    byId('xo-drop-zone').addEventListener('drop', (e) => { e.preventDefault(); window.__xo3.dropped += 1; });
+    window.__setRedirOnLen = (len, url) => { window.__redirOnLen = { len, url }; };
+  </script>
+</body>
+</html>

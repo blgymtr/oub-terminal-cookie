@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 3 Widget Inner (Third Origin)</title>
+  <style>
+    body { margin: 4px; font-family: system-ui, sans-serif; background: #ecfdf5; }
+    button, input { margin: 3px; padding: 4px 8px; }
+  </style>
+</head>
+<body>
+  <input id="w3-input" type="text" placeholder="Level 3 Input">
+  <button id="w3-btn" type="button">Level 3 Click</button>
+  <script>
+    window.__w3 = { value: '', clicks: 0, trusted: [] };
+    document.getElementById('w3-input').addEventListener('input', (e) => { window.__w3.value = e.target.value; });
+    document.getElementById('w3-btn').addEventListener('click', (e) => {
+      window.__w3.clicks += 1;
+      window.__w3.trusted.push(Boolean(e.isTrusted));
+    });
+  </script>
+</body>
+</html>

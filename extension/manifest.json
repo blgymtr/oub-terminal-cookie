@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "oub Cookie",
   "version": "2.1.0",
+  "minimum_chrome_version": "125",
   "incognito": "spanning",
   "description": "Standalone local-first Bug Bounty Browser MCP engine & technical comic-ink Side Panel: <15ms WebSocket MCP, Set-of-Marks, JS Request Lineage, fail-closed Scope Guard, A/B/C vault, and BYO-AI.",
   "permissions": [
@@ -10,6 +11,7 @@
     "storage",
     "tabs",
     "scripting",
+    "webNavigation",
     "debugger",
     "sidePanel"
   ],
