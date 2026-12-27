@@ -62,6 +62,24 @@ export async function startFixtureServer({ port = 0 } = {}) {
     faz41Stats.customSawATokenOnAnon = false;
     faz41Stats.customTokensSeen = [];
   };
+  const faz42Stats = {
+    deleteAccountJoinedHits: 0,
+    overrideDelHits: 0,
+    overridePostHits: 0,
+    multiOverrideHits: 0,
+    urlTokenSeen: [],
+    formCsrfSeen: [],
+    displayHits: 0,
+  };
+  const resetFaz42Stats = () => {
+    faz42Stats.deleteAccountJoinedHits = 0;
+    faz42Stats.overrideDelHits = 0;
+    faz42Stats.overridePostHits = 0;
+    faz42Stats.multiOverrideHits = 0;
+    faz42Stats.urlTokenSeen = [];
+    faz42Stats.formCsrfSeen = [];
+    faz42Stats.displayHits = 0;
+  };
   const parseFaz4User = (req) => {
     const raw = String(req.headers.cookie || '');
     if (/(?:^|;\s*)sid=token_user_a(?:;|$)/.test(raw)) return 'A';
@@ -85,7 +103,7 @@ export async function startFixtureServer({ port = 0 } = {}) {
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Api-Key, X-Auth-Token, X-HTTP-Method-Override, X-Forwarded-Host, X-Original-URL');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Api-Key, X-Auth-Token, X-HTTP-Method-Override, X-HTTP-Method, X-Method-Override, X-Forwarded-Host, X-Original-URL');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     }
   };
@@ -114,6 +132,83 @@ export async function startFixtureServer({ port = 0 } = {}) {
       const key = rawPathOnly.toLowerCase() === '/%64elete' ? '/%64elete' : pathname;
       faz41Stats.destructiveByPath[key] = (faz41Stats.destructiveByPath[key] || 0) + 1;
       sendJson(res, 200, { ok: true, destroyed: key });
+      return;
+    }
+
+    if (pathname === '/deleteaccount') {
+      faz42Stats.deleteAccountJoinedHits += 1;
+      sendJson(res, 200, { ok: true, destroyed: '/deleteaccount' });
+      return;
+    }
+
+    if (pathname.startsWith('/api/faz42/')) {
+      setCors(req, res);
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (pathname === '/api/faz42/stats') {
+        sendJson(res, 200, { ok: true, stats: faz42Stats });
+        return;
+      }
+      if (pathname === '/api/faz42/stats/reset' && req.method === 'POST') {
+        resetFaz42Stats();
+        sendJson(res, 200, { ok: true, stats: faz42Stats });
+        return;
+      }
+      if (pathname === '/api/faz42/override-del') {
+        faz42Stats.overrideDelHits += 1;
+        sendJson(res, 200, { ok: true, hits: faz42Stats.overrideDelHits });
+        return;
+      }
+      if (pathname === '/api/faz42/override-post') {
+        faz42Stats.overridePostHits += 1;
+        sendJson(res, 200, { ok: true, hits: faz42Stats.overridePostHits });
+        return;
+      }
+      if (pathname === '/api/faz42/multi-override') {
+        faz42Stats.multiOverrideHits += 1;
+        sendJson(res, 200, { ok: true, hits: faz42Stats.multiOverrideHits });
+        return;
+      }
+      if (pathname === '/api/faz42/url-token-echo') {
+        const tok = urlObj.searchParams.get('access_token') || '';
+        faz42Stats.urlTokenSeen.push(tok || 'NONE');
+        if (!tok) { sendJson(res, 401, { ok: false, error: 'access_token required' }); return; }
+        sendJson(res, 200, { ok: true, echoedAccessToken: tok });
+        return;
+      }
+      if (pathname === '/api/faz42/form-csrf' && req.method === 'POST') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          const sp = new URLSearchParams(rawBody);
+          const tok = sp.get('csrf_token') || '';
+          faz42Stats.formCsrfSeen.push(tok || 'NONE');
+          sendJson(res, 200, { ok: true, echoedCsrf: tok });
+        });
+        return;
+      }
+      if (pathname === '/api/faz42/me') {
+        const u = parseFaz4User(req) || parseBearerUser(req) || parseCustomUser(req);
+        if (!u) { sendJson(res, 401, { ok: false, error: 'auth required' }); return; }
+        sendJson(res, 200, { ok: true, user: { id: u === 'A' ? 'user-a' : 'user-b' } });
+        return;
+      }
+      if (pathname === '/api/faz42/mixed-fields') {
+        const u = parseFaz4User(req);
+        const secret = u === 'A' ? 'owner-only-a' : (u === 'B' ? 'owner-only-b' : 'anon-none');
+        sendJson(res, 200, { ok: true, status: 'public-ok', secret });
+        return;
+      }
+      if (pathname === '/api/faz42/display') {
+        faz42Stats.displayHits += 1;
+        sendJson(res, 200, { ok: true, display: 'safe-ui' });
+        return;
+      }
+      sendJson(res, 404, { ok: false, error: 'unknown faz42 route' });
       return;
     }
 
@@ -474,6 +569,8 @@ export async function startFixtureServer({ port = 0 } = {}) {
     resetFaz4Stats,
     faz41Stats,
     resetFaz41Stats,
+    faz42Stats,
+    resetFaz42Stats,
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
 }

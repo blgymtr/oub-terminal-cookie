@@ -39,6 +39,15 @@
         await fetch('/api/faz41/user-pw');
         await fetch('/api/faz41/redos-body');
         await fetch('/api/faz41/trunc-json');
+        await fetch('/api/faz42/url-token-echo?access_token=url_tok_a_42');
+        await fetch('/api/faz42/form-csrf', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'csrf_token=csrf_tok_a_42&note=hi',
+        });
+        await fetch('/api/faz42/mixed-fields');
+        await fetch('/api/faz42/display');
+        await fetch('/api/faz42/me');
       } catch {}
       window.__f41.ready = true;
       document.getElementById('status').textContent = 'ready';

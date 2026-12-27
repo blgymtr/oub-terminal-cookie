@@ -40,16 +40,33 @@ const FORBIDDEN_CALLER_HEADERS = new Set([
 const METHOD_OVERRIDE_HEADERS = new Set([
   'x-http-method-override', 'x-http-method', 'x-method-override',
 ]);
+const SAFE_HTTP_METHODS = new Set(['GET', 'HEAD']);
+const KNOWN_UNSAFE_HTTP_METHODS = new Set([
+  'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'TRACE', 'CONNECT',
+  'PROPFIND', 'PROPPATCH', 'MKCOL', 'COPY', 'MOVE', 'LOCK', 'UNLOCK',
+]);
 const PROXY_REWRITE_HEADERS = new Set([
   'forwarded', 'x-original-url', 'x-rewrite-url',
 ]);
 const CRED_HEADER_NAME_RE = /(?:cookie|auth|token|key|secret|session|csrf|xsrf|jwt|bearer)/i;
 const SENSITIVE_HEADER_RE = /^(?:cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-access-token|x-csrf-token|x-xsrf-token|csrf-token|xsrf-token|x-session.*)$/i;
-const SENSITIVE_QUERY_RE = /^(?:token|access_token|id_token|refresh_token|api_key|apikey|key|secret|password|passwd|pwd|auth|session|sid|jwt|code|otp|csrf|csrf_token|xsrf|xsrf_token)$/i;
+const SENSITIVE_QUERY_RE = /^(?:token|access_token|id_token|refresh_token|auth_token|api_key|apikey|key|secret|password|passwd|pwd|auth|session|session_id|sessionid|sid|jwt|code|otp|csrf|csrf_token|xsrf|xsrf_token|x-auth-token|x-csrf-token)$/i;
 const SENSITIVE_FIELD_RE = /(?:password|passwd|pwd|secret|token|api[-_]?key|authorization|cookie|set[-_]?cookie|session|sid|jwt|otp|passcode|auth|csrf|xsrf|cvv|cvc|ssn)/i;
 const VIEWER_FIELD_RE = /(?:^|\.)(?:viewer|currentuser|current_user|me|loggedinuser|logged_in_user|actinguser|acting_user|sessionuser|session_user)$/i;
 const VOLATILE_KEY_RE = /(?:^|\.)(?:servertime|timestamp|ts|nonce|requestid|request_id|reqid|traceid|trace_id|date|generatedat|generated_at|csrf|csrftoken|csrf_token)$/i;
-const DESTRUCTIVE_GET_RE = /\b(?:delete|deleted|remove|removed|destroy|destroyed|drop|dropped|reset|purge|purged|erase|erased|wipe|wiped|logout|signout|transfer|transferred|checkout|pay|payment|buy|purchase|purchased|revoke|revoked|cancel|cancelled|canceled|terminate|terminated|deactivate|deactivated|disable|disabled|unsubscribe|suspend|suspended|ban|banned)\b/i;
+// Strong unambiguous roots match even when joined (e.g. /deleteaccount, /removeuser).
+const STRONG_DESTRUCTIVE_RE = /(?:delete|remove|destroy|purge|wipe|erase|deactivate|terminate|revoke|disable|uninstall|deregister|unsubscribe|suspend|banish|cancelaccount|closeaccount|signout|logout)/i;
+// Short/ambiguous roots require word boundaries after camelCase/separator split (avoids /display, /backdrop, /preset, /repay, /closed-caption).
+const AMBIGUOUS_DESTRUCTIVE_RE = /\b(?:pay|drop|dropped|reset|buy|ban|banned|bill|charge|close|cancel|cancelled|canceled|transfer|transferred|checkout|purchase|purchased|refund|refunded|kill|flush|clear)\b/i;
+export const ANALYTICS_COOKIE_NAMES = Object.freeze([
+  '_ga', '_gid', '_gat', '_fbp', '_fbc', '_clck', '_clsk',
+  '__utma', '__utmb', '__utmc', '__utmz', '__utmt',
+  'hubspotutk', '__hssc', '__hssrc', '__hstc', '_uetsid', '_uetvid',
+]);
+const ANALYTICS_COOKIE_EXACT = new Set(ANALYTICS_COOKIE_NAMES);
+const ANALYTICS_COOKIE_PREFIXES = [
+  '_ga_', '_gat_', '_gcl_', '_hj', 'ajs_', 'mp_', '_ym_', 'amplitude_', 'intercom-', '_tt_', '_pin_',
+];
 const EMAIL_RE = /(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{1,253}\.[a-zA-Z]{2,24}/g;
 const PHONE_RE = /(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)/g;
 const CARD_RE = /(?<!\d)(?:\d{4}[\s-]?){3}\d{1,7}(?!\d)/g;
@@ -220,6 +237,31 @@ function decodeRepeatedly(raw, rounds = 3) {
   return s;
 }
 
+export function isAnalyticsCookieName(name) {
+  const low = String(name || '').trim().toLowerCase();
+  if (!low) return false;
+  if (ANALYTICS_COOKIE_EXACT.has(low)) return true;
+  for (const p of ANALYTICS_COOKIE_PREFIXES) {
+    if (low.startsWith(p)) return true;
+  }
+  return false;
+}
+
+export function filterAuthCookies(cookieHeader) {
+  const raw = String(cookieHeader || '').trim();
+  if (!raw) return '';
+  const kept = [];
+  for (const part of raw.split(';')) {
+    const t = part.trim();
+    if (!t) continue;
+    const eq = t.indexOf('=');
+    const name = eq > 0 ? t.slice(0, eq).trim() : t;
+    if (isAnalyticsCookieName(name)) continue;
+    kept.push(t);
+  }
+  return kept.join('; ');
+}
+
 export function isDestructiveGetUrl(rawUrl) {
   let target = String(rawUrl || '');
   try {
@@ -227,46 +269,180 @@ export function isDestructiveGetUrl(rawUrl) {
     target = `${u.pathname} ${u.search}`;
   } catch { /* inspect raw string */ }
   const decoded = decodeRepeatedly(target, 3);
+  if (STRONG_DESTRUCTIVE_RE.test(decoded)) return true;
   const splitCamel = decoded.replace(/([a-z0-9])([A-Z])/g, '$1 $2');
   const norm = splitCamel.replace(/[-_/&=?+.]+/g, ' ');
-  return DESTRUCTIVE_GET_RE.test(norm);
+  return AMBIGUOUS_DESTRUCTIVE_RE.test(norm);
 }
 
-export function effectiveHttpMethod({ method = 'GET', headers = {}, url = '', body = '' } = {}) {
-  const base = String(method || 'GET').trim().toUpperCase() || 'GET';
-  if (headers && typeof headers === 'object') {
-    for (const [k, v] of Object.entries(headers)) {
-      if (METHOD_OVERRIDE_HEADERS.has(String(k || '').trim().toLowerCase())) {
-        const ov = String(v || '').trim().toUpperCase();
-        if (/^[A-Z]{3,10}$/.test(ov)) return ov;
+function getHeaderValueCaseInsensitive(headers, targetLow) {
+  if (!headers || typeof headers !== 'object') return '';
+  for (const [k, v] of Object.entries(headers)) {
+    if (String(k || '').trim().toLowerCase() === targetLow) {
+      return Array.isArray(v) ? v.join('; ') : String(v ?? '');
+    }
+  }
+  return '';
+}
+
+function collectJsonMethodOverrides(val, out, depth = 0) {
+  if (val === null || val === undefined || depth > 8) return;
+  if (Array.isArray(val)) {
+    for (const item of val) collectJsonMethodOverrides(item, out, depth + 1);
+    return;
+  }
+  if (typeof val === 'object') {
+    for (const [k, v] of Object.entries(val)) {
+      if (String(k).trim().toLowerCase() === '_method') {
+        if (typeof v === 'string') out.push(v);
+        else out.push(String(v ?? ''));
+      } else if (v && typeof v === 'object') {
+        collectJsonMethodOverrides(v, out, depth + 1);
       }
     }
   }
+}
+
+function parseMultipartBoundary(contentType, bodyStr) {
+  const ct = String(contentType || '');
+  const m = /boundary=(?:"([^"]+)"|([^\s;]+))/i.exec(ct);
+  if (m) return (m[1] || m[2] || '').trim();
+  const s = String(bodyStr || '');
+  if (s.startsWith('--') && /content-disposition\s*:/i.test(s)) {
+    const nl = s.search(/\r?\n/);
+    if (nl > 2) return s.slice(2, nl).trim();
+  }
+  return '';
+}
+
+function parseMultipartParts(bodyStr, boundary) {
+  if (!boundary) return null;
+  const delim = `--${boundary}`;
+  const rawParts = String(bodyStr || '').split(delim);
+  if (rawParts.length < 3) return null;
+  const parts = [];
+  for (let i = 1; i < rawParts.length; i++) {
+    const chunk = rawParts[i];
+    if (chunk.startsWith('--')) break;
+    const trimmedStart = chunk.replace(/^\r?\n/, '');
+    const sepMatch = /\r?\n\r?\n/.exec(trimmedStart);
+    if (!sepMatch) { parts.push({ raw: chunk, name: '', value: '' }); continue; }
+    const hdrBlock = trimmedStart.slice(0, sepMatch.index);
+    const valBlock = trimmedStart.slice(sepMatch.index + sepMatch[0].length).replace(/\r?\n$/, '');
+    const nameMatch = /content-disposition\s*:[^\r\n]*?\bname\s*=\s*(?:"([^"]*)"|([^\s;]+))/i.exec(hdrBlock);
+    const name = nameMatch ? (nameMatch[1] !== undefined ? nameMatch[1] : nameMatch[2]) : '';
+    parts.push({ raw: chunk, hdrBlock, value: valBlock, name });
+  }
+  return parts;
+}
+
+// Monotonic method-override & request risk evaluator.
+// An override can ONLY increase risk, never decrease it.
+export function assessRequestRisk({ method = 'GET', headers = {}, url = '', body = '', contentType = '' } = {}) {
+  const realMethod = String(method || 'GET').trim().toUpperCase() || 'GET';
+  const rawOverrides = [];
+
+  // 1. Headers (X-HTTP-Method-Override, X-HTTP-Method, X-Method-Override), incl. array & comma-separated
+  if (headers && typeof headers === 'object') {
+    for (const [k, v] of Object.entries(headers)) {
+      if (!METHOD_OVERRIDE_HEADERS.has(String(k || '').trim().toLowerCase())) continue;
+      const items = Array.isArray(v) ? v : [v];
+      for (const item of items) {
+        const s = String(item ?? '');
+        if (s.includes(',')) {
+          for (const piece of s.split(',')) rawOverrides.push(piece);
+        } else {
+          rawOverrides.push(s);
+        }
+      }
+    }
+  }
+
+  // 2. Query string: ALL repeated _method params (case-insensitive)
   if (url) {
     try {
       const u = new URL(String(url));
-      const m = u.searchParams.get('_method');
-      if (m && /^[A-Za-z]{3,10}$/.test(m.trim())) return m.trim().toUpperCase();
+      for (const [k, v] of u.searchParams.entries()) {
+        if (k.trim().toLowerCase() === '_method') rawOverrides.push(v);
+      }
     } catch { /* ignore */ }
   }
-  if (body !== null && body !== undefined && body !== '') {
-    const str = typeof body === 'string' ? body.trim() : '';
-    if (str.startsWith('{') && str.endsWith('}')) {
+
+  // 3. Body: JSON (nested), multipart/form-data, application/x-www-form-urlencoded
+  const rawCt = String(contentType || getHeaderValueCaseInsensitive(headers, 'content-type') || '');
+  const ct = rawCt.toLowerCase();
+  const bodyStr = body === null || body === undefined ? '' : (typeof body === 'string' ? body : JSON.stringify(body));
+  const bodyTrim = bodyStr.trim();
+  if (bodyTrim) {
+    if (ct.includes('json') || ((bodyTrim.startsWith('{') && bodyTrim.endsWith('}')) || (bodyTrim.startsWith('[') && bodyTrim.endsWith(']')))) {
       try {
-        const j = JSON.parse(str);
-        if (j && typeof j._method === 'string' && /^[A-Za-z]{3,10}$/.test(j._method.trim())) {
-          return j._method.trim().toUpperCase();
+        collectJsonMethodOverrides(JSON.parse(bodyTrim), rawOverrides);
+      } catch { /* ignore non-JSON */ }
+    }
+    const mpBoundary = ct.includes('multipart/form-data') || bodyStr.startsWith('--')
+      ? parseMultipartBoundary(rawCt, bodyStr)
+      : '';
+    if (mpBoundary) {
+      const parts = parseMultipartParts(bodyStr, mpBoundary);
+      if (parts) {
+        for (const p of parts) {
+          if (p.name && p.name.trim().toLowerCase() === '_method') rawOverrides.push(p.value);
         }
-      } catch { /* ignore */ }
-    } else if (str.includes('_method=')) {
+      }
+    } else if (ct.includes('application/x-www-form-urlencoded') || bodyTrim.toLowerCase().includes('_method=')) {
       try {
-        const sp = new URLSearchParams(str);
-        const m = sp.get('_method');
-        if (m && /^[A-Za-z]{3,10}$/.test(m.trim())) return m.trim().toUpperCase();
+        const sp = new URLSearchParams(bodyTrim);
+        for (const [k, v] of sp.entries()) {
+          if (k.trim().toLowerCase() === '_method') rawOverrides.push(v);
+        }
       } catch { /* ignore */ }
     }
   }
-  return base;
+
+  const overrides = rawOverrides.map((x) => String(x ?? '').trim().toUpperCase());
+  const hasOverride = overrides.length > 0;
+  const distinct = new Set(overrides);
+  const overrideConflict = distinct.size > 1;
+  const unknownOverride = overrides.some((v) => !SAFE_HTTP_METHODS.has(v) && !KNOWN_UNSAFE_HTTP_METHODS.has(v));
+  const unsafeOverride = overrides.some((v) => !SAFE_HTTP_METHODS.has(v));
+  const realUnsafe = !SAFE_HTTP_METHODS.has(realMethod);
+
+  const reasons = [];
+  if (realUnsafe) reasons.push('mutating-request');
+  if (unsafeOverride) reasons.push('method-override');
+  if (overrideConflict) reasons.push('override-conflict');
+  if (unknownOverride) reasons.push('unknown-override');
+
+  const requiresConfirm = realUnsafe || unsafeOverride || overrideConflict || unknownOverride;
+  const allowRedirects = !requiresConfirm;
+
+  let effectiveMethod = realMethod;
+  if (realUnsafe) {
+    // NEVER downgrade a real unsafe method to GET/HEAD.
+    const escalating = overrides.find((v) => KNOWN_UNSAFE_HTTP_METHODS.has(v) && v !== realMethod);
+    effectiveMethod = escalating || realMethod;
+  } else if (overrides.length > 0) {
+    const firstUnsafe = overrides.find((v) => !SAFE_HTTP_METHODS.has(v));
+    if (firstUnsafe) effectiveMethod = firstUnsafe || 'UNKNOWN';
+    else if (overrideConflict) effectiveMethod = overrides[0];
+    else effectiveMethod = overrides[0];
+  }
+
+  return {
+    realMethod,
+    overrides,
+    hasOverride,
+    overrideConflict,
+    unknownOverride,
+    requiresConfirm,
+    allowRedirects,
+    effectiveMethod,
+    reasons,
+  };
+}
+
+export function effectiveHttpMethod(opts = {}) {
+  return assessRequestRisk(opts).effectiveMethod;
 }
 
 export function detectProxyHeaders(headers) {
@@ -463,35 +639,101 @@ export function redactBody(body) {
   return redactPiiAndSecrets(maskTruncatedJsonSecrets(str));
 }
 
-export function collectCredentialValues(creds = {}) {
-  const vals = new Set();
-  const addVal = (v) => {
-    const s = String(v || '').trim();
-    if (s.length < 4) return;
-    vals.add(s);
-    // Extract cookie values & bearer tokens
-    if (s.includes('=')) {
-      for (const part of s.split(';')) {
-        const eq = part.indexOf('=');
-        if (eq > 0) {
-          const cv = part.slice(eq + 1).trim();
-          if (cv.length >= 4) vals.add(cv);
-        }
+function addCredentialStringValues(vals, raw) {
+  const s = String(raw || '').trim();
+  if (s.length < 4) return;
+  vals.add(s);
+  if (s.includes('=')) {
+    for (const part of s.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) {
+        const name = part.slice(0, eq).trim();
+        if (isAnalyticsCookieName(name)) continue;
+        const cv = part.slice(eq + 1).trim();
+        if (cv.length >= 4) vals.add(cv);
       }
     }
-    const m = /^(?:Bearer|Basic)\s+(\S+)$/i.exec(s);
-    if (m && m[1].length >= 4) vals.add(m[1]);
-  };
+  }
+  const m = /^(?:Bearer|Basic)\s+(\S+)$/i.exec(s);
+  if (m && m[1].length >= 4) vals.add(m[1]);
+}
+
+export function collectCredentialValues(creds = {}) {
+  const vals = new Set();
   for (const slot of ['A', 'B']) {
     const c = creds && creds[slot];
     if (!c || typeof c !== 'object') continue;
-    addVal(c.cookieHeader);
-    addVal(c.authorization);
+    const filteredCookies = filterAuthCookies(c.cookieHeader);
+    if (filteredCookies) addCredentialStringValues(vals, filteredCookies);
+    addCredentialStringValues(vals, c.authorization);
     if (c.extraHeaders && typeof c.extraHeaders === 'object') {
-      for (const v of Object.values(c.extraHeaders)) addVal(v);
+      for (const v of Object.values(c.extraHeaders)) addCredentialStringValues(vals, v);
     }
   }
   return [...vals];
+}
+
+export function collectSlotSecretValues(slotCreds = null) {
+  if (!slotCreds || typeof slotCreds !== 'object') return [];
+  return collectCredentialValues({ A: slotCreds });
+}
+
+function secretVariants(raw, minLen = 4) {
+  const v = String(raw || '');
+  if (v.length < minLen) return [];
+  const out = new Set([v]);
+  try {
+    const enc = encodeURIComponent(v);
+    if (enc.length >= minLen) out.add(enc);
+  } catch { /* ignore */ }
+  const esc = JSON.stringify(v).slice(1, -1);
+  if (esc && esc !== v && esc.length >= minLen) out.add(esc);
+  if (v.length >= 6) {
+    const b64 = Buffer.from(v, 'utf8').toString('base64');
+    if (b64.length >= 6) out.add(b64);
+    const b64u = Buffer.from(v, 'utf8').toString('base64url');
+    if (b64u.length >= 6) out.add(b64u);
+  }
+  return [...out];
+}
+
+// Final defense-in-line check before opening socket for B/Anon requests.
+// Never echoes the secret value in error output.
+export function assertNoCrossSessionLeak({ url = '', headers = {}, body = '', authHeaders = {} } = {}, secretValues = []) {
+  if (!Array.isArray(secretValues) || !secretValues.length) return { ok: true };
+  const parts = [String(url || '')];
+  for (const [k, v] of Object.entries(headers && typeof headers === 'object' ? headers : {})) {
+    parts.push(String(k));
+    parts.push(Array.isArray(v) ? v.join('; ') : String(v ?? ''));
+  }
+  if (authHeaders && typeof authHeaders === 'object') {
+    if (authHeaders.cookieHeader) parts.push(String(authHeaders.cookieHeader));
+    if (authHeaders.authorization) parts.push(String(authHeaders.authorization));
+    if (authHeaders.extraHeaders && typeof authHeaders.extraHeaders === 'object') {
+      for (const [k, v] of Object.entries(authHeaders.extraHeaders)) {
+        parts.push(String(k));
+        parts.push(String(v ?? ''));
+      }
+    }
+  }
+  if (body !== null && body !== undefined && body !== '') {
+    parts.push(typeof body === 'string' ? body : JSON.stringify(body));
+  }
+  const haystack = parts.join('\n');
+  for (const raw of secretValues) {
+    const trimmed = String(raw || '').trim();
+    if (trimmed.length < 6) continue;
+    for (const variant of secretVariants(trimmed, 6)) {
+      if (haystack.includes(variant)) {
+        return {
+          ok: false,
+          code: 'SESSION_BLEED_BLOCKED',
+          error: 'cross-session credential leak blocked before dispatch',
+        };
+      }
+    }
+  }
+  return { ok: true };
 }
 
 export function scrubKnownSecrets(input, secretValues = []) {
@@ -687,6 +929,7 @@ export async function sendScopedRequest({
   dnsLookup = dns.promises.lookup,
   timeoutMs = 15_000,
   activeRequests = null,
+  forbiddenSecrets = [],
 } = {}) {
   const cap = Math.max(256, Math.min(MAX_RESPONSE_BYTES, Number(maxBodyBytes) || MAX_RESPONSE_BYTES));
   const hopCap = Math.max(0, Math.min(MAX_REDIRECTS, Number(maxRedirects) || MAX_REDIRECTS));
@@ -751,6 +994,14 @@ export async function sendScopedRequest({
       }
     }
 
+    if (Array.isArray(forbiddenSecrets) && forbiddenSecrets.length > 0) {
+      const leakChk = assertNoCrossSessionLeak(
+        { url: urlObj.toString(), headers: reqHeaders, body: curBody },
+        forbiddenSecrets
+      );
+      if (!leakChk.ok) return { ...leakChk, redirectChain };
+    }
+
     const remMs = Number.isFinite(deadlineMs) ? Math.max(50, Math.min(timeoutMs, deadlineMs - Date.now())) : timeoutMs;
     const res = await singleHttpRequest({
       method: curMethod,
@@ -772,9 +1023,9 @@ export async function sendScopedRequest({
       return { ...res, url: urlObj.toString(), method: curMethod, redirectChain };
     }
 
-    // Effective non-GET/HEAD requests NEVER auto-follow redirects (Approved === Sent).
-    const effMethod = effectiveHttpMethod({ method: curMethod, headers: curHeaders, url: urlObj.toString(), body: curBody });
-    if (effMethod !== 'GET' && effMethod !== 'HEAD') {
+    // Monotonic risk check: real unsafe method or ANY unsafe/conflicting/unknown override NEVER auto-follows redirects.
+    const risk = assessRequestRisk({ method: curMethod, headers: curHeaders, url: urlObj.toString(), body: curBody });
+    if (!risk.allowRedirects) {
       let nextLoc = loc.trim();
       try { nextLoc = new URL(nextLoc, urlObj).toString(); } catch { /* keep raw */ }
       return {
@@ -881,9 +1132,21 @@ function stripFlat(summary) {
   return out;
 }
 
-function hasAnyCreds(c) {
+function hasRawAnyCreds(c) {
   if (!c || typeof c !== 'object') return false;
   if (c.cookieHeader && String(c.cookieHeader).trim()) return true;
+  if (c.authorization && String(c.authorization).trim()) return true;
+  if (c.extraHeaders && typeof c.extraHeaders === 'object') {
+    for (const v of Object.values(c.extraHeaders)) {
+      if (v !== undefined && v !== null && String(v).trim()) return true;
+    }
+  }
+  return false;
+}
+
+function hasAnyCreds(c) {
+  if (!c || typeof c !== 'object') return false;
+  if (filterAuthCookies(c.cookieHeader)) return true;
   if (c.authorization && String(c.authorization).trim()) return true;
   if (c.extraHeaders && typeof c.extraHeaders === 'object') {
     for (const v of Object.values(c.extraHeaders)) {
@@ -899,8 +1162,13 @@ function credsFingerprint(c) {
     .map(([k, v]) => [k.toLowerCase(), String(v ?? '').trim()])
     .filter(([, v]) => Boolean(v))
     .sort((a, b) => a[0].localeCompare(b[0]));
+  const authCookiePairs = filterAuthCookies(c.cookieHeader)
+    .split(';')
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .sort();
   return crypto.createHash('sha256').update(JSON.stringify({
-    cookie: String(c.cookieHeader || '').trim(),
+    cookie: authCookiePairs.join('; '),
     auth: String(c.authorization || '').trim(),
     extra,
   })).digest('hex');
@@ -910,7 +1178,7 @@ export function extractRequiredCustomCreds(headers = {}) {
   const required = [];
   for (const k of Object.keys(headers || {})) {
     const low = k.toLowerCase();
-    if (low === 'cookie' || low === 'authorization' || low === 'host') continue;
+    if (low === 'cookie' || low === 'authorization' || low === 'proxy-authorization' || low === 'host') continue;
     if (isCredentialHeaderName(k)) required.push(low);
   }
   return required;
@@ -927,38 +1195,307 @@ export function missingRequiredHeaders(credsSlot, requiredHeaderLows = []) {
   return requiredHeaderLows.filter((h) => !avail.has(h));
 }
 
-function stripAuthFromTemplate({ headers = {}, url = '', body = '' }) {
-  const cleanHeaders = stripCredentialHeaders(headers);
-  let cleanUrl = url;
+function stripSensitiveJsonFields(val, prefix, requiredBodyFields, secretSet, origBodyFields, depth = 0) {
+  if (val === null || val === undefined || depth > 8) return val;
+  if (Array.isArray(val)) {
+    return val.map((item, idx) =>
+      stripSensitiveJsonFields(item, `${prefix}[${idx}]`, requiredBodyFields, secretSet, origBodyFields, depth + 1)
+    );
+  }
+  if (typeof val === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      const p = prefix ? `${prefix}.${k}` : k;
+      if (SENSITIVE_FIELD_RE.test(k) || SENSITIVE_QUERY_RE.test(k)) {
+        requiredBodyFields.push(p);
+        if (typeof v === 'string' && v.trim()) {
+          addCredentialStringValues(secretSet, v);
+          origBodyFields[p] = v;
+        }
+        continue;
+      }
+      out[k] = stripSensitiveJsonFields(v, p, requiredBodyFields, secretSet, origBodyFields, depth + 1);
+    }
+    return out;
+  }
+  return val;
+}
+
+// Unified request template shared by BOTH browser_replay and browser_authz_diff.
+// Strips all auth/session/CSRF/token values from headers, query params, and body
+// (nested JSON, form-urlencoded, multipart/form-data).
+export function buildRequestTemplate(rawReq = {}, slotACreds = null) {
+  const method = String(rawReq.method || 'GET').trim().toUpperCase() || 'GET';
+  const rawUrl = String(rawReq.url || '').trim();
+  const rawHeaders = rawReq.headers && typeof rawReq.headers === 'object' ? rawReq.headers : {};
+  const rawBody = rawReq.body === null || rawReq.body === undefined ? '' : String(rawReq.body);
+  const contentType = String(rawReq.contentType || getHeaderValueCaseInsensitive(rawHeaders, 'content-type') || '');
+
+  const requiredKinds = {
+    cookie: false,
+    authorization: false,
+    headers: [],
+    queryParams: [],
+    bodyFields: [],
+  };
+  const secretSet = new Set();
+  const origHeaderMap = {};
+  const origQueryMap = {};
+  const origBodyFields = {};
+  let origCookie = '';
+  let origAuth = '';
+
+  const cleanHeaders = {};
+  for (const [kRaw, vRaw] of Object.entries(rawHeaders)) {
+    const k = String(kRaw || '').trim();
+    if (!k) continue;
+    const low = k.toLowerCase();
+    const val = Array.isArray(vRaw) ? vRaw.join('; ') : String(vRaw ?? '');
+    if (low === 'host' || low === 'content-length' || low === 'transfer-encoding' || low === 'connection') continue;
+    if (low === 'cookie') {
+      const authCookies = filterAuthCookies(val);
+      if (authCookies) {
+        requiredKinds.cookie = true;
+        origCookie = authCookies;
+        addCredentialStringValues(secretSet, authCookies);
+      }
+      continue;
+    }
+    if (low === 'authorization' || low === 'proxy-authorization') {
+      if (val.trim()) {
+        requiredKinds.authorization = true;
+        if (!origAuth) origAuth = val.trim();
+        addCredentialStringValues(secretSet, val);
+      }
+      continue;
+    }
+    if (SENSITIVE_HEADER_RE.test(k) || isCredentialHeaderName(k)) {
+      if (val.trim()) {
+        if (!requiredKinds.headers.includes(low)) requiredKinds.headers.push(low);
+        origHeaderMap[k] = val;
+        addCredentialStringValues(secretSet, val);
+      }
+      continue;
+    }
+    cleanHeaders[k] = val;
+  }
+
+  let cleanUrl = rawUrl;
   try {
-    const u = new URL(String(url));
-    for (const [k] of [...u.searchParams.entries()]) {
-      if (SENSITIVE_QUERY_RE.test(k)) u.searchParams.delete(k);
+    const u = new URL(rawUrl);
+    for (const [k, v] of [...u.searchParams.entries()]) {
+      if (SENSITIVE_QUERY_RE.test(k)) {
+        u.searchParams.delete(k);
+        if (!requiredKinds.queryParams.includes(k)) requiredKinds.queryParams.push(k);
+        if (String(v || '').trim()) {
+          origQueryMap[k] = String(v);
+          addCredentialStringValues(secretSet, v);
+        }
+      }
     }
     cleanUrl = u.toString();
   } catch { /* keep */ }
-  let cleanBody = body;
-  if (typeof body === 'string' && body.trim()) {
-    const t = body.trim();
-    if (t.startsWith('{') && t.endsWith('}')) {
-      try {
-        const j = JSON.parse(t);
-        if (j && typeof j === 'object' && !Array.isArray(j)) {
-          for (const k of Object.keys(j)) {
-            if (SENSITIVE_FIELD_RE.test(k)) delete j[k];
+
+  let cleanBody = rawBody;
+  const bodyTrim = rawBody.trim();
+  const ctLow = contentType.toLowerCase();
+  if (bodyTrim) {
+    const mpBoundary = ctLow.includes('multipart/form-data') || rawBody.startsWith('--')
+      ? parseMultipartBoundary(contentType, rawBody)
+      : '';
+    if (mpBoundary) {
+      const parts = parseMultipartParts(rawBody, mpBoundary);
+      if (parts) {
+        const kept = [];
+        for (const p of parts) {
+          const pname = String(p.name || '').trim();
+          if (pname && (SENSITIVE_FIELD_RE.test(pname) || SENSITIVE_QUERY_RE.test(pname))) {
+            if (!requiredKinds.bodyFields.includes(pname)) requiredKinds.bodyFields.push(pname);
+            if (p.value.trim()) {
+              origBodyFields[pname] = p.value.trim();
+              addCredentialStringValues(secretSet, p.value.trim());
+            }
+            continue;
           }
-          cleanBody = JSON.stringify(j);
+          kept.push(p.raw);
         }
+        const delim = `--${mpBoundary}`;
+        cleanBody = kept.length ? `${delim}${kept.join(delim)}${delim}--\r\n` : `${delim}--\r\n`;
+      }
+    } else if (ctLow.includes('json') || ((bodyTrim.startsWith('{') && bodyTrim.endsWith('}')) || (bodyTrim.startsWith('[') && bodyTrim.endsWith(']')))) {
+      try {
+        const parsed = JSON.parse(bodyTrim);
+        const stripped = stripSensitiveJsonFields(parsed, '', requiredKinds.bodyFields, secretSet, origBodyFields, 0);
+        cleanBody = JSON.stringify(stripped);
+      } catch { /* keep */ }
+    } else if (ctLow.includes('application/x-www-form-urlencoded') || (bodyTrim.includes('=') && !/[\s{}]/.test(bodyTrim))) {
+      try {
+        const sp = new URLSearchParams(bodyTrim);
+        for (const [k, v] of [...sp.entries()]) {
+          if (SENSITIVE_FIELD_RE.test(k) || SENSITIVE_QUERY_RE.test(k)) {
+            sp.delete(k);
+            if (!requiredKinds.bodyFields.includes(k)) requiredKinds.bodyFields.push(k);
+            if (String(v || '').trim()) {
+              origBodyFields[k] = String(v);
+              addCredentialStringValues(secretSet, v);
+            }
+          }
+        }
+        cleanBody = sp.toString();
       } catch { /* keep */ }
     }
   }
-  return { cleanHeaders, cleanUrl, cleanBody };
+
+  for (const s of collectSlotSecretValues(slotACreds)) {
+    addCredentialStringValues(secretSet, s);
+  }
+
+  return {
+    method,
+    originalUrl: rawUrl,
+    originalBody: rawBody,
+    contentType,
+    cleanUrl,
+    cleanHeaders,
+    cleanBody,
+    requiredKinds,
+    sourceSecretValues: [...secretSet],
+    _origA: {
+      cookieHeader: origCookie,
+      authorization: origAuth,
+      extraHeaders: origHeaderMap,
+      queryParams: origQueryMap,
+      bodyFields: origBodyFields,
+    },
+  };
+}
+
+function getExtraHeaderCI(slotCreds, lowName) {
+  if (!slotCreds || !slotCreds.extraHeaders || typeof slotCreds.extraHeaders !== 'object') return null;
+  for (const [k, v] of Object.entries(slotCreds.extraHeaders)) {
+    if (k.trim().toLowerCase() === lowName && v !== undefined && v !== null && String(v).trim()) {
+      return [k, String(v)];
+    }
+  }
+  return null;
+}
+
+export function applyTemplateForSlot(template, slotLabel, slotCreds = {}) {
+  if (slotLabel === 'Anon') {
+    return {
+      ok: true,
+      missingCredentials: [],
+      url: template.cleanUrl,
+      headers: { ...template.cleanHeaders },
+      body: template.cleanBody,
+      authHeaders: {},
+    };
+  }
+
+  const isSlotA = slotLabel === 'A';
+  const rk = template.requiredKinds || { cookie: false, authorization: false, headers: [], queryParams: [], bodyFields: [] };
+  const missingCredentials = [];
+
+  const filteredCookie = filterAuthCookies(slotCreds && slotCreds.cookieHeader);
+  const authCookie = filteredCookie || (isSlotA ? template._origA.cookieHeader : '');
+  const authHeader = (slotCreds && String(slotCreds.authorization || '').trim())
+    || (isSlotA ? template._origA.authorization : '');
+
+  if (rk.cookie && !authCookie) missingCredentials.push('cookie');
+  if (rk.authorization && !authHeader) missingCredentials.push('authorization');
+
+  const extraHeaders = {};
+  if (slotCreds && slotCreds.extraHeaders && typeof slotCreds.extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(slotCreds.extraHeaders)) {
+      if (v !== undefined && v !== null && String(v).trim()) extraHeaders[k] = String(v);
+    }
+  }
+  for (const reqH of rk.headers || []) {
+    if (!getExtraHeaderCI(slotCreds, reqH)) {
+      if (isSlotA) {
+        const orig = getExtraHeaderCI({ extraHeaders: template._origA.extraHeaders }, reqH);
+        if (orig) { extraHeaders[orig[0]] = orig[1]; continue; }
+      }
+      missingCredentials.push(`header:${reqH}`);
+    }
+  }
+
+  let outUrl = template.cleanUrl;
+  let outBody = template.cleanBody;
+  if ((rk.queryParams && rk.queryParams.length) || (rk.bodyFields && rk.bodyFields.length)) {
+    const slotQp = (slotCreds && slotCreds.queryParams && typeof slotCreds.queryParams === 'object') ? slotCreds.queryParams : {};
+    const slotBf = (slotCreds && slotCreds.bodyFields && typeof slotCreds.bodyFields === 'object') ? slotCreds.bodyFields : {};
+    if (rk.queryParams && rk.queryParams.length) {
+      let uObj = null;
+      try { uObj = new URL(outUrl); } catch { /* ignore */ }
+      for (const qp of rk.queryParams) {
+        const val = slotQp[qp] !== undefined && String(slotQp[qp]).trim()
+          ? String(slotQp[qp])
+          : (isSlotA && template._origA.queryParams[qp] ? template._origA.queryParams[qp] : '');
+        if (!val) missingCredentials.push(`query:${qp}`);
+        else if (uObj) uObj.searchParams.set(qp, val);
+      }
+      if (uObj) outUrl = uObj.toString();
+    }
+    if (rk.bodyFields && rk.bodyFields.length) {
+      let allPresent = true;
+      for (const bf of rk.bodyFields) {
+        const val = slotBf[bf] !== undefined && String(slotBf[bf]).trim()
+          ? String(slotBf[bf])
+          : (isSlotA && template._origA.bodyFields[bf] ? template._origA.bodyFields[bf] : '');
+        if (!val) { missingCredentials.push(`body:${bf}`); allPresent = false; }
+      }
+      if (allPresent && isSlotA && Object.keys(slotBf).length === 0) {
+        // Restore A's exact original body when slot A owns the captured template.
+        outBody = template.originalBody;
+      }
+    }
+  }
+
+  if (missingCredentials.length > 0) {
+    return {
+      ok: false,
+      code: 'CREDENTIALS_INCOMPLETE',
+      missingCredentials,
+      url: template.cleanUrl,
+      headers: { ...template.cleanHeaders },
+      body: template.cleanBody,
+      authHeaders: {},
+    };
+  }
+
+  const authHeaders = {};
+  if (authCookie) authHeaders.cookieHeader = authCookie;
+  if (authHeader) authHeaders.authorization = authHeader;
+  if (Object.keys(extraHeaders).length > 0) authHeaders.extraHeaders = extraHeaders;
+
+  return {
+    ok: true,
+    missingCredentials: [],
+    url: outUrl,
+    headers: { ...template.cleanHeaders },
+    body: outBody,
+    authHeaders,
+  };
+}
+
+function getDottedJsonValue(parsed, dottedPath) {
+  if (!parsed || typeof parsed !== 'object' || !dottedPath) return undefined;
+  const parts = String(dottedPath).split('.');
+  let cur = parsed;
+  for (const p of parts) {
+    if (cur === null || typeof cur !== 'object' || !Object.hasOwn(cur, p)) return undefined;
+    cur = cur[p];
+  }
+  return cur;
 }
 
 export async function runAuthzDiff({
   request,
   creds = {},
   fields = [],
+  identityUrl = '',
+  identityField = '',
   scopeHosts = [],
   getScopeHosts = null,
   allowedLocalHosts = {},
@@ -970,13 +1507,9 @@ export async function runAuthzDiff({
   activeRequests = null,
   sendFn = sendScopedRequest,
 } = {}) {
-  const requiredCustom = extractRequiredCustomCreds(request.headers || {});
-  const { cleanHeaders, cleanUrl, cleanBody } = stripAuthFromTemplate({
-    headers: request.headers || {},
-    url: request.url,
-    body: request.body || '',
-  });
-  const knownSecrets = collectCredentialValues(creds);
+  const template = buildRequestTemplate(request, creds.A || null);
+  const slotASecrets = template.sourceSecretValues.filter((v) => String(v || '').trim().length >= 6);
+  const knownSecrets = [...new Set([...collectCredentialValues(creds), ...template.sourceSecretValues])];
 
   const baseResp = {
     ok: true,
@@ -989,16 +1522,27 @@ export async function runAuthzDiff({
     },
     dynamicFieldsIgnored: [],
     matchedFields: [],
+    identityVerified: false,
   };
 
-  if (!hasAnyCreds(creds.B)) {
+  if (!hasRawAnyCreds(creds.B)) {
     return { ...baseResp, classification: 'session-missing', sessions: {} };
   }
-  if (missingRequiredHeaders(creds.B, requiredCustom).length > 0) {
+  const bApplied = applyTemplateForSlot(template, 'B', creds.B || {});
+  if (!bApplied.ok) {
     return {
       ...baseResp,
       classification: 'credentials-incomplete',
-      missingHeaders: missingRequiredHeaders(creds.B, requiredCustom),
+      missingCredentials: bApplied.missingCredentials,
+      missingHeaders: bApplied.missingCredentials.filter((m) => m.startsWith('header:')).map((m) => m.slice(7)),
+      sessions: {},
+    };
+  }
+  if (!hasAnyCreds(creds.B)) {
+    return {
+      ...baseResp,
+      classification: 'credentials-incomplete',
+      missingCredentials: ['auth-session'],
       sessions: {},
     };
   }
@@ -1006,12 +1550,15 @@ export async function runAuthzDiff({
     return { ...baseResp, classification: 'same-session', sessions: {} };
   }
 
-  const runOne = (authHeaders) => sendFn({
+  const aApplied = applyTemplateForSlot(template, 'A', creds.A || {});
+  const anonApplied = applyTemplateForSlot(template, 'Anon', {});
+
+  const runApplied = (applied, forbiddenSecrets = []) => sendFn({
     method: request.method || 'GET',
-    url: cleanUrl,
-    headers: cleanHeaders,
-    body: cleanBody,
-    authHeaders,
+    url: applied.url,
+    headers: applied.headers,
+    body: applied.body,
+    authHeaders: applied.authHeaders,
     scopeHosts,
     getScopeHosts,
     allowedLocalHosts,
@@ -1022,15 +1569,73 @@ export async function runAuthzDiff({
     deadlineMs,
     dnsLookup,
     activeRequests,
+    forbiddenSecrets,
   });
 
-  const rA1 = await runOne(creds.A || {});
+  // Optional identity probe (strictly in-scope safe GET)
+  let identityVerified = false;
+  let bSessionLivenessVerified = false;
+  const idUrlRaw = String(identityUrl || '').trim();
+  const idFieldRaw = String(identityField || '').trim();
+  if (idUrlRaw && idFieldRaw) {
+    let resolvedIdUrl = '';
+    try { resolvedIdUrl = new URL(idUrlRaw, request.url).toString(); } catch { resolvedIdUrl = ''; }
+    const idRisk = resolvedIdUrl ? assessRequestRisk({ method: 'GET', url: resolvedIdUrl }) : null;
+    if (resolvedIdUrl && idRisk && !idRisk.requiresConfirm && !isDestructiveGetUrl(resolvedIdUrl)) {
+      const probeOne = (authHeaders, forbiddenSecrets) => sendFn({
+        method: 'GET',
+        url: resolvedIdUrl,
+        headers: {},
+        body: '',
+        authHeaders,
+        scopeHosts,
+        getScopeHosts,
+        allowedLocalHosts,
+        rateLimiter,
+        maxBodyBytes,
+        followRedirects: true,
+        isPaused,
+        deadlineMs,
+        dnsLookup,
+        activeRequests,
+        forbiddenSecrets,
+      });
+      const idAuthA = {
+        ...(filterAuthCookies(creds.A && creds.A.cookieHeader) ? { cookieHeader: filterAuthCookies(creds.A.cookieHeader) } : {}),
+        ...(creds.A && creds.A.authorization ? { authorization: creds.A.authorization } : {}),
+        ...(creds.A && creds.A.extraHeaders ? { extraHeaders: creds.A.extraHeaders } : {}),
+      };
+      const idAuthB = {
+        ...(filterAuthCookies(creds.B && creds.B.cookieHeader) ? { cookieHeader: filterAuthCookies(creds.B.cookieHeader) } : {}),
+        ...(creds.B && creds.B.authorization ? { authorization: creds.B.authorization } : {}),
+        ...(creds.B && creds.B.extraHeaders ? { extraHeaders: creds.B.extraHeaders } : {}),
+      };
+      const pA = await probeOne(idAuthA, []);
+      const pB = await probeOne(idAuthB, slotASecrets);
+      if (pA && pA.ok && pA.status >= 200 && pA.status < 300 && pB && pB.ok && pB.status >= 200 && pB.status < 300) {
+        try {
+          const valA = getDottedJsonValue(JSON.parse(pA.body), idFieldRaw);
+          const valB = getDottedJsonValue(JSON.parse(pB.body), idFieldRaw);
+          const nonEmpty = (v) => v !== undefined && v !== null && String(v).trim() !== '';
+          if (nonEmpty(valA) && nonEmpty(valB)) {
+            identityVerified = true;
+            if (JSON.stringify(valA) === JSON.stringify(valB)) {
+              return { ...baseResp, classification: 'same-session', identityVerified: true, sessions: {} };
+            }
+            bSessionLivenessVerified = true;
+          }
+        } catch { /* non-JSON identity response */ }
+      }
+    }
+  }
+
+  const rA1 = await runApplied(aApplied.ok ? aApplied : { url: template.cleanUrl, headers: template.cleanHeaders, body: template.cleanBody, authHeaders: creds.A || {} }, []);
   if (!rA1.ok) return { ok: false, code: rA1.code || 'DIFF_FAILED', error: scrubKnownSecrets(rA1.error, knownSecrets), session: 'A' };
-  const rA2 = await runOne(creds.A || {});
+  const rA2 = await runApplied(aApplied.ok ? aApplied : { url: template.cleanUrl, headers: template.cleanHeaders, body: template.cleanBody, authHeaders: creds.A || {} }, []);
   if (!rA2.ok) return { ok: false, code: rA2.code || 'DIFF_FAILED', error: scrubKnownSecrets(rA2.error, knownSecrets), session: 'A_control' };
-  const rB = await runOne(creds.B || {});
+  const rB = await runApplied(bApplied, slotASecrets);
   if (!rB.ok) return { ok: false, code: rB.code || 'DIFF_FAILED', error: scrubKnownSecrets(rB.error, knownSecrets), session: 'B' };
-  const rAnon = await runOne({});
+  const rAnon = await runApplied(anonApplied, slotASecrets);
   if (!rAnon.ok) return { ok: false, code: rAnon.code || 'DIFF_FAILED', error: scrubKnownSecrets(rAnon.error, knownSecrets), session: 'Anon' };
 
   const anyTruncated = Boolean(rA1.truncated || rA2.truncated || rB.truncated || rAnon.truncated);
@@ -1057,12 +1662,17 @@ export async function runAuthzDiff({
   const bOk = sB.status >= 200 && sB.status < 300;
   const anonOk = sAnon.status >= 200 && sAnon.status < 300;
   const aStable = aOk && a2Ok && sA.contentHash === sA2.contentHash;
+  if (bOk) bSessionLivenessVerified = true;
 
-  // Field-level comparison (respect caller `fields` if specified)
+  // Field-level comparison across A, B, AND Anon (respect caller `fields` if specified)
+  const hasExplicitFields = Array.isArray(fields) && fields.length > 0;
+  const selectedKeys = hasExplicitFields && sAraw._flat
+    ? fields.filter((f) => Object.hasOwn(sAraw._flat, f))
+    : [];
   const matchedFields = [];
   if (sAraw._flat && sBraw._flat) {
-    const candidateKeys = Array.isArray(fields) && fields.length
-      ? fields.filter((f) => Object.hasOwn(sAraw._flat, f))
+    const candidateKeys = hasExplicitFields
+      ? selectedKeys
       : Object.keys(sAraw._flat).filter((k) => !dynamicKeys.has(k));
     for (const k of candidateKeys) {
       if (Object.hasOwn(sBraw._flat, k) && JSON.stringify(sAraw._flat[k]) === JSON.stringify(sBraw._flat[k])) {
@@ -1070,30 +1680,45 @@ export async function runAuthzDiff({
       }
     }
   }
+  const anonMatchesAllSelected = hasExplicitFields && anonOk && Boolean(sAraw._flat && sAnonRaw._flat)
+    && selectedKeys.length > 0
+    && selectedKeys.every((k) => Object.hasOwn(sAnonRaw._flat, k) && JSON.stringify(sAraw._flat[k]) === JSON.stringify(sAnonRaw._flat[k]));
 
   let classification = 'inconclusive';
   let isCandidate = false;
+  let caveat = undefined;
+  let notice = AUTHZ_DIFF_NOTICE;
   if (anyTruncated || !aStable) {
     classification = 'inconclusive';
   } else if (sB.status === 401 || sB.status === 403) {
     classification = 'protected';
+    if (!identityVerified && !bSessionLivenessVerified) {
+      caveat = 'Session B liveness was not verified (provide identityUrl/identityField to rule out expired/invalid B credentials).';
+      notice = `${AUTHZ_DIFF_NOTICE} ${caveat}`;
+    }
   } else if (!bOk) {
     // 500, 404, 429, 3xx -> inconclusive (NEVER falsely 'protected')
     classification = 'inconclusive';
-  } else if (anonOk && sAnon.contentHash === sA.contentHash) {
+  } else if (hasExplicitFields && anonMatchesAllSelected) {
+    classification = 'public-content';
+  } else if (!hasExplicitFields && anonOk && sAnon.contentHash === sA.contentHash) {
     classification = 'public-content';
   } else if (bOk && (
-    (Array.isArray(fields) && fields.length ? matchedFields.length > 0 : sB.contentHash === sA.contentHash)
-  ) && (!anonOk || sAnon.contentHash !== sA.contentHash)) {
+    (hasExplicitFields ? matchedFields.length > 0 : sB.contentHash === sA.contentHash)
+  ) && (hasExplicitFields ? !anonMatchesAllSelected : (!anonOk || sAnon.contentHash !== sA.contentHash))) {
     classification = 'idor-candidate';
     isCandidate = true;
   }
 
   return {
     ...baseResp,
+    notice,
+    ...(caveat ? { caveat } : {}),
     isCandidate,
     label: isCandidate ? 'candidate' : 'not-candidate',
     classification,
+    identityVerified,
+    bSessionLivenessVerified,
     sessions: { A: sA, A_control: sA2, B: sB, Anon: sAnon },
     dynamicFieldsIgnored: [...dynamicKeys].sort(),
     matchedFields,

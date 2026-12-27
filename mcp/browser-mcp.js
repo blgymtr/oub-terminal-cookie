@@ -27,9 +27,12 @@ import {
   DEFAULT_RATE_LIMIT_PER_10S,
   isExplicitlyInScope,
   isDestructiveGetUrl,
+  assessRequestRisk,
   effectiveHttpMethod,
   detectProxyHeaders,
   buildRequestPreview,
+  buildRequestTemplate,
+  applyTemplateForSlot,
   isCredentialHeaderName,
   extractRequiredCustomCreds,
   missingRequiredHeaders,
@@ -445,6 +448,8 @@ export const TOOL_DEFS = Object.freeze([
         headers: { type: 'object', additionalProperties: { type: 'string' } },
         body: { type: 'string' },
         fields: { type: 'array', items: { type: 'string' } },
+        identityUrl: { type: 'string' },
+        identityField: { type: 'string' },
         tabId: { type: 'integer' },
       },
       additionalProperties: false,
@@ -2004,14 +2009,20 @@ export async function startStandaloneBridge({
             answer(403, { ok: false, code: hdrCheck.code, error: hdrCheck.error, instanceId });
             return;
           }
-          // Start from safe non-auth captured headers + caller-validated headers
+          // Start from safe non-auth captured headers + caller-validated headers (for preview & hash),
+          // and keep origReqHeaders (excl. hop-by-hop/host) so buildRequestTemplate detects required auth kinds.
           const finalHeaders = {};
+          const origReqHeaders = {};
+          const callerLowerKeys = new Set(Object.keys(hdrCheck.headers).map((k) => k.toLowerCase()));
           for (const [k, v] of Object.entries(base.reqHeaders || {})) {
             const low = k.toLowerCase();
-            if (low === 'host' || low === 'cookie' || low === 'authorization' || low === 'proxy-authorization' || low === 'content-length' || low === 'transfer-encoding' || low === 'connection') continue;
-            finalHeaders[k] = String(v ?? '');
+            if (low === 'host' || low === 'content-length' || low === 'transfer-encoding' || low === 'connection') continue;
+            if (!callerLowerKeys.has(low)) origReqHeaders[k] = String(v ?? '');
+            if (low === 'cookie' || low === 'authorization' || low === 'proxy-authorization') continue;
+            if (!callerLowerKeys.has(low)) finalHeaders[k] = String(v ?? '');
           }
           Object.assign(finalHeaders, hdrCheck.headers);
+          Object.assign(origReqHeaders, hdrCheck.headers);
           const finalBody = body.body !== undefined ? String(body.body) : String(base.reqBody || '');
 
           if (!isExplicitlyInScope(baseUrlObj.hostname, hosts)) {
@@ -2019,15 +2030,19 @@ export async function startStandaloneBridge({
             return;
           }
 
-          const requiredCustom = extractRequiredCustomCreds(finalHeaders);
-          const effMethod = effectiveHttpMethod({ method: finalMethod, headers: finalHeaders, url: finalUrl, body: finalBody });
-          const methodOverride = effMethod !== finalMethod;
+          const risk = assessRequestRisk({ method: finalMethod, headers: finalHeaders, url: finalUrl, body: finalBody });
+          const effMethod = risk.effectiveMethod;
+          const methodOverride = risk.hasOverride;
           const proxyHeaders = detectProxyHeaders(finalHeaders);
-          const destructiveGet = (effMethod === 'GET' || effMethod === 'HEAD') && isDestructiveGetUrl(finalUrl);
-          const needsConfirm = (effMethod !== 'GET' && effMethod !== 'HEAD') || destructiveGet || proxyHeaders.length > 0;
-          const confirmReason = methodOverride
-            ? 'method-override'
-            : (proxyHeaders.length > 0 ? 'proxy-header' : (destructiveGet ? 'destructive-get' : 'mutating-request'));
+          const destructiveGet = !risk.requiresConfirm && isDestructiveGetUrl(finalUrl);
+          const needsConfirm = risk.requiresConfirm || destructiveGet || proxyHeaders.length > 0;
+          const confirmReason = risk.overrideConflict
+            ? 'override-conflict'
+            : (risk.unknownOverride
+              ? 'unknown-override'
+              : (risk.hasOverride && risk.requiresConfirm
+                ? 'method-override'
+                : (proxyHeaders.length > 0 ? 'proxy-header' : (destructiveGet ? 'destructive-get' : 'mutating-request'))));
           const approvedHash = canonicalRequestHash({ method: finalMethod, url: finalUrl, headers: finalHeaders, body: finalBody });
           const startRev = policyRevision;
 
@@ -2073,35 +2088,33 @@ export async function startStandaloneBridge({
               return;
             }
             const authHeaders = slot === 'B' ? (credsRes.B || {}) : (credsRes.A || {});
-            // Enforce zero A/B session bleed on custom auth/CSRF/API-key headers
-            const replayHeaders = {};
-            for (const [k, v] of Object.entries(finalHeaders)) {
-              if (isCredentialHeaderName(k)) continue;
-              replayHeaders[k] = v;
+            const template = buildRequestTemplate(
+              { method: finalMethod, url: finalUrl, headers: origReqHeaders, body: finalBody },
+              credsRes.A || null
+            );
+            const applied = applyTemplateForSlot(template, slot, authHeaders);
+            if (!applied.ok) {
+              answer(403, {
+                ok: false,
+                code: 'CREDENTIALS_INCOMPLETE',
+                missingCredentials: applied.missingCredentials,
+                missingHeaders: applied.missingCredentials.filter((m) => m.startsWith('header:')).map((m) => m.slice(7)),
+                error: `session ${slot} is missing required credentials: ${applied.missingCredentials.join(', ')}`,
+                instanceId,
+              });
+              return;
             }
-            if (slot === 'B' && requiredCustom.length > 0) {
-              const missing = missingRequiredHeaders(authHeaders, requiredCustom);
-              if (missing.length > 0) {
-                answer(403, { ok: false, code: 'CREDENTIALS_INCOMPLETE', missingHeaders: missing, error: `session B is missing required auth headers: ${missing.join(', ')}`, instanceId });
-                return;
-              }
-            } else if (slot === 'A' && requiredCustom.length > 0 && (!authHeaders.extraHeaders || !Object.keys(authHeaders.extraHeaders).length)) {
-              // Keep captured A-slot custom headers only for slot A when vault didn't override them
-              for (const [k, v] of Object.entries(finalHeaders)) {
-                if (isCredentialHeaderName(k)) replayHeaders[k] = v;
-              }
-            }
-            const knownSecrets = collectCredentialValues({ A: credsRes.A, B: credsRes.B });
-            for (const [k, v] of Object.entries(replayHeaders)) {
-              if (isCredentialHeaderName(k)) knownSecrets.push(String(v || ''));
-            }
+            const forbiddenSecrets = slot === 'B'
+              ? template.sourceSecretValues.filter((v) => String(v || '').trim().length >= 6)
+              : [];
+            const knownSecrets = [...new Set([...collectCredentialValues({ A: credsRes.A, B: credsRes.B }), ...template.sourceSecretValues])];
             if (paused) { answer(403, { ok: false, code: 'PAUSED', error: 'STOP active before send', instanceId }); return; }
             const sendRes = await sendScopedRequest({
               method: finalMethod,
-              url: finalUrl,
-              headers: replayHeaders,
-              body: finalBody,
-              authHeaders,
+              url: applied.url,
+              headers: applied.headers,
+              body: applied.body,
+              authHeaders: applied.authHeaders,
               getScopeHosts: () => hosts,
               allowedLocalHosts,
               rateLimiter: faz4Limiter,
@@ -2110,6 +2123,7 @@ export async function startStandaloneBridge({
               isPaused: () => paused,
               deadlineMs: Date.now() + 30_000,
               activeRequests: faz4ActiveRequests,
+              forbiddenSecrets,
             });
             if (!sendRes.ok) {
               answer(403, {
@@ -2178,9 +2192,11 @@ export async function startStandaloneBridge({
             }
           }
           const diffRes = await runAuthzDiff({
-            request: { method: finalMethod, url: finalUrl, headers: finalHeaders, body: finalBody },
+            request: { method: finalMethod, url: finalUrl, headers: origReqHeaders, body: finalBody },
             creds: sessionCreds,
             fields: Array.isArray(body.fields) ? body.fields : [],
+            identityUrl: typeof body.identityUrl === 'string' ? body.identityUrl : '',
+            identityField: typeof body.identityField === 'string' ? body.identityField : '',
             getScopeHosts: () => hosts,
             allowedLocalHosts,
             rateLimiter: faz4Limiter,

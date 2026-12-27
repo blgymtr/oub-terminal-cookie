@@ -226,6 +226,27 @@ async function resetStats41(server) {
   await fetch(`${server.appBaseUrl.replace('app.acme.example', '127.0.0.1')}/api/faz41/stats/reset`, { method: 'POST' });
 }
 
+async function getStats42(server) {
+  const r = await fetch(`${server.appBaseUrl.replace('app.acme.example', '127.0.0.1')}/api/faz42/stats`);
+  const j = await r.json();
+  return j.stats;
+}
+
+async function resetStats42(server) {
+  await fetch(`${server.appBaseUrl.replace('app.acme.example', '127.0.0.1')}/api/faz42/stats/reset`, { method: 'POST' });
+}
+
+async function setVaultSlotObj(panel, slot, obj) {
+  await panel.evaluate(({ acct, val }) => new Promise((resolve) => {
+    chrome.storage.local.get(['vault'], (st) => {
+      const v = (st && st.vault && typeof st.vault === 'object') ? { ...st.vault } : {};
+      if (val === null) delete v[acct];
+      else v[acct] = val;
+      chrome.storage.local.set({ vault: v }, () => resolve(true));
+    });
+  }), { acct: slot, val: obj });
+}
+
 async function denyConfirm(panel, promise) {
   await panel.bringToFront();
   await panel.waitForSelector('#confirmBar.show', { timeout: 6000 });
@@ -343,9 +364,14 @@ async function main() {
       userPw: idFor('/api/faz41/user-pw'),
       redos: idFor('/api/faz41/redos-body'),
       trunc: idFor('/api/faz41/trunc-json'),
+      urlTokenEcho: idFor('/api/faz42/url-token-echo'),
+      formCsrf: idFor('/api/faz42/form-csrf'),
+      mixedFields: idFor('/api/faz42/mixed-fields'),
+      display: idFor('/api/faz42/display'),
+      me: idFor('/api/faz42/me'),
     };
-    if (!ids.cookieNotes || !ids.bearerNotes || !ids.customNotes) {
-      throw new Error(`Missing captured FAZ 4.1 IDs: ${JSON.stringify(ids)} (entries=${entries.length})`);
+    if (!ids.cookieNotes || !ids.bearerNotes || !ids.customNotes || !ids.urlTokenEcho || !ids.formCsrf) {
+      throw new Error(`Missing captured FAZ 4.1/4.2 IDs: ${JSON.stringify(ids)} (entries=${entries.length})`);
     }
 
     // Item 1: Destructive GETs, method overrides, proxy headers, 302 -> /account/delete
@@ -618,6 +644,160 @@ async function main() {
       return {
         ok,
         detail: `noLeaks=${noLeaks}, redosMs=${redosMs}, raw=${rawRes.status}/${rawJson.code}, iana=${JSON.stringify(ianaResults)}`,
+      };
+    });
+
+    // FAZ 4.2 Item 1 & 2: Monotonic method-override confirm, joined destructive root, benign display
+    await record('42.1-2. monotonic-override-joined-benign', async () => {
+      await sleep(10500);
+      await resetStats42(server);
+      const rDelGet = await denyConfirm(panel, mcp.callTool('browser_replay', {
+        requestId: ids.cookiePublic, method: 'DELETE', path: '/api/faz42/override-del',
+        headers: { 'X-HTTP-Method-Override': 'GET' }, tabId,
+      }, 30000));
+      const rPostGet = await denyConfirm(panel, mcp.callTool('browser_replay', {
+        requestId: ids.cookiePublic, method: 'POST', path: '/api/faz42/override-post',
+        query: '_method=GET', tabId,
+      }, 30000));
+      const rMulti = await denyConfirm(panel, mcp.callTool('browser_replay', {
+        requestId: ids.cookiePublic, method: 'GET', path: '/api/faz42/multi-override',
+        headers: { 'X-HTTP-Method': 'GET', 'X-HTTP-Method-Override': 'DELETE' }, tabId,
+      }, 30000));
+      const rJoined = await denyConfirm(panel, mcp.callTool('browser_replay', {
+        requestId: ids.cookiePublic, method: 'GET', path: '/deleteaccount', tabId,
+      }, 30000));
+      const rBenign = await mcp.callTool('browser_replay', {
+        requestId: ids.display, method: 'GET', path: '/api/faz42/display', tabId,
+      });
+      const st = await getStats42(server);
+      const allDenied = [rDelGet, rPostGet, rMulti, rJoined].every((r) => r.isError);
+      const ok = allDenied
+        && st.overrideDelHits === 0 && st.overridePostHits === 0
+        && st.multiOverrideHits === 0 && st.deleteAccountJoinedHits === 0
+        && !rBenign.isError && rBenign.data?.status === 200 && st.displayHits === 1;
+      return {
+        ok,
+        detail: `denied=${allDenied}, hits=[del=${st.overrideDelHits},post=${st.overridePostHits},multi=${st.multiOverrideHits},join=${st.deleteAccountJoinedHits}], benign=${rBenign.data?.status}/${st.displayHits}`,
+      };
+    });
+
+    // FAZ 4.2 Item 3: Unified template strips URL access_token & form csrf_token across replay/authz-diff
+    await record('42.3. unified-template-url-form-bleed', async () => {
+      await sleep(10500);
+      await resetStats42(server);
+      const host = new URL(server.appBaseUrl).hostname;
+      await setVaultSlotObj(panel, 'B', null);
+      const rUrlB = await mcp.callTool('browser_replay', {
+        requestId: ids.urlTokenEcho, slot: 'B', path: '/api/faz42/url-token-echo', tabId,
+      });
+      // Give B a cookie session WITHOUT csrf_token -> POST confirm cards approved -> credentials-incomplete!
+      await setVaultSlotObj(panel, 'B', {
+        host,
+        origin: server.appBaseUrl,
+        cookies: [{ name: 'sid', value: 'token_user_b', domain: host, path: '/' }],
+        authorization: '',
+        extraHeaders: {},
+      });
+      await panel.bringToFront();
+      let formDone = false;
+      const dFormP = mcp.callTool('browser_authz_diff', {
+        requestId: ids.formCsrf, path: '/api/faz42/form-csrf', tabId,
+      }, 30000).finally(() => { formDone = true; });
+      let approved = 0;
+      while (!formDone && approved < 4) {
+        const shown = await panel.evaluate(() => {
+          const bar = document.getElementById('confirmBar');
+          const txt = document.getElementById('confirmText');
+          return Boolean(bar && bar.classList.contains('show') && txt && /form-csrf/.test(txt.textContent || ''));
+        }).catch(() => false);
+        if (shown) {
+          const exp = await panel.$('#confirmExpand');
+          if (exp && await exp.isVisible().catch(() => false)) await exp.click();
+          await panel.click('#confirmYes');
+          approved += 1;
+          await sleep(150);
+        } else {
+          await sleep(80);
+        }
+      }
+      const dForm = await dFormP;
+      const st = await getStats42(server);
+      const noUrlLeak = !st.urlTokenSeen.includes('url_tok_a_42');
+      const noFormLeak = !st.formCsrfSeen.includes('csrf_tok_a_42');
+      const ok = rUrlB.isError && rUrlB.data?.code === 'CREDENTIALS_INCOMPLETE'
+        && !dForm.isError && dForm.data?.classification === 'credentials-incomplete' && dForm.data?.isCandidate === false
+        && noUrlLeak && noFormLeak;
+      return {
+        ok,
+        detail: `urlB=${rUrlB.data?.code}, formDiff=${dForm.data?.classification}(approved=${approved}), urlSeen=${JSON.stringify(st.urlTokenSeen)}, formSeen=${JSON.stringify(st.formCsrfSeen)}`,
+      };
+    });
+
+    // FAZ 4.2 Item 4 & 5: Analytics cookie filtering, optional identity probe, mixed-fields Anon match
+    await record('42.4-5. analytics-identity-mixed-fields', async () => {
+      await sleep(10500);
+      const host = new URL(server.appBaseUrl).hostname;
+      // B has ONLY analytics cookie _ga -> credentials-incomplete for Authorization request!
+      await setVaultSlotObj(panel, 'B', {
+        host,
+        origin: server.appBaseUrl,
+        cookies: [{ name: '_ga', value: 'GA1.2.999999.1', domain: host, path: '/' }],
+        authorization: '',
+        extraHeaders: {},
+      });
+      const dGaOnly = await mcp.callTool('browser_authz_diff', {
+        requestId: ids.bearerNotes, path: '/api/faz41/bearer/notes/1', tabId,
+      });
+
+      // Same sid=token_user_a (+ same A auth/extraHeaders) with DIFFERENT _ga -> same-session (NOT candidate!)
+      const vaultACopy = await panel.evaluate(() => new Promise((r) => chrome.storage.local.get(['vault'], (x) => r(x?.vault?.A || null))));
+      await setVaultSlotObj(panel, 'B', {
+        host,
+        origin: server.appBaseUrl,
+        cookies: [
+          { name: 'sid', value: 'token_user_a', domain: host, path: '/' },
+          { name: '_ga', value: 'GA1.2.DIFFERENT.9', domain: host, path: '/' },
+        ],
+        authorization: (vaultACopy && vaultACopy.authorization) || '',
+        extraHeaders: (vaultACopy && vaultACopy.extraHeaders) || {},
+      });
+      const dSameGa = await mcp.callTool('browser_authz_diff', {
+        requestId: ids.cookieNotes, path: '/api/faz41/cookie/notes/1', tabId,
+      });
+
+      // Real B session + optional identityUrl/identityField probe vs omitted
+      await sleep(10500);
+      await setVaultSlotObj(panel, 'B', {
+        host,
+        origin: server.appBaseUrl,
+        cookies: [{ name: 'sid', value: 'token_user_b', domain: host, path: '/' }],
+        authorization: '',
+        extraHeaders: {},
+      });
+      const dWithId = await mcp.callTool('browser_authz_diff', {
+        requestId: ids.cookieNotes,
+        path: '/api/faz41/cookie/notes/1',
+        identityUrl: `${server.appBaseUrl}/api/faz42/me`,
+        identityField: 'user.id',
+        tabId,
+      });
+      await sleep(10500);
+      const dNoId = await mcp.callTool('browser_authz_diff', {
+        requestId: ids.cookieNotes, path: '/api/faz41/cookie/notes/1', tabId,
+      });
+      // Item 5: mixed-fields with fields: ['status'] matches on Anon -> public-content!
+      const dMixed = await mcp.callTool('browser_authz_diff', {
+        requestId: ids.mixedFields, path: '/api/faz42/mixed-fields', fields: ['status'], tabId,
+      });
+
+      const ok = dGaOnly.data?.classification === 'credentials-incomplete' && dGaOnly.data?.isCandidate === false
+        && dSameGa.data?.classification === 'same-session' && dSameGa.data?.isCandidate === false
+        && dWithId.data?.identityVerified === true
+        && dNoId.data?.identityVerified === false
+        && dMixed.data?.classification === 'public-content' && dMixed.data?.isCandidate === false;
+      return {
+        ok,
+        detail: `gaOnly=${dGaOnly.data?.classification}, sameGa=${dSameGa.data?.classification}, idWith=${dWithId.data?.identityVerified}, idNo=${dNoId.data?.identityVerified}, mixed=${dMixed.data?.classification}(cand=${dMixed.data?.isCandidate})`,
       };
     });
   } finally {
