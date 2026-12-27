@@ -216,16 +216,34 @@ async function main() {
     }
   };
 
-  try {
-    standaloneSmoke = await runStandaloneSmoke(tmpRoot);
+  const withStepTimeout = async (stepName, timeoutMs, fn) => {
+    let timer = null;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(fn),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Startup failed at step "${stepName}": timed out after ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]);
+    } catch (err) {
+      const msg = String((err && err.message) || err);
+      if (msg.startsWith('Startup failed at step ')) throw err;
+      throw new Error(`Startup failed at step "${stepName}": ${msg}`);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
 
-    server = await startFixtureServer({ port: 0 });
-    bridge = await startStandaloneBridge({
+  try {
+    standaloneSmoke = await withStepTimeout('standaloneSmoke', 20000, () => runStandaloneSmoke(tmpRoot));
+
+    server = await withStepTimeout('fixtureServer', 10000, () => startFixtureServer({ port: 0 }));
+    bridge = await withStepTimeout('bridge', 10000, () => startStandaloneBridge({
       port: 0,
       target: 'e2e-acme',
       scopeHosts: ['app.acme.example'],
       mode: 'auto',
-    });
+    }));
 
     const conn = bridge.conn();
     const extToken = bridge.tokens ? bridge.tokens.extToken : conn.token;
@@ -239,16 +257,18 @@ async function main() {
     );
 
     mcp = new McpStdioClient(['--permission', 'auto', '--run-dir', tmpRunDir, '--allowed-dir', path.join(__dirname, 'fixtures')]);
-    await mcp.request('initialize', {
-      protocolVersion: '2024-11-05',
-      capabilities: {},
-      clientInfo: { name: 'oub-e2e-harness', version: '1.0.0' },
+    const toolCount = await withStepTimeout('mcpInit', 15000, async () => {
+      await mcp.request('initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'oub-e2e-harness', version: '1.0.0' },
+      });
+      mcp.notify('notifications/initialized', {});
+      const listRes = await mcp.request('tools/list', {});
+      return Array.isArray(listRes && listRes.tools) ? listRes.tools.length : 0;
     });
-    mcp.notify('notifications/initialized', {});
-    const listRes = await mcp.request('tools/list', {});
-    const toolCount = Array.isArray(listRes && listRes.tools) ? listRes.tools.length : 0;
     if (toolCount !== 21) {
-      throw new Error(`Expected 21 MCP tools from stdio server, got ${toolCount}`);
+      throw new Error(`Startup failed at step "mcpInit": Expected 21 MCP tools from stdio server, got ${toolCount}`);
     }
 
     const args = [
@@ -263,67 +283,77 @@ async function main() {
       args.push('--headless=new');
     }
 
-    context = await playwright.chromium.launchPersistentContext(tmpProfile, {
+    context = await withStepTimeout('launchBrowser', 20000, () => playwright.chromium.launchPersistentContext(tmpProfile, {
       headless: false,
       executablePath,
       args,
       viewport: { width: 1280, height: 800 },
+    }));
+
+    const extId = await withStepTimeout('serviceWorker', 15000, async () => {
+      let sw = context.serviceWorkers()[0];
+      if (!sw) sw = await context.waitForEvent('serviceworker', { timeout: 14000 });
+      return new URL(sw.url()).host;
     });
 
-    let sw = context.serviceWorkers()[0];
-    if (!sw) {
-      sw = await context.waitForEvent('serviceworker', { timeout: 15000 });
-    }
-    const extId = new URL(sw.url()).host;
-
     // Pair extension via the real Side Panel UI controls (no manual chrome.storage writes).
-    const pairPage = await context.newPage();
-    await pairPage.goto(`chrome-extension://${extId}/sidepanel.html`);
-    await pairPage.click('.tab[data-tab="ai"]');
-    await pairPage.check('#mcpEnabled');
-    await pairPage.fill('#mcpUrl', conn.hubUrl);
-    await pairPage.fill('#mcpToken', extToken);
-    await pairPage.fill('#mcpPolicyToken', policyToken);
-    await pairPage.click('#btn-save-mcp');
-    await pairPage.waitForFunction(() => {
-      const p = document.getElementById('wsPill');
-      return p && /WS/.test(p.textContent || '');
-    }, null, { timeout: 10000 }).catch(() => {});
+    const pairPage = await withStepTimeout('pairSidePanel', 20000, async () => {
+      const pp = await context.newPage();
+      await pp.goto(`chrome-extension://${extId}/sidepanel.html`);
+      await pp.click('.tab[data-tab="ai"]');
+      await pp.check('#mcpEnabled');
+      await pp.fill('#mcpUrl', conn.hubUrl);
+      await pp.fill('#mcpToken', extToken);
+      await pp.fill('#mcpPolicyToken', policyToken);
+      await pp.click('#btn-save-mcp');
+      await pp.waitForFunction(() => {
+        const p = document.getElementById('wsPill');
+        return p && /WS/.test(p.textContent || '');
+      }, null, { timeout: 10000 }).catch(() => {});
+      return pp;
+    });
 
     // Open target page on app.acme.example
-    const page = context.pages().find((p) => p !== pairPage) || await context.newPage();
-    await page.goto(`${server.appBaseUrl}/basic.html`, { waitUntil: 'domcontentloaded' });
-    await page.bringToFront();
+    const page = await withStepTimeout('gotoBasic', 15000, async () => {
+      const pg = context.pages().find((p) => p !== pairPage) || await context.newPage();
+      await pg.goto(`${server.appBaseUrl}/basic.html`, { waitUntil: 'domcontentloaded' });
+      await pg.bringToFront();
+      return pg;
+    });
 
     // Wait for extension WebSocket pairing to show up in MCP browser_status.
-    let paired = false;
-    let lastStatus = null;
-    for (let i = 0; i < 40; i++) {
-      const st = await mcp.callTool('browser_status', {});
-      lastStatus = st.data;
-      const exts = (st.data && Array.isArray(st.data.extensions)) ? st.data.extensions : [];
-      if (exts.length > 0 && exts[0].transport === 'ws') {
-        paired = true;
-        break;
+    await withStepTimeout('waitWsPaired', 15000, async () => {
+      let paired = false;
+      let lastStatus = null;
+      for (let i = 0; i < 40; i++) {
+        const st = await mcp.callTool('browser_status', {});
+        lastStatus = st.data;
+        const exts = (st.data && Array.isArray(st.data.extensions)) ? st.data.extensions : [];
+        if (exts.length > 0 && exts[0].transport === 'ws') {
+          paired = true;
+          break;
+        }
+        await sleep(250);
       }
-      await sleep(250);
-    }
-    if (!paired) {
-      throw new Error(`Extension did not pair over WebSocket: ${JSON.stringify(lastStatus)}`);
-    }
+      if (!paired) {
+        throw new Error(`Extension did not pair over WebSocket: ${JSON.stringify(lastStatus)}`);
+      }
+    });
 
     // Close helper pairing page so active tab is unambiguously the target page.
     await pairPage.close();
     await page.bringToFront();
 
-    const getTabId = async () => {
-      const res = await mcp.callTool('browser_tabs', { action: 'list' });
-      const tabs = (res.data && Array.isArray(res.data.tabs)) ? res.data.tabs : [];
-      const found = tabs.find((t) => t.host === 'app.acme.example' && !String(t.url).includes('/popup.html'));
-      return found ? found.id : undefined;
-    };
-    const tabId = await getTabId();
-    if (!tabId) throw new Error('Target app.acme.example tab not visible in browser_tabs');
+    const tabId = await withStepTimeout('getTabId', 10000, async () => {
+      for (let i = 0; i < 30; i++) {
+        const res = await mcp.callTool('browser_tabs', { action: 'list' });
+        const tabs = (res.data && Array.isArray(res.data.tabs)) ? res.data.tabs : [];
+        const found = tabs.find((t) => t.host === 'app.acme.example' && !String(t.url).includes('/popup.html'));
+        if (found) return found.id;
+        await sleep(100);
+      }
+      throw new Error('Target app.acme.example tab not visible in browser_tabs');
+    });
 
     // ---- Page 1: basic.html (7 scenarios) ----
     await record('1. input', async () => {

@@ -532,7 +532,16 @@ async function main() {
       const approved = await approveScope(mcp, panel, ['app.acme.example', 'sso.other.example']);
       if (!approved) return { ok: false, detail: 'failed to re-approve sso.other.example' };
       await page.bringToFront();
-      await sleep(300);
+      // Bounded wait for #xo-dlg-destr inside in-scope XO frame before triggering confirm.
+      let xoReady = false;
+      for (let i = 0; i < 30; i++) {
+        const xf = page.frames().find((f) => f.url().includes('sso.other.example'));
+        if (xf) {
+          xoReady = await xf.evaluate(() => Boolean(document.getElementById('xo-dlg-destr'))).catch(() => false);
+          if (xoReady) break;
+        }
+        await sleep(100);
+      }
 
       const holdDialog = () => {};
       page.on('dialog', holdDialog);
@@ -543,7 +552,10 @@ async function main() {
         await panel.waitForSelector('#confirmBar.show', { timeout: 6000 });
         // Navigate top page to out-of-scope host BEFORE clicking #confirmYes
         await page.goto(`${server.widgetBaseUrl}/faz3-widget-inner.html`, { waitUntil: 'load' }).catch(() => {});
-        await sleep(200);
+        for (let i = 0; i < 20; i++) {
+          if (page.url().includes('widget.third.example')) break;
+          await sleep(100);
+        }
         await panel.click('#confirmYes');
         const res = await accP;
         // Restore top page & scope

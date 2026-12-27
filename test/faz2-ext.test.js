@@ -276,8 +276,9 @@ test('FAZ2-1a: click defaults to CDP Input.* returning trusted:true, method:"cdp
   } finally { h2.cleanup(); }
 });
 
-test('FAZ2-1b: fill uses CDP Input.insertText, verifies read-back (FILL_NOT_APPLIED on mismatch), and sends keyUp in finally for press', async () => {
+test('FAZ2-1b: fill uses atomic oub-exec-fill (zero global CDP Input.insertText), verifies read-back (FILL_NOT_APPLIED on mismatch), and reports honest inputTrusted', async () => {
   let readBack = 'wrong-value';
+  const execCalls = [];
   const h = createBgHarness({
     token: 'tok-aaaaaaaaaaaaaaaa',
     activeTarget: 'acme',
@@ -288,6 +289,7 @@ test('FAZ2-1b: fill uses CDP Input.insertText, verifies read-back (FILL_NOT_APPL
     sendTabMessage: async (_tid, msg) => {
       if (msg.type === 'oub-prep-action') return { ok: true, id: 'o1', x: 40, y: 20, width: 120, height: 30, tag: 'textarea', inputType: '', isContentEditable: false };
       if (msg.type === 'oub-focus-state') return { ok: true, frameUrl: 'https://app.acme.example/', editable: true, tag: 'textarea', id: 'o1' };
+      if (msg.type === 'oub-exec-fill') { execCalls.push(msg); return { ok: true, method: 'execCommand', inputTrusted: false }; }
       if (msg.type === 'oub-check-value') return { ok: readBack === msg.expected, actual: readBack };
       return { ok: true };
     },
@@ -296,14 +298,17 @@ test('FAZ2-1b: fill uses CDP Input.insertText, verifies read-back (FILL_NOT_APPL
     const rBad = await h.ctx.runDriveOp(await h.ctx.getCfg(), { op: 'fill', selector: '#ta', value: 'hello', tabId: 1 }, 'hub');
     assert.equal(rBad.ok, false);
     assert.equal(rBad.code, 'FILL_NOT_APPLIED');
-    assert.equal(rBad.trusted, true);
-    assert.ok(h.cdpCalls.some((c) => c.method === 'Input.insertText' && c.params.text === 'hello'));
+    assert.equal(rBad.method, 'execCommand');
+    assert.equal(rBad.inputTrusted, false);
+    assert.equal(h.cdpCalls.some((c) => c.method === 'Input.insertText'), false, 'fill MUST NOT dispatch global CDP Input.insertText');
+    assert.ok(execCalls.some((m) => m.type === 'oub-exec-fill' && m.value === 'hello'));
 
     readBack = 'hello';
     const rOk = await h.ctx.runDriveOp(await h.ctx.getCfg(), { op: 'fill', selector: '#ta', value: 'hello', tabId: 1 }, 'hub');
     assert.equal(rOk.ok, true);
-    assert.equal(rOk.trusted, true);
-    assert.equal(rOk.method, 'cdp');
+    assert.equal(rOk.method, 'execCommand');
+    assert.equal(rOk.inputTrusted, false);
+    assert.equal(rOk.trusted, false);
   } finally { h.cleanup(); }
 });
 

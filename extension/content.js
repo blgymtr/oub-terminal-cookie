@@ -1720,6 +1720,155 @@
       sendResponse({ ok: true, value: raw, sensitive: isSensitiveField(el) });
       return false;
     }
+    if (msg.type === 'oub-exec-fill' || msg.type === 'oub-exec-clear' || msg.type === 'oub-exec-type-char' || msg.type === 'oub-exec-trusted-type') {
+      const isTrustedType = msg.type === 'oub-exec-trusted-type';
+      let el = null;
+      if (isTrustedType) {
+        el = msg.id ? (() => { const r = resolveRegisteredId(msg.id); return r.ok ? r.el : null; })() : deepActiveElement();
+        if (!el || el.isConnected === false) {
+          sendResponse({ ok: false, code: 'FOCUS_MOVED', error: 'focused element unavailable or detached' });
+          return false;
+        }
+        if (deepActiveElement() !== el) {
+          sendResponse({ ok: false, code: 'FOCUS_MOVED', error: 'focus moved before atomic trusted-type insertion' });
+          return false;
+        }
+      } else {
+        const r = msg.id ? resolveRegisteredId(msg.id) : resolveTarget(msg, { allowActive: false });
+        if (!r.ok) { sendResponse(r); return false; }
+        el = r.el;
+        if (!el || el.isConnected === false) {
+          sendResponse({ ok: false, code: 'STALE_ELEMENT', error: 'target element detached' });
+          return false;
+        }
+        if (deepActiveElement() !== el) {
+          sendResponse({ ok: false, code: 'FOCUS_MOVED', error: 'focus moved away from target element' });
+          return false;
+        }
+      }
+      const modeOp = (msg.type === 'oub-exec-type-char' || isTrustedType) ? 'type' : (msg.type === 'oub-exec-clear' ? 'clear' : 'fill');
+      if (!isEditableEl(el, modeOp)) {
+        sendResponse({ ok: false, code: 'NOT_EDITABLE', error: 'target element is not editable, disabled, or readonly' });
+        return false;
+      }
+      const doc = el.ownerDocument || document;
+      const win = doc.defaultView || window;
+      const isCe = Boolean(el.isContentEditable || (el.getAttribute && (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '')));
+      const curRaw = isCe ? textOf(el) : (el.value === undefined || el.value === null ? '' : String(el.value));
+      const selectAll = () => {
+        if (typeof el.select === 'function') el.select();
+        else if (typeof el.setSelectionRange === 'function' && typeof el.value === 'string') el.setSelectionRange(0, el.value.length);
+        else if (isCe && doc.createRange && win.getSelection) {
+          const range = doc.createRange();
+          range.selectNodeContents(el);
+          const sel = win.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      };
+      const caretEnd = () => {
+        if (typeof el.setSelectionRange === 'function' && typeof el.value === 'string') {
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        } else if (isCe && doc.createRange && win.getSelection) {
+          const range = doc.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          const sel = win.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      };
+      let inputFired = false;
+      let inputTrusted = false;
+      const onInput = (ev) => {
+        inputFired = true;
+        if (ev && ev.isTrusted === true) inputTrusted = true;
+      };
+      try { if (typeof el.addEventListener === 'function') el.addEventListener('input', onInput, true); } catch { /* ignore */ }
+      try {
+        if (typeof doc.execCommand !== 'function') {
+          sendResponse({ ok: false, code: 'EXEC_COMMAND_FAILED', error: 'document.execCommand unavailable' });
+          return false;
+        }
+        if (msg.type === 'oub-exec-clear') {
+          if (curRaw.length === 0) {
+            sendResponse({ ok: true, method: 'execCommand', inputTrusted: false, changed: false });
+            return false;
+          }
+          selectAll();
+          if (deepActiveElement() !== el) {
+            sendResponse({ ok: false, code: 'FOCUS_MOVED', error: 'focus moved before clear delete' });
+            return false;
+          }
+          const okDel = doc.execCommand('delete', false, null);
+          if (!okDel) {
+            sendResponse({ ok: false, code: 'EXEC_COMMAND_FAILED', error: 'document.execCommand(delete) returned false' });
+            return false;
+          }
+          sendResponse({ ok: true, method: 'execCommand', inputTrusted: inputFired ? inputTrusted : false, changed: true });
+          return false;
+        }
+        if (msg.type === 'oub-exec-fill') {
+          const val = String(msg.value == null ? '' : msg.value);
+          if (val.length === 0) {
+            if (curRaw.length === 0) {
+              sendResponse({ ok: true, method: 'execCommand', inputTrusted: false, changed: false });
+              return false;
+            }
+            selectAll();
+            if (deepActiveElement() !== el) {
+              sendResponse({ ok: false, code: 'FOCUS_MOVED', error: 'focus moved before fill delete' });
+              return false;
+            }
+            const okDel = doc.execCommand('delete', false, null);
+            if (!okDel) {
+              sendResponse({ ok: false, code: 'EXEC_COMMAND_FAILED', error: 'document.execCommand(delete) returned false' });
+              return false;
+            }
+            sendResponse({ ok: true, method: 'execCommand', inputTrusted: inputFired ? inputTrusted : false, changed: true });
+            return false;
+          }
+          selectAll();
+          if (deepActiveElement() !== el) {
+            sendResponse({ ok: false, code: 'FOCUS_MOVED', error: 'focus moved before fill insertText' });
+            return false;
+          }
+          const okIns = doc.execCommand('insertText', false, val);
+          if (!okIns) {
+            sendResponse({ ok: false, code: 'EXEC_COMMAND_FAILED', error: 'document.execCommand(insertText) returned false' });
+            return false;
+          }
+          sendResponse({ ok: true, method: 'execCommand', inputTrusted: inputFired ? inputTrusted : false, changed: true });
+          return false;
+        }
+        // oub-exec-type-char / oub-exec-trusted-type
+        const ch = String(msg.char == null ? '' : msg.char);
+        if (ch.length === 0) {
+          sendResponse({ ok: true, method: 'execCommand', inputTrusted: false, changed: false });
+          return false;
+        }
+        if (msg.caretEnd === true) caretEnd();
+        if (deepActiveElement() !== el) {
+          sendResponse({ ok: false, code: 'FOCUS_MOVED', error: 'focus moved before atomic char insertion' });
+          return false;
+        }
+        let okCh = false;
+        if (ch === '\n' && isCe) {
+          okCh = Boolean(doc.execCommand('insertLineBreak', false, null)) || Boolean(doc.execCommand('insertText', false, '\n'));
+        } else {
+          okCh = Boolean(doc.execCommand('insertText', false, ch));
+        }
+        if (!okCh) {
+          sendResponse({ ok: false, code: 'EXEC_COMMAND_FAILED', error: 'document.execCommand(insertText) returned false for char' });
+          return false;
+        }
+        sendResponse({ ok: true, method: 'execCommand', inputTrusted: inputFired ? inputTrusted : false, changed: true });
+        return false;
+      } finally {
+        try { if (typeof el.removeEventListener === 'function') el.removeEventListener('input', onInput, true); } catch { /* ignore */ }
+      }
+    }
     if (msg.type === 'oub-check-value') {
       const r = msg.id ? resolveRegisteredId(msg.id) : resolveTarget(msg);
       if (!r.ok) { sendResponse(r); return false; }

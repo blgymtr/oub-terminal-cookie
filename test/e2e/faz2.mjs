@@ -322,9 +322,9 @@ async function main() {
           reState: window.__f2.reactVal,
           reEv: window.__f2.reactEvents,
         }));
-        const ok = !rIn.isError && rIn.data.trusted === true && rIn.data.method === 'cdp' && vals.inp === 'cdp-in'
-          && !rTa.isError && rTa.data.trusted === true && vals.ta === 'l1\nl2'
-          && !rCe.isError && rCe.data.trusted === true && vals.ce.includes('ce-ok')
+        const ok = !rIn.isError && rIn.data.trusted === true && rIn.data.method === 'execCommand' && vals.inp === 'cdp-in'
+          && !rTa.isError && rTa.data.trusted === true && rTa.data.method === 'execCommand' && vals.ta === 'l1\nl2'
+          && !rCe.isError && rCe.data.trusted === true && rCe.data.method === 'execCommand' && vals.ce.includes('ce-ok')
           && !rRe.isError && vals.re === 'react-99' && vals.reState === 'react-99' && vals.reEv >= 1
           && rRev.isError && rRev.data && rRev.data.code === 'FILL_NOT_APPLIED';
         return { ok, detail: `vals=${JSON.stringify(vals)}, revCode=${rRev.data && rRev.data.code}` };

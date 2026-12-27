@@ -1284,6 +1284,7 @@ export async function startStandaloneBridge({
   const extOpenDialogs = new Map();
   const cancelledActions = [];
   let pendingEnqueueTtl = null;
+  let suppressPolicyBroadcast = false;
   let allowedHosts = new Set();
 
   const updateExtOpenDialogs = (extId, rawDialogs) => {
@@ -1560,7 +1561,12 @@ export async function startStandaloneBridge({
             cancelAction(cand.id, 'ACTION_EXPIRED', 'action expired before delivery');
             continue;
           }
-          pendingAction = { ...cand, ttlMs: ttl };
+          pendingAction = {
+            ...cand,
+            ttlMs: ttl,
+            policyRevision,
+            effectiveMode: extBridge.getMcpPolicy().mode,
+          };
           break;
         }
         pruneCancelledActions();
@@ -1589,13 +1595,19 @@ export async function startStandaloneBridge({
           humanMode = body.mode.trim();
         }
         const effectiveNextMode = sessionCeiling ? stricterMode(humanMode, sessionCeiling) : humanMode;
-        const nextPolicy = extBridge.setMcpPolicy({ mode: effectiveNextMode, allowContent: body.allowContent });
+        let nextPolicy;
+        suppressPolicyBroadcast = true;
+        try {
+          nextPolicy = extBridge.setMcpPolicy({ mode: effectiveNextMode, allowContent: body.allowContent });
+        } finally {
+          suppressPolicyBroadcast = false;
+        }
         if (humanMode !== prevHumanMode || nextPolicy.mode !== cur.mode || nextPolicy.allowContent !== cur.allowContent) {
           policyRevision++;
           persistState();
           pushState();
         }
-        answer(200, { ok: true, instanceId, policyRevision, mcpPolicy: nextPolicy, humanMode });
+        answer(200, { ok: true, instanceId, policyRevision, mcpPolicy: nextPolicy, effectiveMode: nextPolicy.mode, humanMode });
         return;
       }
       if (u.pathname === '/api/ext/set-paused') {
@@ -1625,9 +1637,10 @@ export async function startStandaloneBridge({
       if (u.pathname === '/api/mcp/browser') {
         const op = String(body.op || 'status');
         if (op === 'status') {
+          const curPolicy = extBridge.getMcpPolicy();
           answer(200, {
             ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted,
-            browserLock: false, paused, policyRevision, mcpPolicy: extBridge.getMcpPolicy(),
+            browserLock: false, paused, policyRevision, mcpPolicy: curPolicy, effectiveMode: curPolicy.mode,
             extensions: extBridge.list(), openDialogs: getOpenDialogs(),
             burp: { configured: false, up: false, count: 0 },
             vault: { A: null, B: null }, pendingApprovals: publicApprovals(),
@@ -1699,6 +1712,20 @@ export async function startStandaloneBridge({
           const p = body.params && typeof body.params === 'object' ? { ...body.params } : {};
           // Strip caller-supplied requireConfirm: false so extension policy always decides.
           if (p.requireConfirm === false) delete p.requireConfirm;
+          const driveOp = String(p.op || '').trim().toLowerCase();
+          const curMode = extBridge.getMcpPolicy().mode;
+          const isReadOp = Boolean(OubGuards.DRIVE_READ_OPS && OubGuards.DRIVE_READ_OPS.has(driveOp));
+          if (curMode === 'read-only' && !isReadOp) {
+            answer(403, {
+              ok: false,
+              code: 'POLICY_READ_ONLY',
+              effectiveMode: 'read-only',
+              policyRevision,
+              instanceId,
+              error: `Action "${driveOp || 'drive'}" blocked because effective mode is read-only`,
+            });
+            return;
+          }
           const beforeIds = new Set(extBridge._actions.map((a) => a.id));
           const timeoutMs = computeActionTimeoutMs(p, extBridge.getMcpPolicy().mode, { actionTimeoutMs, confirmTimeoutMs });
           let actionPromise;
@@ -1759,14 +1786,23 @@ export async function startStandaloneBridge({
     if (!ws) return;
     const origSendJSON = ws.sendJSON.bind(ws);
     ws.sendJSON = (obj) => {
-      if (obj && obj.t === 'ext-action' && obj.ttlMs === undefined) {
-        const ttl = pendingEnqueueTtl != null
-          ? pendingEnqueueTtl
-          : remainingTtlMs(obj.id, actionTimeoutMs);
+      if (obj && obj.t === 'ext-policy') {
+        if (suppressPolicyBroadcast) return true;
+        return origSendJSON({ ...obj, instanceId, policyRevision });
+      }
+      if (obj && obj.t === 'ext-action') {
+        const ttl = obj.ttlMs !== undefined
+          ? obj.ttlMs
+          : (pendingEnqueueTtl != null ? pendingEnqueueTtl : remainingTtlMs(obj.id, actionTimeoutMs));
         if (pendingEnqueueTtl != null && obj.id && !actionMeta.has(obj.id)) {
           actionMeta.set(obj.id, { deadline: Date.now() + ttl, timeoutMs: ttl });
         }
-        return origSendJSON({ ...obj, ttlMs: Math.max(1, ttl) });
+        return origSendJSON({
+          ...obj,
+          ttlMs: Math.max(1, ttl),
+          policyRevision: obj.policyRevision !== undefined ? obj.policyRevision : policyRevision,
+          effectiveMode: obj.effectiveMode !== undefined ? obj.effectiveMode : extBridge.getMcpPolicy().mode,
+        });
       }
       return origSendJSON(obj);
     };
@@ -1844,15 +1880,20 @@ export async function startStandaloneBridge({
       pendingApprovals.delete(id);
       return applyApproval(rec);
     },
-    getState: () => ({
-      activeTarget,
-      scopeHosts: hosts.slice(),
-      mode: extBridge.getMcpPolicy().mode,
-      freeBrowse: unrestricted,
-      paused,
-      openDialogs: getOpenDialogs(),
-      pendingApprovals: [...pendingApprovals.values()],
-    }),
+    getState: () => {
+      const curMode = extBridge.getMcpPolicy().mode;
+      return {
+        activeTarget,
+        scopeHosts: hosts.slice(),
+        mode: curMode,
+        effectiveMode: curMode,
+        policyRevision,
+        freeBrowse: unrestricted,
+        paused,
+        openDialogs: getOpenDialogs(),
+        pendingApprovals: [...pendingApprovals.values()],
+      };
+    },
     conn: () => ({ hubUrl: `http://127.0.0.1:${boundPort}`, token: mcpToken }),
     close: () => new Promise((r) => {
       for (const a of extBridge._actions.slice()) {

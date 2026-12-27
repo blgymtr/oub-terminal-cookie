@@ -312,6 +312,16 @@ async function main() {
     // 0c: cross-origin focus leak guard + trusted-type NOT_EDITABLE
     await record('0c. cross-origin-focus-leak-guard', async () => {
       await pacer.wait(6);
+      // Bounded readiness wait so the initial cross-origin iframe has loaded before Tab focus test.
+      let xoFrame1 = null;
+      for (let i = 0; i < 40; i++) {
+        xoFrame1 = page.frames().find((f) => f.url().includes('sso.other.example') && !f.url().includes('autofocus'));
+        if (xoFrame1) {
+          const ready = await xoFrame1.evaluate(() => Boolean(window.__xo21)).catch(() => false);
+          if (ready) break;
+        }
+        await sleep(100);
+      }
       // Tab focus into cross-origin sso.other.example iframe
       await page.locator('#f21-pre-xo').focus();
       await page.keyboard.press('Tab');
@@ -320,7 +330,6 @@ async function main() {
       const rTtXo = await mcp.callTool('browser_act', { op: 'trusted-type', value: 'leaked', tabId });
 
       // Check ground truth in cross-origin frame
-      const xoFrame1 = page.frames().find((f) => f.url().includes('sso.other.example') && !f.url().includes('autofocus'));
       const xoSt1 = xoFrame1 ? await xoFrame1.evaluate(() => window.__xo21).catch(() => null) : null;
 
       // trusted-type on focused non-editable button -> NOT_EDITABLE
@@ -330,8 +339,15 @@ async function main() {
       // Mid-type autofocus cross-origin iframe steal
       await page.evaluate((p) => window.__armFocusSteal(p), server.port);
       const rTypeSteal = await mcp.callTool('browser_act', { op: 'type', selector: '#f21-steal-target', value: 'ABCDEFGHIJKLMNOPQRSTUVWX', tabId });
-      await sleep(300);
-      const xoAuto = page.frames().find((f) => f.url().includes('autofocus=1'));
+      let xoAuto = null;
+      for (let i = 0; i < 30; i++) {
+        xoAuto = page.frames().find((f) => f.url().includes('autofocus=1'));
+        if (xoAuto) {
+          const ready = await xoAuto.evaluate(() => Boolean(window.__xo21)).catch(() => false);
+          if (ready) break;
+        }
+        await sleep(100);
+      }
       const xoSt2 = xoAuto ? await xoAuto.evaluate(() => window.__xo21).catch(() => null) : null;
       const stSafe = await page.evaluate(() => window.__f21.safeClicks);
 
@@ -339,7 +355,7 @@ async function main() {
         && rTtXo.isError && rTtXo.data?.code === 'FRAME_OUT_OF_SCOPE'
         && (!xoSt1 || (xoSt1.typed === '' && xoSt1.deleteClicks === 0))
         && rTtBtn.isError && rTtBtn.data?.code === 'NOT_EDITABLE' && stSafe === 0
-        && rTypeSteal.isError && rTypeSteal.data?.code === 'FRAME_OUT_OF_SCOPE'
+        && rTypeSteal.isError && ['FRAME_OUT_OF_SCOPE', 'FOCUS_MOVED'].includes(rTypeSteal.data?.code)
         && (!xoSt2 || (xoSt2.typed === '' && xoSt2.deleteClicks === 0));
       return {
         ok,

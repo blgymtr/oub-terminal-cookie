@@ -158,20 +158,20 @@ test('FAZ3.1-0a-1: fill stops on NOT_EDITABLE / FOCUS_MOVED (not only FRAME_OUT_
   }
 });
 
-test('FAZ3.1-0a-2: fill starts focus check from top frame (frameId 0) and aborts BEFORE insertText if Backspace shifts focus to out-of-scope sibling iframe', async () => {
+test('FAZ3.1-0a-2: fill starts focus check from top frame (frameId 0), uses atomic oub-exec-fill (zero Backspace/insertText), and aborts on OOS focus or FOCUS_MOVED', async () => {
   const frames = [
     { frameId: 0, parentFrameId: -1, url: 'https://app.acme.example/', processId: 1 },
     { frameId: 5, parentFrameId: 0, url: 'https://sub.acme.example/in', processId: 2 },
     { frameId: 9, parentFrameId: 0, url: 'https://evil.other.example/out', processId: 3 },
   ];
   let focusCalls = 0;
-  let backspaceFired = false;
+  let forceOos = true;
+  let execCalls = 0;
   const h = createBgHarness(
     { scopeHosts: ['app.acme.example', 'sub.acme.example'], mcpPolicy: { mode: 'auto', allowContent: false } },
     {
       frames,
       onCdpSend: async (target, method, params) => {
-        if (method === 'Input.dispatchKeyEvent' && params.key === 'Backspace') backspaceFired = true;
         if (method === 'Page.getFrameTree' && !target.sessionId) {
           return {
             frameTree: {
@@ -190,7 +190,7 @@ test('FAZ3.1-0a-2: fill starts focus check from top frame (frameId 0) and aborts
           return { result: { value: params.contextId === 501 ? 'tok-5' : 'tok-9' } };
         }
         if (method === 'DOM.describeNode') {
-          return { node: { frameId: backspaceFired ? 'CDP_9' : 'CDP_5' } };
+          return { node: { frameId: forceOos ? 'CDP_9' : 'CDP_5' } };
         }
         return {};
       },
@@ -205,7 +205,10 @@ test('FAZ3.1-0a-2: fill starts focus check from top frame (frameId 0) and aborts
           if (fid === 0) return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: 'cross-origin iframe' };
           if (fid === 5) return { ok: true, frameUrl: 'https://sub.acme.example/in', editable: true, tag: 'input', id: 'o2' };
         }
-        if (msg.type === 'oub-select-all') return { ok: true };
+        if (msg.type === 'oub-exec-fill') {
+          execCalls++;
+          return { ok: false, code: 'FOCUS_MOVED', error: 'focus changed synchronously inside frame' };
+        }
         return { ok: true };
       },
     },
@@ -214,13 +217,24 @@ test('FAZ3.1-0a-2: fill starts focus check from top frame (frameId 0) and aborts
     h.debuggerOnEvent.fire({ tabId: 1 }, 'Runtime.executionContextCreated', {
       context: { id: 501, origin: EXT_ORIGIN, auxData: { type: 'isolated', isDefault: false, frameId: 'CDP_5' } },
     });
+    // Case 1: focus already moved to OOS sibling iframe before oub-exec-fill -> FRAME_OUT_OF_SCOPE, zero exec/CDP write
     const r = await h.ctx.runDriveOp(await h.ctx.getCfg(), { op: 'fill', id: 'f5_o2', value: 'leaked' }, 'hub');
-    assert.equal(r.ok, false, 'fill MUST abort when focus moves to sibling OOS iframe after Backspace');
+    assert.equal(r.ok, false, 'fill MUST abort when focus is in sibling OOS iframe');
     assert.equal(r.code, 'FRAME_OUT_OF_SCOPE');
+    assert.equal(execCalls, 0);
     assert.equal(h.cdpCalls.some((c) => c.method === 'Input.insertText'), false, 'insertText MUST NOT fire into OOS iframe');
+    assert.equal(h.cdpCalls.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.key === 'Backspace'), false, 'fill MUST NOT dispatch global Backspace');
     const firstTopFocus = h.tabMsgCalls.find((c) => c.msg.type === 'oub-focus-state');
     assert.equal((firstTopFocus && firstTopFocus.sendOpts && firstTopFocus.sendOpts.frameId) || 0, 0, 'focus walk MUST start at top frame 0');
-    assert.ok(focusCalls >= 2, 'must re-check focus before insertText');
+    assert.ok(focusCalls >= 1);
+
+    // Case 2: focus steals between SW check and content.js turn -> oub-exec-fill refuses with FOCUS_MOVED, zero CDP insertText
+    forceOos = false;
+    const r2 = await h.ctx.runDriveOp(await h.ctx.getCfg(), { op: 'fill', id: 'f5_o2', value: 'leaked' }, 'hub');
+    assert.equal(r2.ok, false);
+    assert.equal(r2.code, 'FOCUS_MOVED');
+    assert.equal(execCalls, 1);
+    assert.equal(h.cdpCalls.some((c) => c.method === 'Input.insertText'), false);
   } finally {
     h.cleanup();
   }

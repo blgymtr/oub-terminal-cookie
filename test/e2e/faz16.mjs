@@ -331,8 +331,12 @@ async function runItem3Tests(playwright, server, record) {
 
       // Queue a pending approval so Bridge A has pendingApprovals populated
       await mcp.callTool('browser_target', { action: 'set-scope', scopeHosts: ['app.acme.example', 'extra.acme.example'] });
-      await sleep(250);
-      const stA = await panelStatus(panel);
+      let stA = null;
+      for (let i = 0; i < 40; i++) {
+        stA = await panelStatus(panel);
+        if (stA && Array.isArray(stA.pendingApprovals) && stA.pendingApprovals.length > 0) break;
+        await sleep(100);
+      }
       const instA = stA && stA.instanceId;
       const hadPending = stA && Array.isArray(stA.pendingApprovals) && stA.pendingApprovals.length > 0;
       const hadFreeA = Boolean(stA && stA.freeBrowse);
@@ -451,7 +455,12 @@ async function runItem3Tests(playwright, server, record) {
         mcpPolicy: { mode: 'auto', allowContent: true },
       });
       await sleep(300);
-      const stAfterStale = await panelStatus(panel);
+      let stAfterStale = null;
+      for (let i = 0; i < 20; i++) {
+        stAfterStale = await panelStatus(panel);
+        if (stAfterStale && stAfterStale.paused === false) break;
+        await sleep(100);
+      }
       const staleDropped = stAfterStale
         && stAfterStale.activeTarget === 'fresh-target'
         && stAfterStale.policyRevision === 10
@@ -521,7 +530,14 @@ async function runItem4And5Tests(playwright, server, record) {
 
     page = context.pages().find((p) => p !== panel) || await context.newPage();
     await page.goto(`${server.appBaseUrl}/faz16-pointcheck.html`, { waitUntil: 'load' });
-    await sleep(600);
+    await page.waitForFunction(() => {
+      const fA = document.getElementById('so-delete-frame');
+      const fB = document.getElementById('nested-so-frame');
+      const fD = document.getElementById('so-shadow-delete-frame');
+      return Boolean(fA && fA.contentDocument && fA.contentDocument.getElementById('inner-delete-btn')
+        && fB && fB.contentDocument
+        && fD && fD.contentDocument);
+    }, null, { timeout: 10000 });
     if (!(await waitForWsPaired(mcp))) throw new Error('Extension did not pair for Item 4/5');
     // Explicitly select auto mode via real Side Panel button so trusted-click hits point-check instead of confirm bar.
     await panel.bringToFront();

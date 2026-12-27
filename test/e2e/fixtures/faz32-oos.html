@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 3.2 OOS Focus Stealer</title>
+</head>
+<body style="margin:4px;font-family:system-ui,sans-serif;background:#fee2e2;">
+  <input id="oos-in" type="text" placeholder="OOS Input" value="">
+  <script>
+    const inp = document.getElementById('oos-in');
+    window.__oos32 = { typed: '', charEvents: 0, textKeys: [] };
+    const reportLeak = (kind, data) => {
+      try { parent.postMessage({ type: 'faz32-oos-leak', kind, data, val: inp.value }, '*'); } catch {}
+    };
+    inp.addEventListener('input', (e) => {
+      window.__oos32.typed = e.target.value;
+      window.__oos32.charEvents += 1;
+      reportLeak('input', e.target.value);
+    });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        window.__oos32.textKeys.push(e.key);
+        reportLeak('keydown', e.key);
+      }
+    });
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'focus-oos') {
+        inp.focus();
+      }
+    });
+    if (location.search.includes('autofocus=1')) {
+      inp.focus();
+    }
+  </script>
+</body>
+</html>

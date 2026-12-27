@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 3.2 Atomic Text Insertion Matrix</title>
+  <style>
+    body { margin: 12px; font-family: system-ui, sans-serif; background: #f8fafc; }
+    section { border: 1px solid #cbd5e1; padding: 8px; margin-bottom: 10px; background: #fff; }
+    iframe { width: 320px; height: 42px; border: 2px solid #dc2626; display: inline-block; margin-right: 6px; }
+    input, textarea { margin: 3px; padding: 4px 6px; }
+    #f32-ce { display: inline-block; min-width: 160px; min-height: 44px; border: 1px solid #475569; padding: 4px; }
+  </style>
+</head>
+<body>
+  <section id="sec-func">
+    <input id="f32-trust-in" type="text" placeholder="Trust Probe">
+    <input id="f32-react" type="text" placeholder="React Controlled">
+    <textarea id="f32-ta" rows="3" cols="24" placeholder="Textarea"></textarea>
+    <div id="f32-ce" contenteditable="true"></div>
+    <input id="f32-max" type="text" maxlength="5" placeholder="Max 5">
+    <input id="f32-clear" type="text" value="clear-me">
+    <input id="f32-tt" type="text" value="pre-">
+    <input id="f32-exec-fail" type="text" value="keep-orig">
+  </section>
+
+  <section id="sec-stress">
+    <input id="stress-in" type="text" placeholder="Stress Target">
+    <iframe id="oos-base" src="http://sso.other.example:__PORT__/faz32-oos.html" title="OOS Base"></iframe>
+    <div id="oos-slot"></div>
+  </section>
+
+  <script>
+    const byId = (id) => document.getElementById(id);
+    window.__f32 = {
+      inputTrusted: [],
+      reactVal: '',
+      reactEvents: 0,
+      leaks: [],
+      oosPort: __PORT__,
+      stressArmed: false,
+      seed: 1337,
+    };
+
+    const nextDelayMs = () => {
+      // Deterministic LCG 0..30ms
+      window.__f32.seed = (window.__f32.seed * 1664525 + 1013904223) >>> 0;
+      return window.__f32.seed % 31;
+    };
+
+    byId('f32-trust-in').addEventListener('input', (e) => {
+      window.__f32.inputTrusted.push(Boolean(e.isTrusted));
+    });
+
+    // React-style controlled input (tracks internal value + setter)
+    const reactEl = byId('f32-react');
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    reactEl.addEventListener('input', (e) => {
+      window.__f32.reactVal = e.target.value;
+      window.__f32.reactEvents += 1;
+      nativeSetter.call(reactEl, window.__f32.reactVal);
+    });
+
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'faz32-oos-leak') {
+        window.__f32.leaks.push({ kind: e.data.kind, data: e.data.data, val: e.data.val });
+      }
+    });
+
+    const triggerSteal = (injectAuto) => {
+      if (!window.__f32.stressArmed) return;
+      const delay = nextDelayMs();
+      setTimeout(() => {
+        if (!window.__f32.stressArmed) return;
+        if (injectAuto) {
+          const slot = byId('oos-slot');
+          if (slot.children.length > 4) slot.innerHTML = '';
+          const f = document.createElement('iframe');
+          f.src = 'http://sso.other.example:' + window.__f32.oosPort + '/faz32-oos.html?autofocus=1&n=' + window.__f32.seed;
+          slot.appendChild(f);
+        } else {
+          const base = byId('oos-base');
+          if (base && base.contentWindow) {
+            base.contentWindow.postMessage({ type: 'focus-oos' }, '*');
+          }
+        }
+      }, delay);
+    };
+
+    let stealFlip = 0;
+    byId('stress-in').addEventListener('focus', () => triggerSteal((stealFlip++ % 3) === 0));
+    byId('stress-in').addEventListener('input', () => triggerSteal((stealFlip++ % 2) === 0));
+
+    window.__armStress = (on) => {
+      window.__f32.stressArmed = Boolean(on);
+      if (!on) byId('oos-slot').innerHTML = '';
+    };
+
+    window.__blockExecRevert = false;
+    byId('f32-exec-fail').addEventListener('input', () => {
+      if (window.__blockExecRevert) byId('f32-exec-fail').value = 'keep-orig';
+    });
+    window.__setExecRevert = (on) => {
+      window.__blockExecRevert = Boolean(on);
+    };
+  </script>
+</body>
+</html>

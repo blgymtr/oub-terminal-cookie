@@ -2177,7 +2177,8 @@ async function cdpClickAt(tabId, x, y, button = 'left', timeoutMs = DEFAULT_OP_T
 async function cdpTrustedClick(tabId, x, y, timeoutMs = DEFAULT_OP_TIMEOUT_MS, actionCtx = null) {
   return cdpClickAt(tabId, x, y, 'left', timeoutMs, actionCtx);
 }
-async function cdpPressCombo(tabId, rawKey, timeoutMs = DEFAULT_OP_TIMEOUT_MS, actionCtx = null) {
+async function cdpPressCombo(tabId, rawKey, timeoutMs = DEFAULT_OP_TIMEOUT_MS, actionCtx = null, opts = {}) {
+  const noText = Boolean(opts && opts.noText === true);
   const { modifiers, modList, spec } = parseKeyCombo(rawKey);
   const pressedMods = [];
   let mainPressed = false;
@@ -2191,15 +2192,16 @@ async function cdpPressCombo(tabId, rawKey, timeoutMs = DEFAULT_OP_TIMEOUT_MS, a
     const preCfg = await getCfg();
     const liveErr = checkActionLive(actionCtx, preCfg);
     if (liveErr) return liveErr;
+    const emitText = Boolean(spec.text && !noText);
     const kdParams = {
-      type: spec.text ? 'keyDown' : 'rawKeyDown',
+      type: emitText ? 'keyDown' : 'rawKeyDown',
       key: spec.key,
       code: spec.code,
       windowsVirtualKeyCode: spec.keyCode,
       nativeVirtualKeyCode: spec.keyCode,
       modifiers,
     };
-    if (spec.text) {
+    if (emitText) {
       kdParams.text = spec.text;
       kdParams.unmodifiedText = spec.text;
     }
@@ -2910,6 +2912,7 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
     }
     if (op === 'trusted-type') {
       const rawVal = String(q.value == null ? '' : q.value).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      let lastInputTrusted = false;
       for (const ch of rawVal) {
         const curCfg = await getCfg();
         const focus = await resolveFocusedState(tab.id, curCfg, 'trusted-type', actionCtx, { requireEditable: true });
@@ -2918,11 +2921,22 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
           const dkErr = await checkDestructiveKeyFailClosed(tab.id, focus.frameId, focus.elId, ch, true, 1500);
           if (dkErr) return dkErr;
         }
-        const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx);
+        // Dispatch text-less CDP rawKeyDown/keyUp (never inserts text into global focus).
+        const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx, { noText: true });
         if (!kr.ok) return kr;
         if (kr.dialogOpened) return kr;
+        // Atomically insert char inside the verified target frame & element (ZERO global CDP Input.insertText).
+        const ins = await sendTabMessageTimed(
+          tab.id,
+          { type: 'oub-exec-trusted-type', id: focus.elId || undefined, char: ch },
+          Math.min(2000, opTimeoutMs),
+          'exec-trusted-type',
+          focus.frameId,
+        ).catch((e) => ({ ok: false, code: 'EXEC_COMMAND_FAILED', error: String((e && e.message) || e) }));
+        if (!ins || !ins.ok) return ins || { ok: false, code: 'EXEC_COMMAND_FAILED', error: 'atomic trusted-type insertion failed' };
+        lastInputTrusted = Boolean(ins.inputTrusted);
       }
-      return { ok: true, op, trusted: true, method: 'cdp' };
+      return { ok: true, op, trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsTrusted: true, method: 'cdp+execCommand' };
     }
     if (op === 'file-upload') {
       const files = Array.isArray(q.files) ? q.files.map((f) => String(f || '').trim()).filter(Boolean).slice(0, 10) : [];
@@ -3123,28 +3137,25 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       if (op === 'fill' || op === 'clear') {
         const val = op === 'clear' ? '' : String(q.value == null ? '' : q.value);
         const focusOpts = { requireEditable: true, expectedFrameId: targetFrameId, expectedElId: prep.id || '' };
-        // 1. Verify focus/editability/identity from top frame BEFORE select-all (stop on ANY error).
+        // Verify focus/editability/identity from top frame (stop on ANY error).
         const focus1 = await resolveFocusedState(tab.id, await getCfg(), op, actionCtx, focusOpts);
         if (!focus1 || !focus1.ok) return focus1;
-        const sa = await sendTabMessageTimed(tab.id, { type: 'oub-select-all', id: prep.id, requireFocused: true }, Math.min(2000, opTimeoutMs), 'select-all', targetFrameId).catch((e) => ({ ok: false, code: 'FOCUS_MOVED', error: String((e && e.message) || e) }));
-        if (!sa || !sa.ok) return sa || { ok: false, code: 'FOCUS_MOVED', error: 'select-all failed' };
-        // 2. Re-verify focus/editability/identity right BEFORE Backspace.
-        const focus2 = await resolveFocusedState(tab.id, await getCfg(), op, actionCtx, focusOpts);
-        if (!focus2 || !focus2.ok) return focus2;
-        const bs = await cdpPressCombo(tab.id, 'Backspace', opTimeoutMs, actionCtx);
-        if (!bs.ok) return bs;
-        if (val.length > 0) {
-          // 3. Re-verify focus/editability/identity right BEFORE Input.insertText.
-          const focus3 = await resolveFocusedState(tab.id, await getCfg(), op, actionCtx, focusOpts);
-          if (!focus3 || !focus3.ok) return focus3;
-          const ins = await cdpCheckedSend(tab.id, 'Input.insertText', { text: val }, opTimeoutMs, actionCtx);
-          if (ins.aborted) return ins.error;
+        // Atomic synchronous target-bound insert/delete inside content.js (ZERO global CDP Input.insertText!).
+        const msgType = op === 'clear' ? 'oub-exec-clear' : 'oub-exec-fill';
+        const execPayload = op === 'clear'
+          ? { type: msgType, id: prep.id }
+          : { type: msgType, id: prep.id, value: val };
+        const execRes = await sendTabMessageTimed(tab.id, execPayload, Math.min(2500, opTimeoutMs), msgType, targetFrameId)
+          .catch((e) => ({ ok: false, code: 'EXEC_COMMAND_FAILED', error: String((e && e.message) || e) }));
+        if (!execRes || !execRes.ok) {
+          return execRes || { ok: false, code: 'EXEC_COMMAND_FAILED', error: `atomic ${op} failed` };
         }
+        const inputTrusted = Boolean(execRes.inputTrusted);
         const ver = await sendTabMessageTimed(tab.id, { type: 'oub-check-value', id: prep.id, expected: val }, opTimeoutMs, 'verify fill', targetFrameId).catch(() => ({ ok: false }));
         if (!ver || !ver.ok) {
-          return { ok: false, code: 'FILL_NOT_APPLIED', trusted: true, method: 'cdp', error: `${op} value did not match after CDP input` };
+          return { ok: false, code: 'FILL_NOT_APPLIED', trusted: inputTrusted, inputTrusted, method: 'execCommand', error: `${op} value did not match after atomic execCommand` };
         }
-        return { ok: true, op, trusted: true, method: 'cdp' };
+        return { ok: true, op, trusted: inputTrusted, inputTrusted, method: 'execCommand' };
       }
       if (op === 'type') {
         const rawVal = String(q.value == null ? '' : q.value).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
@@ -3166,6 +3177,7 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         const initialVal = initRes.value;
         const ce = await sendTabMessageTimed(tab.id, { type: 'oub-caret-end', id: prep.id, requireFocused: true }, Math.min(2000, opTimeoutMs), 'caret-end', targetFrameId).catch((e) => ({ ok: false, code: 'FOCUS_MOVED', error: String((e && e.message) || e) }));
         if (!ce || !ce.ok) return ce || { ok: false, code: 'FOCUS_MOVED', error: 'caret-end failed' };
+        let lastInputTrusted = false;
         for (const ch of rawVal) {
           const curCfg = await getCfg();
           const focus = await resolveFocusedState(tab.id, curCfg, 'type', actionCtx, focusOpts);
@@ -3174,15 +3186,25 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
             const dkErr = await checkDestructiveKeyFailClosed(tab.id, focus.frameId, focus.elId, ch, true, 1500);
             if (dkErr) return dkErr;
           }
-          const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx);
+          // Dispatch text-less CDP rawKeyDown/keyUp so Chromium never types into an unrelated focused frame.
+          const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx, { noText: true });
           if (!kr.ok) return kr;
           if (kr.dialogOpened) return kr;
+          const ins = await sendTabMessageTimed(
+            tab.id,
+            { type: 'oub-exec-type-char', id: prep.id, char: ch },
+            Math.min(2000, opTimeoutMs),
+            'exec-type-char',
+            targetFrameId,
+          ).catch((e) => ({ ok: false, code: 'EXEC_COMMAND_FAILED', error: String((e && e.message) || e) }));
+          if (!ins || !ins.ok) return ins || { ok: false, code: 'EXEC_COMMAND_FAILED', error: 'atomic type char failed' };
+          lastInputTrusted = Boolean(ins.inputTrusted);
         }
         const ver = await sendTabMessageTimed(tab.id, { type: 'oub-check-value', id: prep.id, expected: initialVal + rawVal }, opTimeoutMs, 'verify type', targetFrameId).catch(() => ({ ok: false }));
         if (!ver || !ver.ok) {
-          return { ok: false, code: 'TYPE_NOT_APPLIED', trusted: true, method: 'cdp', error: 'typed value did not match after CDP input' };
+          return { ok: false, code: 'TYPE_NOT_APPLIED', trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsTrusted: true, method: 'cdp+execCommand', error: 'typed value did not match after atomic execCommand input' };
         }
-        return { ok: true, op, trusted: true, method: 'cdp' };
+        return { ok: true, op, trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsTrusted: true, method: 'cdp+execCommand' };
       }
     }
     const actParsed = parsePrefixedElementId(q.id || '');
@@ -3314,6 +3336,30 @@ async function executeHubAction(cfg, act, viaWs = false) {
   const actionCtx = createActionCtx(id, act.ttlMs, p.tabId);
   let result = { ok: false, error: `unknown action ${action}` };
   try {
+    // 0b: Verify bridge authoritative effectiveMode & policyRevision before executing any write/session action.
+    const MODE_RANK = { 'read-only': 0, ask: 1, balanced: 2, auto: 3 };
+    const localPol = cfg.mcpPolicy && typeof cfg.mcpPolicy === 'object' ? cfg.mcpPolicy : { mode: 'balanced' };
+    const localMode = Object.hasOwn(MODE_RANK, localPol.mode) ? localPol.mode : 'balanced';
+    const localRev = Number.isInteger(cfg.policyRevision) ? cfg.policyRevision : 0;
+    const remMode = (typeof act.effectiveMode === 'string' && Object.hasOwn(MODE_RANK, act.effectiveMode)) ? act.effectiveMode : null;
+    const remRev = Number.isInteger(act.policyRevision) ? act.policyRevision : null;
+    const opName = action === 'drive' ? String(p.op || 'snapshot').trim().toLowerCase() : action;
+    const isReadOp = action === 'drive' && OubG.DRIVE_READ_OPS && OubG.DRIVE_READ_OPS.has(opName);
+    if (!isReadOp) {
+      if (remMode === 'read-only') {
+        result = { ok: false, code: 'POLICY_READ_ONLY', effectiveMode: 'read-only', policyRevision: remRev !== null ? remRev : localRev, error: 'Bridge policy is read-only; write refused' };
+        return result;
+      }
+      if (remRev !== null && localRev > 0 && remRev !== localRev) {
+        if (remRev < localRev || (remMode && MODE_RANK[remMode] > MODE_RANK[localMode])) {
+          result = { ok: false, code: 'POLICY_REVISION_MISMATCH', effectiveMode: localMode, policyRevision: localRev, bridgePolicyRevision: remRev, error: 'Bridge and extension policyRevision mismatch; wait for sync' };
+          return result;
+        }
+      }
+      if (remMode && MODE_RANK[remMode] < MODE_RANK[localMode]) {
+        cfg = { ...cfg, mcpPolicy: { ...localPol, mode: remMode } };
+      }
+    }
     const startLiveErr = checkActionLive(actionCtx, cfg);
     if (startLiveErr) {
       result = startLiveErr;
@@ -3653,6 +3699,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const cfg = await getCfg();
         const cur = cfg.mcpPolicy && typeof cfg.mcpPolicy === 'object' ? cfg.mcpPolicy : { mode: 'balanced', allowContent: false, allowEval: false };
         const allowedModes = new Set(['read-only', 'ask', 'balanced', 'auto']);
+        const MODE_RANK = { 'read-only': 0, ask: 1, balanced: 2, auto: 3 };
+        const curMode = allowedModes.has(cur.mode) ? cur.mode : 'balanced';
         const hasExplicitMode = typeof msg.mode === 'string' && allowedModes.has(msg.mode) && msg.explicitMode !== false;
         const nextMode = hasExplicitMode ? msg.mode : (cur.mode || cfg.bridgeMode || cfg.humanMode || 'balanced');
         const nextLocal = {
@@ -3660,11 +3708,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           allowContent: typeof msg.allowContent === 'boolean' ? msg.allowContent : Boolean(cur.allowContent),
           allowEval: typeof msg.allowEval === 'boolean' ? msg.allowEval : Boolean(cur.allowEval),
         };
-        const storagePatch = { mcpPolicy: nextLocal };
-        if (hasExplicitMode) {
-          storagePatch.humanMode = nextMode;
-          storagePatch.humanModeExplicit = true;
-          storagePatch.bridgeMode = nextMode;
+        const isRelaxingMode = hasExplicitMode && MODE_RANK[nextMode] > MODE_RANK[curMode];
+        const storagePatch = {};
+        // Always persist allowContent/allowEval and non-mode connection settings immediately;
+        // defer relaxing mode (e.g. read-only -> auto) until bridge /api/ext/mcp-policy confirms!
+        if (!isRelaxingMode || !cfg.token) {
+          storagePatch.mcpPolicy = nextLocal;
+          if (hasExplicitMode) {
+            storagePatch.humanMode = nextMode;
+            storagePatch.humanModeExplicit = true;
+            storagePatch.bridgeMode = nextMode;
+          }
+        } else {
+          storagePatch.mcpPolicy = { ...cur, allowContent: nextLocal.allowContent, allowEval: nextLocal.allowEval };
         }
         if (typeof msg.url === 'string' && msg.url.trim()) {
           if (!isSafeLocalHubUrl(msg.url.trim())) {
@@ -3713,7 +3769,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 if (Number.isInteger(r.policyRevision) && r.policyRevision >= (Number.isInteger(merged.policyRevision) ? merged.policyRevision : 0)) {
                   revPatch.policyRevision = r.policyRevision;
                 }
-                if (!hasExplicitMode && r.mcpPolicy && typeof r.mcpPolicy.mode === 'string') {
+                if (isRelaxingMode) {
+                  // Bridge confirmed the relaxed mode -- NOW commit it locally.
+                  revPatch.mcpPolicy = nextLocal;
+                  revPatch.humanMode = nextMode;
+                  revPatch.humanModeExplicit = true;
+                  revPatch.bridgeMode = (r.mcpPolicy && typeof r.mcpPolicy.mode === 'string') ? r.mcpPolicy.mode : nextMode;
+                } else if (!hasExplicitMode && r.mcpPolicy && typeof r.mcpPolicy.mode === 'string') {
                   revPatch.bridgeMode = r.mcpPolicy.mode;
                   revPatch.mcpPolicy = normalizeLocalPolicy(r.mcpPolicy, merged.mcpPolicy, merged.humanModeExplicit === true ? merged.humanMode : null);
                 }
