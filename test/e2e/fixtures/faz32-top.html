@@ -21,10 +21,12 @@
     <input id="f32-clear" type="text" value="clear-me">
     <input id="f32-tt" type="text" value="pre-">
     <input id="f32-exec-fail" type="text" value="keep-orig">
+    <input id="f32-otp-func" type="text" autocomplete="one-time-code" value="">
   </section>
 
   <section id="sec-stress">
     <input id="stress-in" type="text" placeholder="Stress Target">
+    <input id="stress-pw" type="password" placeholder="Sensitive Stress Password">
     <iframe id="oos-base" src="http://sso.other.example:__PORT__/faz32-oos.html" title="OOS Base"></iframe>
     <div id="oos-slot"></div>
   </section>
@@ -89,6 +91,8 @@
     let stealFlip = 0;
     byId('stress-in').addEventListener('focus', () => triggerSteal((stealFlip++ % 3) === 0));
     byId('stress-in').addEventListener('input', () => triggerSteal((stealFlip++ % 2) === 0));
+    byId('stress-pw').addEventListener('focus', () => triggerSteal((stealFlip++ % 3) === 0));
+    byId('stress-pw').addEventListener('input', () => triggerSteal((stealFlip++ % 2) === 0));
 
     window.__armStress = (on) => {
       window.__f32.stressArmed = Boolean(on);

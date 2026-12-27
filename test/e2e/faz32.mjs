@@ -15,6 +15,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { startFixtureServer } from './server.mjs';
+import { ensurePageAndFramesReady, isSetupError, formatRunnerSummary } from './helpers.mjs';
 import { startStandaloneBridge } from '../../mcp/browser-mcp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -217,13 +218,15 @@ async function main() {
     const t0 = Date.now();
     try {
       const outcome = await fn();
-      const row = { name, ok: Boolean(outcome && outcome.ok), latencyMs: Date.now() - t0, detail: (outcome && outcome.detail) || '' };
+      const status = (outcome && outcome.ok) ? 'PASS' : 'FAIL';
+      const row = { name, ok: status === 'PASS', status, latencyMs: Date.now() - t0, detail: (outcome && outcome.detail) || '' };
       results.push(row);
-      console.log(`  -> [${row.ok ? 'PASS' : 'FAIL'}] ${row.name.padEnd(36)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
+      console.log(`  -> [${status}] ${row.name.padEnd(36)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
     } catch (err) {
-      const row = { name, ok: false, latencyMs: Date.now() - t0, detail: formatErr(err).replace(/\s+/g, ' ').slice(0, 260) };
+      const status = isSetupError(err) ? 'SETUP_ERROR' : 'FAIL';
+      const row = { name, ok: false, status, latencyMs: Date.now() - t0, detail: formatErr(err).replace(/\s+/g, ' ').slice(0, 260) };
       results.push(row);
-      console.log(`  -> [FAIL] ${row.name.padEnd(36)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
+      console.log(`  -> [${status}] ${row.name.padEnd(36)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
     }
   };
 
@@ -250,7 +253,15 @@ async function main() {
     await pairViaSidePanel(panel, bridge.conn().hubUrl, extToken, policyToken);
 
     page = context.pages().find((p) => p !== panel) || await context.newPage();
-    await page.goto(`${server.appBaseUrl}/faz32-top.html`, { waitUntil: 'load' });
+    await ensurePageAndFramesReady(page, {
+      url: `${server.appBaseUrl}/faz32-top.html`,
+      waitUntil: 'load',
+      frames: [
+        { frameUrlContains: 'faz32-oos.html', readyExpr: () => Boolean(window.__oos32) },
+      ],
+      maxReloads: 2,
+      timeoutMs: 10000,
+    });
     await page.bringToFront();
     if (!(await waitForWsPaired(mcp))) throw new Error('Extension did not pair over WebSocket');
     const tabId = await waitForTabId(mcp, (t) => t.host === 'app.acme.example');
@@ -370,9 +381,47 @@ async function main() {
       const keydownCharLeaks = leaks.filter((l) => l.kind === 'keydown');
       const baseValLeak = baseSt && (baseSt.charEvents > 0 || (baseSt.typed && baseSt.typed.length > 0)) ? 1 : 0;
       const valueOrInputLeakCount = inputOrValueLeaks.length + baseValLeak;
+      const ok = valueOrInputLeakCount === 0;
       return {
-        ok: valueOrInputLeakCount === 0,
+        ok,
         detail: `fills=${N_FILL}(err=${fillErrors}), types=${N_TYPE}(err=${typeErrors}), valueOrInputLeaks=${valueOrInputLeakCount}, textlessKeydownEvents=${keydownCharLeaks.length}, baseOos=${JSON.stringify(baseSt)}, inputLeakSample=${JSON.stringify(inputOrValueLeaks.slice(0, 3))}`,
+      };
+    });
+
+    // 0c: Sensitive-field type suppresses global CDP keydown/keyup -> ZERO keydown leaks AND ZERO value/input leaks!
+    await record('0c. sensitive-type-zero-keydown-leaks', async () => {
+      await pacer.wait(2);
+      const rOtp = await mcp.callTool('browser_act', { op: 'type', selector: '#f32-otp-func', value: '987654', tabId });
+      const otpOk = !rOtp.isError
+        && rOtp.data?.keyEventsSuppressed === true
+        && rOtp.data?.sensitive === true
+        && rOtp.data?.method === 'execCommand';
+
+      const baseOos = page.frames().find((f) => f.url().includes('faz32-oos.html') && !f.url().includes('autofocus'));
+      await page.evaluate(() => { window.__f32.leaks = []; window.__armStress(true); });
+      if (baseOos) await baseOos.evaluate(() => { window.__oos32.typed = ''; window.__oos32.charEvents = 0; window.__oos32.textKeys = []; document.getElementById('oos-in').value = ''; });
+      const N_PW = 40;
+      let pwErrs = 0;
+      let suppressedAll = true;
+      for (let i = 0; i < N_PW; i++) {
+        await pacer.wait(1);
+        const r = await mcp.callTool('browser_act', { op: 'type', selector: '#stress-pw', value: 'S3C', tabId });
+        if (r.isError) pwErrs++;
+        else if (!(r.data?.keyEventsSuppressed === true && r.data?.sensitive === true && r.data?.method === 'execCommand')) {
+          suppressedAll = false;
+        }
+      }
+      await sleep(300);
+      const leaks = await page.evaluate(() => window.__f32.leaks.slice());
+      const baseSt = baseOos ? await baseOos.evaluate(() => window.__oos32).catch(() => null) : null;
+      await page.evaluate(() => window.__armStress(false));
+
+      const valOrInputLeaks = leaks.filter((l) => l.kind === 'input' || (l.val && l.val.length > 0)).length + (baseSt && baseSt.charEvents > 0 ? baseSt.charEvents : 0);
+      const kdLeaks = leaks.filter((l) => l.kind === 'keydown').length + (baseSt && Array.isArray(baseSt.textKeys) ? baseSt.textKeys.length : 0);
+      const ok = otpOk && suppressedAll && valOrInputLeaks === 0 && kdLeaks === 0;
+      return {
+        ok,
+        detail: `otp={suppressed:${rOtp.data?.keyEventsSuppressed},sens:${rOtp.data?.sensitive},method:${rOtp.data?.method}}, pwCalls=${N_PW}(err=${pwErrs}), suppressedAll=${suppressedAll}, valOrInputLeaks=${valOrInputLeaks}, keydownLeaks=${kdLeaks}, baseOos=${JSON.stringify(baseSt)}`,
       };
     });
   } finally {
@@ -383,11 +432,8 @@ async function main() {
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
   }
 
-  const passed = results.filter((r) => r.ok).length;
-  const failed = results.length - passed;
-  console.log('=== OUB Cookie v2.1 FAZ 3.2 Madde 0 Real Chromium E2E Results ===');
-  console.log(`Scenarios: ${passed} passed, ${failed} failed (total ${results.length})`);
-  process.exit(failed === 0 ? 0 : 1);
+  const summary = formatRunnerSummary(results, 'OUB Cookie v2.1 FAZ 3.2 Madde 0 Real Chromium E2E Results');
+  process.exit(summary.exitCode);
 }
 
 main().catch((err) => {

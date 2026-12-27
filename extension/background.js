@@ -2085,6 +2085,7 @@ async function resolveFocusedState(tabId, cfg, op, actionCtx, opts = {}) {
       editable: Boolean(fs.editable),
       tag: fs.tag || '',
       isContentEditable: Boolean(fs.isContentEditable),
+      sensitive: Boolean(fs.sensitive),
     };
   }
   return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'max focused frame depth exceeded' };
@@ -2913,6 +2914,7 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
     if (op === 'trusted-type') {
       const rawVal = String(q.value == null ? '' : q.value).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       let lastInputTrusted = false;
+      let anySensitive = false;
       for (const ch of rawVal) {
         const curCfg = await getCfg();
         const focus = await resolveFocusedState(tab.id, curCfg, 'trusted-type', actionCtx, { requireEditable: true });
@@ -2921,10 +2923,15 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
           const dkErr = await checkDestructiveKeyFailClosed(tab.id, focus.frameId, focus.elId, ch, true, 1500);
           if (dkErr) return dkErr;
         }
-        // Dispatch text-less CDP rawKeyDown/keyUp (never inserts text into global focus).
-        const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx, { noText: true });
-        if (!kr.ok) return kr;
-        if (kr.dialogOpened) return kr;
+        const isSens = Boolean(focus.sensitive);
+        if (isSens) {
+          anySensitive = true;
+        } else {
+          // Dispatch text-less CDP rawKeyDown/keyUp (never inserts text into global focus).
+          const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx, { noText: true });
+          if (!kr.ok) return kr;
+          if (kr.dialogOpened) return kr;
+        }
         // Atomically insert char inside the verified target frame & element (ZERO global CDP Input.insertText).
         const ins = await sendTabMessageTimed(
           tab.id,
@@ -2935,6 +2942,9 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         ).catch((e) => ({ ok: false, code: 'EXEC_COMMAND_FAILED', error: String((e && e.message) || e) }));
         if (!ins || !ins.ok) return ins || { ok: false, code: 'EXEC_COMMAND_FAILED', error: 'atomic trusted-type insertion failed' };
         lastInputTrusted = Boolean(ins.inputTrusted);
+      }
+      if (anySensitive) {
+        return { ok: true, op, trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsSuppressed: true, sensitive: true, method: 'execCommand' };
       }
       return { ok: true, op, trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsTrusted: true, method: 'cdp+execCommand' };
     }
@@ -3178,6 +3188,7 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         const ce = await sendTabMessageTimed(tab.id, { type: 'oub-caret-end', id: prep.id, requireFocused: true }, Math.min(2000, opTimeoutMs), 'caret-end', targetFrameId).catch((e) => ({ ok: false, code: 'FOCUS_MOVED', error: String((e && e.message) || e) }));
         if (!ce || !ce.ok) return ce || { ok: false, code: 'FOCUS_MOVED', error: 'caret-end failed' };
         let lastInputTrusted = false;
+        let anySensitive = Boolean(prep.sensitive || initFocus.sensitive);
         for (const ch of rawVal) {
           const curCfg = await getCfg();
           const focus = await resolveFocusedState(tab.id, curCfg, 'type', actionCtx, focusOpts);
@@ -3186,10 +3197,15 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
             const dkErr = await checkDestructiveKeyFailClosed(tab.id, focus.frameId, focus.elId, ch, true, 1500);
             if (dkErr) return dkErr;
           }
-          // Dispatch text-less CDP rawKeyDown/keyUp so Chromium never types into an unrelated focused frame.
-          const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx, { noText: true });
-          if (!kr.ok) return kr;
-          if (kr.dialogOpened) return kr;
+          const isSens = Boolean(prep.sensitive || focus.sensitive);
+          if (isSens) {
+            anySensitive = true;
+          } else {
+            // Dispatch text-less CDP rawKeyDown/keyUp so Chromium never types into an unrelated focused frame.
+            const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx, { noText: true });
+            if (!kr.ok) return kr;
+            if (kr.dialogOpened) return kr;
+          }
           const ins = await sendTabMessageTimed(
             tab.id,
             { type: 'oub-exec-type-char', id: prep.id, char: ch },
@@ -3202,7 +3218,13 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         }
         const ver = await sendTabMessageTimed(tab.id, { type: 'oub-check-value', id: prep.id, expected: initialVal + rawVal }, opTimeoutMs, 'verify type', targetFrameId).catch(() => ({ ok: false }));
         if (!ver || !ver.ok) {
+          if (anySensitive) {
+            return { ok: false, code: 'TYPE_NOT_APPLIED', trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsSuppressed: true, sensitive: true, method: 'execCommand', error: 'typed value did not match after atomic execCommand input' };
+          }
           return { ok: false, code: 'TYPE_NOT_APPLIED', trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsTrusted: true, method: 'cdp+execCommand', error: 'typed value did not match after atomic execCommand input' };
+        }
+        if (anySensitive) {
+          return { ok: true, op, trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsSuppressed: true, sensitive: true, method: 'execCommand' };
         }
         return { ok: true, op, trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsTrusted: true, method: 'cdp+execCommand' };
       }
@@ -3336,7 +3358,7 @@ async function executeHubAction(cfg, act, viaWs = false) {
   const actionCtx = createActionCtx(id, act.ttlMs, p.tabId);
   let result = { ok: false, error: `unknown action ${action}` };
   try {
-    // 0b: Verify bridge authoritative effectiveMode & policyRevision before executing any write/session action.
+    // 0b & d: Verify bridge authoritative effectiveMode & policyRevision before executing actions.
     const MODE_RANK = { 'read-only': 0, ask: 1, balanced: 2, auto: 3 };
     const localPol = cfg.mcpPolicy && typeof cfg.mcpPolicy === 'object' ? cfg.mcpPolicy : { mode: 'balanced' };
     const localMode = Object.hasOwn(MODE_RANK, localPol.mode) ? localPol.mode : 'balanced';
@@ -3345,22 +3367,31 @@ async function executeHubAction(cfg, act, viaWs = false) {
     const remRev = Number.isInteger(act.policyRevision) ? act.policyRevision : null;
     const opName = action === 'drive' ? String(p.op || 'snapshot').trim().toLowerCase() : action;
     const isReadOp = action === 'drive' && OubG.DRIVE_READ_OPS && OubG.DRIVE_READ_OPS.has(opName);
-    if (!isReadOp) {
+    let policyBlock = null;
+    if (remRev !== null && remRev > localRev && opName !== 'status') {
+      // Bridge is ahead of extension (e.g. scope narrowed / freeBrowse disabled): pull newer state and refuse immediately!
+      sendHeartbeat().catch(() => {});
+      policyBlock = {
+        ok: false,
+        code: 'POLICY_REVISION_MISMATCH',
+        effectiveMode: localMode,
+        localPolicyRevision: localRev,
+        policyRevision: localRev,
+        bridgePolicyRevision: remRev,
+        error: `Bridge policyRevision (${remRev}) is newer than extension (${localRev}); waiting for policy sync`,
+      };
+    } else if (!isReadOp) {
       if (remMode === 'read-only') {
-        result = { ok: false, code: 'POLICY_READ_ONLY', effectiveMode: 'read-only', policyRevision: remRev !== null ? remRev : localRev, error: 'Bridge policy is read-only; write refused' };
-        return result;
-      }
-      if (remRev !== null && localRev > 0 && remRev !== localRev) {
+        policyBlock = { ok: false, code: 'POLICY_READ_ONLY', effectiveMode: 'read-only', policyRevision: remRev !== null ? remRev : localRev, error: 'Bridge policy is read-only; write refused' };
+      } else if (remRev !== null && localRev > 0 && remRev !== localRev) {
         if (remRev < localRev || (remMode && MODE_RANK[remMode] > MODE_RANK[localMode])) {
-          result = { ok: false, code: 'POLICY_REVISION_MISMATCH', effectiveMode: localMode, policyRevision: localRev, bridgePolicyRevision: remRev, error: 'Bridge and extension policyRevision mismatch; wait for sync' };
-          return result;
+          policyBlock = { ok: false, code: 'POLICY_REVISION_MISMATCH', effectiveMode: localMode, localPolicyRevision: localRev, policyRevision: localRev, bridgePolicyRevision: remRev, error: 'Bridge and extension policyRevision mismatch; wait for sync' };
         }
-      }
-      if (remMode && MODE_RANK[remMode] < MODE_RANK[localMode]) {
+      } else if (remMode && MODE_RANK[remMode] < MODE_RANK[localMode]) {
         cfg = { ...cfg, mcpPolicy: { ...localPol, mode: remMode } };
       }
     }
-    const startLiveErr = checkActionLive(actionCtx, cfg);
+    const startLiveErr = policyBlock || checkActionLive(actionCtx, cfg);
     if (startLiveErr) {
       result = startLiveErr;
     } else if (action === 'set-account') {
@@ -3598,10 +3629,11 @@ async function executeHubAction(cfg, act, viaWs = false) {
   if ((viaWs || __extWsReady) && __extWs && __extWs.readyState === WebSocket.OPEN) {
     try {
       __extWs.send(JSON.stringify({ t: 'ext-action-result', id, result, elapsedMs }));
-      return;
+      return result;
     } catch { /* fall through to HTTP */ }
   }
   await postHub(cfg, '/api/ext/action-result', { id, result });
+  return result;
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {

@@ -1044,6 +1044,7 @@
       editable: isEditableEl(cur, 'type'),
       tag: finalTag.toLowerCase(),
       isContentEditable: isCe,
+      sensitive: Boolean(isSensitiveField(cur)),
       id: ensureId(cur),
     };
   }

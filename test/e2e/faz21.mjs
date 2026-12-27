@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { startFixtureServer } from './server.mjs';
+import { ensurePageAndFramesReady, isSetupError, formatRunnerSummary } from './helpers.mjs';
 import { startStandaloneBridge } from '../../mcp/browser-mcp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -221,13 +222,15 @@ async function main() {
     const t0 = Date.now();
     try {
       const outcome = await fn();
-      const row = { name, ok: Boolean(outcome && outcome.ok), latencyMs: Date.now() - t0, detail: (outcome && outcome.detail) || '' };
+      const status = (outcome && outcome.ok) ? 'PASS' : 'FAIL';
+      const row = { name, ok: status === 'PASS', status, latencyMs: Date.now() - t0, detail: (outcome && outcome.detail) || '' };
       results.push(row);
-      console.log(`  -> [${row.ok ? 'PASS' : 'FAIL'}] ${row.name.padEnd(36)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
+      console.log(`  -> [${status}] ${row.name.padEnd(36)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
     } catch (err) {
-      const row = { name, ok: false, latencyMs: Date.now() - t0, detail: formatErr(err).replace(/\s+/g, ' ').slice(0, 260) };
+      const status = isSetupError(err) ? 'SETUP_ERROR' : 'FAIL';
+      const row = { name, ok: false, status, latencyMs: Date.now() - t0, detail: formatErr(err).replace(/\s+/g, ' ').slice(0, 260) };
       results.push(row);
-      console.log(`  -> [FAIL] ${row.name.padEnd(36)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
+      console.log(`  -> [${status}] ${row.name.padEnd(36)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
     }
   };
 
@@ -255,7 +258,16 @@ async function main() {
     await sleep(200);
 
     page = context.pages().find((p) => p !== panel) || await context.newPage();
-    await page.goto(`${server.appBaseUrl}/faz21-madde0.html`, { waitUntil: 'load' });
+    await ensurePageAndFramesReady(page, {
+      url: `${server.appBaseUrl}/faz21-madde0.html`,
+      waitUntil: 'load',
+      frames: [
+        { frameUrlContains: 'faz21-xo-frame.html', readyExpr: () => Boolean(window.__xo21) },
+        { frameUrlContains: 'steal=1', readyExpr: () => Boolean(window.__xo21) },
+      ],
+      maxReloads: 2,
+      timeoutMs: 10000,
+    });
     await page.bringToFront();
     if (!(await waitForWsPaired(mcp))) throw new Error('Extension did not pair over WebSocket');
     const tabId = await waitForTabId(mcp, (t) => t.host === 'app.acme.example');
@@ -312,15 +324,11 @@ async function main() {
     // 0c: cross-origin focus leak guard + trusted-type NOT_EDITABLE
     await record('0c. cross-origin-focus-leak-guard', async () => {
       await pacer.wait(6);
-      // Bounded readiness wait so the initial cross-origin iframe has loaded before Tab focus test.
-      let xoFrame1 = null;
-      for (let i = 0; i < 40; i++) {
-        xoFrame1 = page.frames().find((f) => f.url().includes('sso.other.example') && !f.url().includes('autofocus'));
-        if (xoFrame1) {
-          const ready = await xoFrame1.evaluate(() => Boolean(window.__xo21)).catch(() => false);
-          if (ready) break;
-        }
-        await sleep(100);
+      const xoFrame1 = page.frames().find((f) => f.url().includes('faz21-xo-frame.html') && !f.url().includes('steal=1'));
+      const xoStealFrame = page.frames().find((f) => f.url().includes('steal=1'));
+      if (!xoFrame1 || !xoStealFrame) {
+        const { SetupError } = await import('./helpers.mjs');
+        throw new SetupError(`Required XO frames missing: xo1=${Boolean(xoFrame1)}, steal=${Boolean(xoStealFrame)}`);
       }
       // Tab focus into cross-origin sso.other.example iframe
       await page.locator('#f21-pre-xo').focus();
@@ -330,33 +338,25 @@ async function main() {
       const rTtXo = await mcp.callTool('browser_act', { op: 'trusted-type', value: 'leaked', tabId });
 
       // Check ground truth in cross-origin frame
-      const xoSt1 = xoFrame1 ? await xoFrame1.evaluate(() => window.__xo21).catch(() => null) : null;
+      const xoSt1 = await xoFrame1.evaluate(() => window.__xo21);
 
       // trusted-type on focused non-editable button -> NOT_EDITABLE
       await page.locator('#f21-safe-btn').focus();
       const rTtBtn = await mcp.callTool('browser_act', { op: 'trusted-type', value: 'nope', tabId });
 
-      // Mid-type autofocus cross-origin iframe steal
-      await page.evaluate((p) => window.__armFocusSteal(p), server.port);
+      // Deterministic mid-type focus steal to preloaded cross-origin iframe on 3rd character input event.
+      await page.evaluate(() => window.__armFocusSteal());
       const rTypeSteal = await mcp.callTool('browser_act', { op: 'type', selector: '#f21-steal-target', value: 'ABCDEFGHIJKLMNOPQRSTUVWX', tabId });
-      let xoAuto = null;
-      for (let i = 0; i < 30; i++) {
-        xoAuto = page.frames().find((f) => f.url().includes('autofocus=1'));
-        if (xoAuto) {
-          const ready = await xoAuto.evaluate(() => Boolean(window.__xo21)).catch(() => false);
-          if (ready) break;
-        }
-        await sleep(100);
-      }
-      const xoSt2 = xoAuto ? await xoAuto.evaluate(() => window.__xo21).catch(() => null) : null;
+      await sleep(150);
+      const xoSt2 = await xoStealFrame.evaluate(() => window.__xo21);
       const stSafe = await page.evaluate(() => window.__f21.safeClicks);
 
       const ok = rPressXo.isError && rPressXo.data?.code === 'FRAME_OUT_OF_SCOPE'
         && rTtXo.isError && rTtXo.data?.code === 'FRAME_OUT_OF_SCOPE'
-        && (!xoSt1 || (xoSt1.typed === '' && xoSt1.deleteClicks === 0))
+        && xoSt1.typed === '' && xoSt1.deleteClicks === 0
         && rTtBtn.isError && rTtBtn.data?.code === 'NOT_EDITABLE' && stSafe === 0
         && rTypeSteal.isError && ['FRAME_OUT_OF_SCOPE', 'FOCUS_MOVED'].includes(rTypeSteal.data?.code)
-        && (!xoSt2 || (xoSt2.typed === '' && xoSt2.deleteClicks === 0));
+        && xoSt2.typed === '' && xoSt2.deleteClicks === 0;
       return {
         ok,
         detail: `pressXo=${rPressXo.data?.code}, ttXo=${rTtXo.data?.code}, xo1=${JSON.stringify(xoSt1)}, ttBtn=${rTtBtn.data?.code}, steal=${rTypeSteal.data?.code}, xo2=${JSON.stringify(xoSt2)}`,
@@ -417,11 +417,8 @@ async function main() {
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
   }
 
-  const passed = results.filter((r) => r.ok).length;
-  const failed = results.length - passed;
-  console.log('=== OUB Cookie v2.1 FAZ 2.1 Commit 1 (Madde 0) E2E Results ===');
-  console.log(`Scenarios: ${passed} passed, ${failed} failed (total ${results.length})`);
-  process.exit(failed === 0 ? 0 : 1);
+  const summary = formatRunnerSummary(results, 'OUB Cookie v2.1 FAZ 2.1 Commit 1 (Madde 0) E2E Results');
+  process.exit(summary.exitCode);
 }
 
 main().catch((err) => {

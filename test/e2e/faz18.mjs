@@ -16,6 +16,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { startFixtureServer } from './server.mjs';
+import { ensurePageAndFramesReady, isSetupError, formatRunnerSummary } from './helpers.mjs';
 import { startStandaloneBridge } from '../../mcp/browser-mcp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -345,13 +346,15 @@ async function main() {
     const t0 = Date.now();
     try {
       const outcome = await fn();
-      const row = { name, ok: Boolean(outcome && outcome.ok), latencyMs: Date.now() - t0, detail: (outcome && outcome.detail) || '' };
+      const status = (outcome && outcome.ok) ? 'PASS' : 'FAIL';
+      const row = { name, ok: status === 'PASS', status, latencyMs: Date.now() - t0, detail: (outcome && outcome.detail) || '' };
       results.push(row);
-      console.log(`  -> [${row.ok ? 'PASS' : 'FAIL'}] ${row.name.padEnd(34)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
+      console.log(`  -> [${status}] ${row.name.padEnd(34)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
     } catch (err) {
-      const row = { name, ok: false, latencyMs: Date.now() - t0, detail: String((err && err.message) || err).replace(/\s+/g, ' ').slice(0, 260) };
+      const status = isSetupError(err) ? 'SETUP_ERROR' : 'FAIL';
+      const row = { name, ok: false, status, latencyMs: Date.now() - t0, detail: String((err && err.message) || err).replace(/\s+/g, ' ').slice(0, 260) };
       results.push(row);
-      console.log(`  -> [FAIL] ${row.name.padEnd(34)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
+      console.log(`  -> [${status}] ${row.name.padEnd(34)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
     }
   };
 
@@ -410,8 +413,18 @@ async function main() {
         await sleep(250);
       }
 
-      await page.goto(`${server.appBaseUrl}/faz18-madde0.html`, { waitUntil: 'load' });
-      await sleep(400);
+      await ensurePageAndFramesReady(page, {
+        url: `${server.appBaseUrl}/faz18-madde0.html`,
+        waitUntil: 'load',
+        frames: [
+          { selector: '#rot-frame', readyExpr: 'el.contentWindow && Boolean(el.contentWindow.__tState)' },
+          { selector: '#scale-frame', readyExpr: 'el.contentWindow && Boolean(el.contentWindow.__tState)' },
+          { selector: '#trans-frame', readyExpr: 'el.contentWindow && Boolean(el.contentWindow.__tState)' },
+          { selector: '#offset-frame', readyExpr: 'el.contentWindow && Boolean(el.contentWindow.__tState)' },
+        ],
+        maxReloads: 2,
+        timeoutMs: 10000,
+      });
       const tabId = await waitForTabId(mcp, (t) => t.host === 'app.acme.example');
 
       await record('0c. css-individual-transforms', async () => {
@@ -538,11 +551,8 @@ async function main() {
     await server.close().catch(() => {});
   }
 
-  const passed = results.filter((r) => r.ok).length;
-  const failed = results.length - passed;
-  console.log('=== OUB Cookie v2.1 FAZ 1.8 Commit 1 (Madde 0) E2E Results ===');
-  console.log(`Scenarios: ${passed} passed, ${failed} failed (total ${results.length})`);
-  process.exit(failed === 0 ? 0 : 1);
+  const summary = formatRunnerSummary(results, 'OUB Cookie v2.1 FAZ 1.8 Commit 1 (Madde 0) E2E Results');
+  process.exit(summary.exitCode);
 }
 
 main().catch((err) => {

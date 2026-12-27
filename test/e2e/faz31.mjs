@@ -19,6 +19,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { startFixtureServer } from './server.mjs';
+import { ensurePageAndFramesReady, isSetupError, formatRunnerSummary } from './helpers.mjs';
 import { startStandaloneBridge } from '../../mcp/browser-mcp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -235,13 +236,15 @@ async function main() {
     const t0 = Date.now();
     try {
       const outcome = await fn();
-      const row = { name, ok: Boolean(outcome && outcome.ok), latencyMs: Date.now() - t0, detail: (outcome && outcome.detail) || '' };
+      const status = (outcome && outcome.ok) ? 'PASS' : 'FAIL';
+      const row = { name, ok: status === 'PASS', status, latencyMs: Date.now() - t0, detail: (outcome && outcome.detail) || '' };
       results.push(row);
-      console.log(`  -> [${row.ok ? 'PASS' : 'FAIL'}] ${row.name.padEnd(36)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
+      console.log(`  -> [${status}] ${row.name.padEnd(36)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
     } catch (err) {
-      const row = { name, ok: false, latencyMs: Date.now() - t0, detail: formatErr(err).replace(/\s+/g, ' ').slice(0, 260) };
+      const status = isSetupError(err) ? 'SETUP_ERROR' : 'FAIL';
+      const row = { name, ok: false, status, latencyMs: Date.now() - t0, detail: formatErr(err).replace(/\s+/g, ' ').slice(0, 260) };
       results.push(row);
-      console.log(`  -> [FAIL] ${row.name.padEnd(36)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
+      console.log(`  -> [${status}] ${row.name.padEnd(36)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
     }
   };
 
@@ -268,7 +271,17 @@ async function main() {
     await sleep(200);
 
     page = context.pages().find((p) => p !== panel) || await context.newPage();
-    await page.goto(`${server.appBaseUrl}/faz31-top.html`, { waitUntil: 'load' });
+    await ensurePageAndFramesReady(page, {
+      url: `${server.appBaseUrl}/faz31-top.html`,
+      waitUntil: 'load',
+      frames: [
+        { frameUrlContains: 'faz31-xo.html', readyExpr: () => Boolean(window.__xo31) },
+        { frameUrlContains: 'faz31-sib.html', readyExpr: () => Boolean(window.__oos31) },
+        { frameUrlContains: 'faz31-same.html', readyExpr: () => Boolean(window.__dup31) },
+      ],
+      maxReloads: 2,
+      timeoutMs: 10000,
+    });
     await page.bringToFront();
     if (!(await waitForWsPaired(mcp))) throw new Error('Extension did not pair over WebSocket');
     await sleep(400);
@@ -426,11 +439,8 @@ async function main() {
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
   }
 
-  const passed = results.filter((r) => r.ok).length;
-  const failed = results.length - passed;
-  console.log('=== OUB Cookie v2.1 FAZ 3.1 Madde 0 Real Chromium E2E Results ===');
-  console.log(`Scenarios: ${passed} passed, ${failed} failed (total ${results.length})`);
-  process.exit(failed === 0 ? 0 : 1);
+  const summary = formatRunnerSummary(results, 'OUB Cookie v2.1 FAZ 3.1 Madde 0 Real Chromium E2E Results');
+  process.exit(summary.exitCode);
 }
 
 main().catch((err) => {

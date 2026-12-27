@@ -29,7 +29,9 @@
     <iframe id="f21-xo-frame" src="http://sso.other.example:__PORT__/faz21-xo-frame.html" title="XO Frame"></iframe>
     <input id="f21-steal-target" type="text" placeholder="typing target">
     <button id="f21-safe-btn" type="button">Safe Focus</button>
-    <div id="f21-inject-slot"></div>
+    <div id="f21-inject-slot">
+      <iframe id="f21-steal-xo" src="http://sso.other.example:__PORT__/faz21-xo-frame.html?steal=1" title="XO Preloaded Steal Frame"></iframe>
+    </div>
   </section>
 
   <section id="sec-0d">
@@ -76,18 +78,20 @@
       byId('f21-revert').value = 'fixed';
     });
 
-    window.__armFocusSteal = (port) => {
+    window.__armFocusSteal = () => {
       const target = byId('f21-steal-target');
-      const slot = byId('f21-inject-slot');
-      slot.innerHTML = '';
+      const stealFrame = byId('f21-steal-xo');
       let stolen = false;
-      target.addEventListener('input', () => {
+      target.value = '';
+      target.addEventListener('input', (e) => {
         if (stolen) return;
-        stolen = true;
-        const f = document.createElement('iframe');
-        f.id = 'f21-autofocus-xo';
-        f.src = 'http://sso.other.example:' + port + '/faz21-xo-frame.html?autofocus=1';
-        slot.appendChild(f);
+        const val = e && e.target ? String(e.target.value || '') : '';
+        if (val.length >= 3) {
+          stolen = true;
+          if (stealFrame && stealFrame.contentWindow) {
+            stealFrame.contentWindow.postMessage({ type: 'focus-xo-now' }, '*');
+          }
+        }
       });
     };
   </script>

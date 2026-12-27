@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { startFixtureServer } from './server.mjs';
+import { ensurePageAndFramesReady, isSetupError, formatRunnerSummary } from './helpers.mjs';
 import { startStandaloneBridge } from '../../mcp/browser-mcp.js';
 import { acceptUpgrade, rejectUpgrade } from '../../mcp/ws.js';
 
@@ -529,15 +530,19 @@ async function runItem4And5Tests(playwright, server, record) {
     await pairViaSidePanel(panel, bridge.conn().hubUrl, extToken, policyToken);
 
     page = context.pages().find((p) => p !== panel) || await context.newPage();
-    await page.goto(`${server.appBaseUrl}/faz16-pointcheck.html`, { waitUntil: 'load' });
-    await page.waitForFunction(() => {
-      const fA = document.getElementById('so-delete-frame');
-      const fB = document.getElementById('nested-so-frame');
-      const fD = document.getElementById('so-shadow-delete-frame');
-      return Boolean(fA && fA.contentDocument && fA.contentDocument.getElementById('inner-delete-btn')
-        && fB && fB.contentDocument
-        && fD && fD.contentDocument);
-    }, null, { timeout: 10000 });
+    await ensurePageAndFramesReady(page, {
+      url: `${server.appBaseUrl}/faz16-pointcheck.html`,
+      waitUntil: 'load',
+      frames: [
+        { selector: '#so-delete-frame', readyExpr: "el.contentDocument && el.contentDocument.getElementById('inner-delete-btn')" },
+        { selector: '#nested-so-frame', readyExpr: 'el.contentDocument && el.contentDocument.body' },
+        { selector: '#so-shadow-delete-frame', readyExpr: 'el.contentDocument && el.contentDocument.body' },
+        { frameUrlContains: 'sso-frame.html' },
+        { selector: '#depth-frame', readyExpr: 'el.contentDocument && el.contentDocument.body' },
+      ],
+      maxReloads: 2,
+      timeoutMs: 10000,
+    });
     if (!(await waitForWsPaired(mcp))) throw new Error('Extension did not pair for Item 4/5');
     // Explicitly select auto mode via real Side Panel button so trusted-click hits point-check instead of confirm bar.
     await panel.bringToFront();
@@ -821,13 +826,15 @@ async function main() {
     const t0 = Date.now();
     try {
       const outcome = await fn();
-      const row = { name, ok: Boolean(outcome && outcome.ok), latencyMs: Date.now() - t0, detail: (outcome && outcome.detail) || '' };
+      const status = (outcome && outcome.ok) ? 'PASS' : 'FAIL';
+      const row = { name, ok: status === 'PASS', status, latencyMs: Date.now() - t0, detail: (outcome && outcome.detail) || '' };
       results.push(row);
-      console.log(`  -> [${row.ok ? 'PASS' : 'FAIL'}] ${row.name.padEnd(30)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
+      console.log(`  -> [${status}] ${row.name.padEnd(30)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
     } catch (err) {
-      const row = { name, ok: false, latencyMs: Date.now() - t0, detail: String((err && err.message) || err).replace(/\s+/g, ' ').slice(0, 260) };
+      const status = isSetupError(err) ? 'SETUP_ERROR' : 'FAIL';
+      const row = { name, ok: false, status, latencyMs: Date.now() - t0, detail: String((err && err.message) || err).replace(/\s+/g, ' ').slice(0, 260) };
       results.push(row);
-      console.log(`  -> [FAIL] ${row.name.padEnd(30)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
+      console.log(`  -> [${status}] ${row.name.padEnd(30)} ${String(row.latencyMs).padStart(6)}ms  ${row.detail}`);
     }
   };
 
@@ -843,11 +850,8 @@ async function main() {
     await server.close().catch(() => {});
   }
 
-  const passed = results.filter((r) => r.ok).length;
-  const failed = results.length - passed;
-  console.log('=== OUB Cookie v2.1 FAZ 1.6 E2E Results ===');
-  console.log(`Scenarios: ${passed} passed, ${failed} failed (total ${results.length})`);
-  process.exit(failed === 0 ? 0 : 1);
+  const summary = formatRunnerSummary(results, 'OUB Cookie v2.1 FAZ 1.6 E2E Results');
+  process.exit(summary.exitCode);
 }
 
 main().catch((err) => {

@@ -1551,7 +1551,7 @@ export async function startStandaloneBridge({
         if (!e) { answer(400, { ok: false, error: 'bad id' }); return; }
         if (Array.isArray(body.openDialogs)) updateExtOpenDialogs(e.id, body.openDialogs);
         // Local extension pause is sticky on the bridge as well.
-        if (body.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); }
+        if (body.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); pushState(); }
         let pendingAction = null;
         while (true) {
           const cand = extBridge.claimPendingAction(e.id, e.account);
@@ -1685,9 +1685,16 @@ export async function startStandaloneBridge({
             }
             // Allow strict narrowing of existing scopeHosts without clearing STOP.
             if (action === 'set-scope' && nextTarget === activeTarget && OubGuards.isScopeNarrowing(hosts, nextHosts, nextFree)) {
+              const scopeChangedNow = JSON.stringify(hosts) !== JSON.stringify(nextHosts);
+              const freeChangedNow = nextFree === false && unrestricted !== false;
               hosts = nextHosts;
-              pushState();
-              answer(200, { ok: true, narrowed: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused });
+              if (nextFree === false) unrestricted = false;
+              if (scopeChangedNow || freeChangedNow) {
+                policyRevision++;
+                persistState();
+                pushState();
+              }
+              answer(200, { ok: true, narrowed: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted, paused, policyRevision });
               return;
             }
             const apr = queueApproval(action, { target: nextTarget, scopeHosts: nextHosts, freeBrowse: nextFree });
@@ -1850,7 +1857,7 @@ export async function startStandaloneBridge({
         return;
       }
       if (msg.t === 'ext-heartbeat') {
-        if (msg.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); }
+        if (msg.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); pushState(); }
         if (Array.isArray(msg.openDialogs)) updateExtOpenDialogs(extId, msg.openDialogs);
         extBridge.heartbeat({ ...msg, id: extId });
         return;
