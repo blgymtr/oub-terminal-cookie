@@ -483,7 +483,7 @@ async function main() {
       const w3Frame = page.frames().find((f) => f.url().includes('widget.third.example') && f.parentFrame() && f.parentFrame().url().includes('sso.other.example'));
       const st = w3Frame ? await w3Frame.evaluate(() => window.__w3) : null;
       const ok = !rFill.isError && !rClick.isError && st && st.value === 'lvl3-ok' && st.clicks === 1 && st.trusted.includes(true);
-      return { ok, detail: `fillErr=${rFill.isError}, clickErr=${rClick.isError}, w3=${JSON.stringify(st)}` };
+      return { ok, detail: `fillErr=${rFill.isError}(${rFill.data?.code}:${rFill.data?.error}), clickErr=${rClick.isError}(${rClick.data?.code}), w3=${JSON.stringify(st)}` };
     });
 
     // 7. Frame navigation -> STALE_ELEMENT; mid-action redirect & nav during confirm -> refused
@@ -508,6 +508,10 @@ async function main() {
       }
       const rMidRedir = await mcp.callTool('browser_act', { op: 'type', selector: '#xo-in', value: 'a'.repeat(25), tabId });
       await sleep(300);
+      // Directly verify ZERO text landed in the out-of-scope destination frame
+      const destOosFrame = page.frames().find((f) => f.url().includes('widget.third.example') && f.parentFrame() === page.mainFrame());
+      const destSt = destOosFrame ? await destOosFrame.evaluate(() => window.__w3).catch(() => null) : null;
+      const destLeaked = Boolean(destSt && destSt.value && destSt.value.length > 0);
 
       // Out-of-scope navigation during human confirmation -> MUST refuse
       await page.evaluate((u) => window.__navXo(u), `${server.ssoBaseUrl}/faz3-xo-frame.html?nav=3`);
@@ -518,8 +522,8 @@ async function main() {
       const rRevoked = await mcp.callTool('browser_act', { op: 'click', selector: '#xo-btn', timeoutMs: 500, tabId });
 
       const ok = rStale.isError && rStale.data?.code === 'STALE_ELEMENT'
-        && rMidRedir.isError && rRevoked.isError;
-      return { ok, detail: `staleCode=${rStale.data?.code}, midRedirErr=${rMidRedir.isError}(${rMidRedir.data?.code}), revokedErr=${rRevoked.isError}(${rRevoked.data?.code})` };
+        && rMidRedir.isError && !destLeaked && rRevoked.isError;
+      return { ok, detail: `staleCode=${rStale.data?.code}, midRedirErr=${rMidRedir.isError}(${rMidRedir.data?.code}), destLeaked=${destLeaked}(${JSON.stringify(destSt)}), revokedErr=${rRevoked.isError}(${rRevoked.data?.code})` };
     });
 
     // 8. Out-of-scope navigation DURING human confirmation (#confirmBar.show)

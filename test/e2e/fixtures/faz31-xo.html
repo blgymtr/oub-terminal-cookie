@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 3.1 XO Sender</title>
+</head>
+<body style="margin:4px;font-family:system-ui,sans-serif;background:#fff7ed;">
+  <input id="xo-input" type="text" placeholder="XO Focus Stealer" aria-label="XO Focus Stealer">
+  <button id="xo-del-btn" type="button">Delete account</button>
+  <form id="xo-destr-form">
+    <input id="xo-destr-in" type="text" placeholder="XO Destr Input" aria-label="XO Destr Input">
+    <button id="xo-destr-sub" type="submit">Delete account</button>
+  </form>
+  <script>
+    window.__xo31 = { delClicks: 0, destrSubmits: 0, armedSteal: false };
+    const byId = (id) => document.getElementById(id);
+    byId('xo-input').addEventListener('focus', () => {
+      if (window.__xo31.armedSteal) {
+        parent.postMessage({ type: 'focus-oos-sibling' }, '*');
+      }
+    });
+    byId('xo-del-btn').addEventListener('click', () => { window.__xo31.delClicks += 1; });
+    byId('xo-destr-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      window.__xo31.destrSubmits += 1;
+    });
+    window.__armSteal = (on) => { window.__xo31.armedSteal = Boolean(on); };
+  </script>
+</body>
+</html>

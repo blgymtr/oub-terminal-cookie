@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 3.1 OOS Sibling</title>
+</head>
+<body style="margin:4px;font-family:system-ui,sans-serif;background:#fee2e2;">
+  <input id="oos-input" type="text" placeholder="OOS Secret Input" value="">
+  <button id="oos-del-btn" type="button">Delete account</button>
+  <script>
+    window.__oos31 = { typed: '', keys: [], delClicks: 0 };
+    const inp = document.getElementById('oos-input');
+    inp.addEventListener('input', (e) => { window.__oos31.typed = e.target.value; });
+    inp.addEventListener('keydown', (e) => { window.__oos31.keys.push(e.key); });
+    document.getElementById('oos-del-btn').addEventListener('click', () => { window.__oos31.delClicks += 1; });
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'focus-now') {
+        inp.focus();
+      }
+    });
+  </script>
+</body>
+</html>

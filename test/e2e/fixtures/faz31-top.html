@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 3.1 Madde 0 Top</title>
+  <style>
+    body { margin: 12px; font-family: system-ui, sans-serif; background: #f8fafc; }
+    section { border: 1px solid #cbd5e1; padding: 8px; margin-bottom: 10px; background: #fff; }
+    iframe { display: block; width: 420px; height: 90px; border: 2px solid #334155; margin: 4px 0; }
+    input, button { margin: 3px; padding: 4px 8px; }
+  </style>
+</head>
+<body>
+  <section id="sec-0a">
+    <iframe id="f31-xo-sender" src="http://sso.other.example:__PORT__/faz31-xo.html?role=sender" title="XO Sender"></iframe>
+    <iframe id="f31-sib-oos" src="http://widget.third.example:__PORT__/faz31-sib.html?role=oos" title="OOS Sibling"></iframe>
+  </section>
+
+  <section id="sec-0b">
+    <iframe id="f31-dup-1" src="http://sso.other.example:__PORT__/faz31-same.html" title="Dup Frame 1"></iframe>
+    <iframe id="f31-dup-2" src="http://sso.other.example:__PORT__/faz31-same.html" title="Dup Frame 2"></iframe>
+  </section>
+
+  <section id="sec-0d">
+    <input id="in-a" type="text" placeholder="Input A" aria-label="Input A">
+    <input id="in-b" type="text" placeholder="Input B" aria-label="Input B">
+    <button id="btn-arm-focus" type="button">Arm Focus Shift</button>
+  </section>
+
+  <script>
+    window.__f31 = {
+      inBVal: '',
+      inBKeys: [],
+      inBEvents: 0,
+      shiftMode: 'none',
+    };
+    const inA = document.getElementById('in-a');
+    const inB = document.getElementById('in-b');
+
+    inB.addEventListener('input', (e) => {
+      window.__f31.inBVal = e.target.value;
+      window.__f31.inBEvents += 1;
+    });
+    inB.addEventListener('keydown', (e) => {
+      window.__f31.inBKeys.push({ k: e.key, t: Boolean(e.isTrusted) });
+      window.__f31.inBEvents += 1;
+    });
+    inA.addEventListener('focus', () => {
+      if (window.__f31.shiftMode === 'focus') {
+        inB.focus();
+      }
+    });
+    inA.addEventListener('input', () => {
+      if (window.__f31.shiftMode === 'input') {
+        inB.focus();
+      }
+    });
+
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'focus-oos-sibling') {
+        const f = document.getElementById('f31-sib-oos');
+        if (f && f.contentWindow) {
+          f.contentWindow.postMessage({ type: 'focus-now' }, '*');
+        }
+      }
+    });
+
+    window.__setShiftMode = (mode) => { window.__f31.shiftMode = mode; };
+    window.__reset0d = () => {
+      window.__f31.inBVal = '';
+      window.__f31.inBKeys = [];
+      window.__f31.inBEvents = 0;
+      inA.value = '';
+      inB.value = '';
+    };
+  </script>
+</body>
+</html>

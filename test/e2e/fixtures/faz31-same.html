@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 3.1 Duplicate Src Frame</title>
+</head>
+<body style="margin:4px;font-family:system-ui,sans-serif;background:#ecfdf5;">
+  <input id="dup-input" type="text" placeholder="Dup Safe Input">
+  <button id="dup-btn" type="button">Dup Safe Button</button>
+  <script>
+    window.__dup31 = { value: '', clicks: 0 };
+    document.getElementById('dup-input').addEventListener('input', (e) => { window.__dup31.value = e.target.value; });
+    document.getElementById('dup-btn').addEventListener('click', () => { window.__dup31.clicks += 1; });
+    window.__navSelf = (url) => { location.href = url; };
+  </script>
+</body>
+</html>

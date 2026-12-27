@@ -1102,6 +1102,10 @@ const __cdpTimers = new Map();
 const __cdpAttachedTabs = new Set();
 const __oopifSessions = new Map();   // sessionId -> { sessionId, targetId, tabId, parentSessionId, url }
 const __tabOopifSessions = new Map(); // tabId -> Set(sessionId)
+const __frameNavState = new Map();    // tabId -> Map(cdpFrameId -> { url, securityOrigin, parentCdpFrameId, sessionId, navigating, navUrl })
+const __extContexts = new Map();      // tabId -> Map(`${sessionId}:${contextId}` -> { contextId, cdpFrameId, sessionId, origin })
+const __childAttachPromises = new Map(); // sessionId -> Promise
+const __cdpToChromeFrame = new Map(); // tabId -> Map(cdpFrameId -> chromeFrameId)
 const __observeBaselines = new Map(); // `${tabId}|${frameKey}` -> Map(id -> { id, role, name, stateSig, frameId })
 const __openDialogs = new Map();     // tabId -> { tabId, sessionId?, type, message, defaultPrompt, url, openedAt }
 const __dialogWaiters = new Map();   // tabId -> Set(fn)
@@ -1116,12 +1120,20 @@ function pushDialogsState() {
     try { __extWs.send(JSON.stringify({ t: 'ext-dialogs', openDialogs: openDialogsList() })); } catch { /* ignore */ }
   }
 }
+function getTabMap(rootMap, tabId) {
+  let m = rootMap.get(tabId);
+  if (!m) { m = new Map(); rootMap.set(tabId, m); }
+  return m;
+}
 function cleanupTabOopifs(tabId) {
   const set = __tabOopifSessions.get(tabId);
   if (set) {
-    for (const sid of set) __oopifSessions.delete(sid);
+    for (const sid of set) { __oopifSessions.delete(sid); __childAttachPromises.delete(sid); }
     __tabOopifSessions.delete(tabId);
   }
+  __frameNavState.delete(tabId);
+  __extContexts.delete(tabId);
+  __cdpToChromeFrame.delete(tabId);
   for (const k of [...__observeBaselines.keys()]) {
     if (k.startsWith(`${tabId}|`)) __observeBaselines.delete(k);
   }
@@ -1129,10 +1141,30 @@ function cleanupTabOopifs(tabId) {
 function cleanupOopifSession(tabId, sessionId) {
   if (!sessionId) return;
   __oopifSessions.delete(sessionId);
+  __childAttachPromises.delete(sessionId);
   const set = __tabOopifSessions.get(tabId);
   if (set) {
     set.delete(sessionId);
     if (!set.size) __tabOopifSessions.delete(tabId);
+  }
+  const nav = __frameNavState.get(tabId);
+  const bnd = __cdpToChromeFrame.get(tabId);
+  if (nav) {
+    for (const [cfid, rec] of [...nav.entries()]) {
+      if (rec.sessionId === sessionId) {
+        nav.delete(cfid);
+        if (bnd) bnd.delete(cfid);
+      }
+    }
+  }
+  const ctxs = __extContexts.get(tabId);
+  if (ctxs) {
+    for (const [cid, rec] of [...ctxs.entries()]) {
+      if (rec.sessionId === sessionId) {
+        ctxs.delete(cid);
+        if (bnd) bnd.delete(rec.cdpFrameId);
+      }
+    }
   }
   const dlg = __openDialogs.get(tabId);
   if (dlg && dlg.sessionId === sessionId) {
@@ -1271,12 +1303,163 @@ function cdpTarget(tabId, sessionId) {
 }
 async function cdpAttachChildSession(tabId, sessionId, timeoutMs = 2500) {
   if (!sessionId) return;
+  const p = (async () => {
+    try {
+      await withTimeout(chrome.debugger.sendCommand({ tabId, sessionId }, 'Page.enable', {}), Math.min(2500, timeoutMs), 'CDP child Page.enable');
+    } catch { /* ignore on minimal test mocks */ }
+    try {
+      await withTimeout(chrome.debugger.sendCommand({ tabId, sessionId }, 'Runtime.enable', {}), Math.min(2500, timeoutMs), 'CDP child Runtime.enable');
+    } catch { /* ignore on minimal test mocks */ }
+    try {
+      await withTimeout(chrome.debugger.sendCommand({ tabId, sessionId }, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }), Math.min(2500, timeoutMs), 'CDP child Target.setAutoAttach');
+    } catch { /* ignore on minimal test mocks */ }
+  })();
+  __childAttachPromises.set(sessionId, p);
+  try { await p; } finally {
+    if (__childAttachPromises.get(sessionId) === p) __childAttachPromises.delete(sessionId);
+  }
+}
+function getExtOrigin() {
   try {
-    await withTimeout(chrome.debugger.sendCommand({ tabId, sessionId }, 'Page.enable', {}), Math.min(2500, timeoutMs), 'CDP child Page.enable');
-  } catch { /* ignore on minimal test mocks */ }
+    const u = chrome.runtime && typeof chrome.runtime.getURL === 'function' ? chrome.runtime.getURL('') : '';
+    if (!u) return '';
+    return u.replace(/\/+$/, '');
+  } catch { return ''; }
+}
+async function cdpDescribeFrameTreeById(tabId) {
+  const byCdpId = new Map(); // cdpFrameId -> { cdpFrameId, parentCdpFrameId, url, securityOrigin, sessionId, navigating, navUrl }
+  if (!__cdpAttachedTabs.has(tabId)) return byCdpId;
+  const navMap = __frameNavState.get(tabId);
+  const targets = [{ tabId }];
+  const sids = __tabOopifSessions.get(tabId);
+  if (sids) {
+    for (const sid of sids) targets.push({ tabId, sessionId: sid });
+  }
+  for (const tgt of targets) {
+    try {
+      const res = await withTimeout(chrome.debugger.sendCommand(tgt, 'Page.getFrameTree', {}), 1500, 'CDP Page.getFrameTree');
+      const walk = (node, parentId = '') => {
+        if (!node || !node.frame) return;
+        const f = node.frame;
+        const fid = String(f.id || '');
+        if (fid) {
+          const navRec = navMap && navMap.get(fid);
+          byCdpId.set(fid, {
+            cdpFrameId: fid,
+            parentCdpFrameId: String(f.parentId || parentId || ''),
+            url: String(f.url || ''),
+            securityOrigin: typeof f.securityOrigin === 'string' ? f.securityOrigin : '',
+            sessionId: tgt.sessionId || '',
+            navigating: Boolean(navRec && navRec.navigating),
+            navUrl: navRec && navRec.navUrl ? navRec.navUrl : '',
+          });
+        }
+        for (const ch of node.childFrames || []) walk(ch, fid);
+      };
+      walk(res && res.frameTree, '');
+    } catch { /* session detached or mock lacks Page.getFrameTree */ }
+  }
+  return byCdpId;
+}
+async function cdpDescribeFocusedIframe(tabId, sessionId = '', timeoutMs = 1500) {
   try {
-    await withTimeout(chrome.debugger.sendCommand({ tabId, sessionId }, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }), Math.min(2500, timeoutMs), 'CDP child Target.setAutoAttach');
-  } catch { /* ignore on minimal test mocks */ }
+    const target = cdpTarget(tabId, sessionId || null);
+    const expr = `(() => {
+      let cur = document.activeElement;
+      let hops = 0;
+      while (cur && hops < 8) {
+        if (cur.shadowRoot && cur.shadowRoot.activeElement && cur.shadowRoot.activeElement !== cur) {
+          cur = cur.shadowRoot.activeElement;
+          hops++;
+          continue;
+        }
+        const tag = String(cur.tagName || '').toUpperCase();
+        if (tag === 'IFRAME' || tag === 'FRAME') {
+          let innerDoc = null;
+          try { innerDoc = cur.contentDocument; } catch { innerDoc = null; }
+          if (!innerDoc) return cur;
+          cur = innerDoc.activeElement;
+          hops++;
+          continue;
+        }
+        break;
+      }
+      return cur;
+    })()`;
+    const ev = await withTimeout(
+      chrome.debugger.sendCommand(target, 'Runtime.evaluate', { expression: expr, returnByValue: false }),
+      timeoutMs,
+      'CDP activeElement evaluate',
+    );
+    const objId = ev && ev.result && ev.result.objectId;
+    if (!objId) return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'focused iframe objectId unavailable' };
+    const desc = await withTimeout(
+      chrome.debugger.sendCommand(target, 'DOM.describeNode', { objectId: objId }),
+      timeoutMs,
+      'CDP DOM.describeNode',
+    );
+    const cdpFrameId = desc && desc.node && desc.node.frameId ? String(desc.node.frameId) : '';
+    if (!cdpFrameId) return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'focused element has no CDP frameId' };
+    return { ok: true, cdpFrameId };
+  } catch (e) {
+    return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: String((e && e.message) || e) };
+  }
+}
+async function bindCdpToChromeFrame(tabId, cdpFrameId, sessionId = '', timeoutMs = 1500) {
+  if (!cdpFrameId) return { ok: false, error: 'missing cdpFrameId' };
+  const bnd = getTabMap(__cdpToChromeFrame, tabId);
+  if (bnd.has(cdpFrameId)) {
+    const cached = bnd.get(cdpFrameId);
+    const chk = await sendTabMessageTimed(tabId, { type: 'oub-get-frame-token' }, Math.min(800, timeoutMs), 'verify frame token', cached).catch(() => null);
+    if (chk && chk.ok && typeof chk.token === 'string' && chk.token) {
+      // Confirm cached chromeFrameId still matches an isolated world for this exact cdpFrameId.
+      const ctxMap = __extContexts.get(tabId);
+      if (ctxMap) {
+        for (const c of ctxMap.values()) {
+          if (c.cdpFrameId !== cdpFrameId) continue;
+          const r = await withTimeout(
+            chrome.debugger.sendCommand(cdpTarget(tabId, c.sessionId || sessionId || null), 'Runtime.evaluate', { contextId: c.contextId, expression: 'globalThis.__OUB_FRAME_TOKEN__', returnByValue: true }),
+            Math.min(800, timeoutMs),
+            'verify context token',
+          ).catch(() => null);
+          if (r && r.result && r.result.value === chk.token) return { ok: true, chromeFrameId: cached, sessionId: c.sessionId || sessionId || '' };
+        }
+      }
+    }
+    bnd.delete(cdpFrameId);
+  }
+  if (sessionId && __childAttachPromises.has(sessionId)) {
+    await withTimeout(__childAttachPromises.get(sessionId), Math.min(1200, timeoutMs), 'await child attach').catch(() => {});
+  }
+  const ctxMap = __extContexts.get(tabId);
+  if (!ctxMap || !ctxMap.size) return { ok: false, error: 'no extension execution context recorded for frame' };
+  const cdpTokens = new Map(); // token -> { sessionId }
+  for (const c of ctxMap.values()) {
+    if (c.cdpFrameId !== cdpFrameId) continue;
+    const r = await withTimeout(
+      chrome.debugger.sendCommand(cdpTarget(tabId, c.sessionId || sessionId || null), 'Runtime.evaluate', { contextId: c.contextId, expression: 'globalThis.__OUB_FRAME_TOKEN__', returnByValue: true }),
+      Math.min(1000, timeoutMs),
+      'read context __OUB_FRAME_TOKEN__',
+    ).catch(() => null);
+    const tok = r && r.result && typeof r.result.value === 'string' ? r.result.value : '';
+    if (tok) cdpTokens.set(tok, { sessionId: c.sessionId || sessionId || '' });
+  }
+  if (!cdpTokens.size) return { ok: false, error: 'no __OUB_FRAME_TOKEN__ found in CDP frame isolated world' };
+  let rawFrames = [];
+  if (chrome.webNavigation && typeof chrome.webNavigation.getAllFrames === 'function') {
+    rawFrames = (await withTimeout(chrome.webNavigation.getAllFrames({ tabId }), Math.min(1200, timeoutMs), 'webNavigation.getAllFrames').catch(() => [])) || [];
+  }
+  const matches = [];
+  for (const rf of rawFrames) {
+    if (!rf || !Number.isInteger(rf.frameId) || rf.frameId <= 0) continue;
+    const tokRes = await sendTabMessageTimed(tabId, { type: 'oub-get-frame-token' }, Math.min(600, timeoutMs), 'get-frame-token', rf.frameId).catch(() => null);
+    if (tokRes && tokRes.ok && typeof tokRes.token === 'string' && cdpTokens.has(tokRes.token)) {
+      matches.push({ chromeFrameId: rf.frameId, sessionId: cdpTokens.get(tokRes.token).sessionId });
+    }
+  }
+  if (matches.length !== 1) return { ok: false, error: `frame token match not unique (${matches.length})` };
+  bnd.set(cdpFrameId, matches[0].chromeFrameId);
+  return { ok: true, chromeFrameId: matches[0].chromeFrameId, sessionId: matches[0].sessionId };
 }
 async function collectCdpOrigins(tabId) {
   const map = new Map(); // url -> { origins: Set<string>, hasOpaque: boolean, hasNonOpaque: boolean }
@@ -1481,8 +1664,8 @@ async function translateChildCoordsAndCheck(tabId, chromeFrameId, childX, childY
     x += Number(rectRes.bounds.x) || 0;
     y += Number(rectRes.bounds.y) || 0;
     const hitRes = await sendTabMessageTimed(tabId, { type: 'oub-hit-check-frame', frameUrl: cur.rawUrl || cur.url || '', x, y }, Math.min(1500, opTimeoutMs), 'hit-check-frame', parentId).catch(() => null);
-    if (hitRes && hitRes.ok === false) {
-      return hitRes;
+    if (!hitRes || hitRes.ok !== true) {
+      return hitRes || { ok: false, code: 'POINT_CHECK_FAILED', error: `parent hit-check failed or timed out for frame ${curId}` };
     }
     curId = parentId;
     hops++;
@@ -1517,6 +1700,9 @@ async function cdpAttach(tabId, timeoutMs = DEFAULT_OP_TIMEOUT_MS) {
   if (freshlyAttached) {
     try {
       await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Page.enable', {}), Math.min(3000, timeoutMs), 'CDP Page.enable');
+    } catch { /* non-fatal on minimal test mocks */ }
+    try {
+      await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Runtime.enable', {}), Math.min(3000, timeoutMs), 'CDP Runtime.enable');
     } catch { /* non-fatal on minimal test mocks */ }
     try {
       await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }), Math.min(3000, timeoutMs), 'CDP Target.setAutoAttach');
@@ -1558,8 +1744,60 @@ if (chrome.debugger && chrome.debugger.onEvent) {
       }
       return;
     }
+    if (method === 'Runtime.executionContextCreated' && params && params.context) {
+      const c = params.context;
+      const extOrig = getExtOrigin();
+      const aux = c.auxData || {};
+      if (aux.type === 'isolated' && aux.frameId && (!extOrig || c.origin === extOrig)) {
+        const ctxMap = getTabMap(__extContexts, tabId);
+        const key = `${sessionId || ''}:${c.id}`;
+        ctxMap.set(key, { contextId: c.id, cdpFrameId: String(aux.frameId), sessionId, origin: String(c.origin || '') });
+      }
+      return;
+    }
+    if (method === 'Runtime.executionContextDestroyed' && params && typeof params.executionContextId === 'number') {
+      const ctxMap = __extContexts.get(tabId);
+      if (ctxMap) {
+        const key = `${sessionId || ''}:${params.executionContextId}`;
+        const rec = ctxMap.get(key);
+        if (rec) {
+          ctxMap.delete(key);
+          const bnd = __cdpToChromeFrame.get(tabId);
+          if (bnd) bnd.delete(rec.cdpFrameId);
+        }
+      }
+      return;
+    }
+    if ((method === 'Page.frameStartedNavigating' || method === 'Page.frameRequestedNavigation') && params && params.frameId) {
+      const cfid = String(params.frameId);
+      const navMap = getTabMap(__frameNavState, tabId);
+      const prev = navMap.get(cfid) || {};
+      navMap.set(cfid, { ...prev, cdpFrameId: cfid, sessionId: sessionId || prev.sessionId || '', navigating: true, navUrl: String(params.url || '') });
+      const bnd = __cdpToChromeFrame.get(tabId);
+      if (bnd) bnd.delete(cfid);
+      for (const k of [...__observeBaselines.keys()]) {
+        if (k.startsWith(`${tabId}|`)) __observeBaselines.delete(k);
+      }
+      return;
+    }
     if (method === 'Page.frameNavigated' && params && params.frame) {
-      const fUrl = String(params.frame.url || '');
+      const f = params.frame;
+      const cfid = String(f.id || '');
+      const fUrl = String(f.url || '');
+      if (cfid) {
+        const navMap = getTabMap(__frameNavState, tabId);
+        navMap.set(cfid, {
+          cdpFrameId: cfid,
+          parentCdpFrameId: String(f.parentId || ''),
+          url: fUrl,
+          securityOrigin: typeof f.securityOrigin === 'string' ? f.securityOrigin : '',
+          sessionId: sessionId || '',
+          navigating: false,
+          navUrl: '',
+        });
+        const bnd = __cdpToChromeFrame.get(tabId);
+        if (bnd) bnd.delete(cfid);
+      }
       if (sessionId && __oopifSessions.has(sessionId)) {
         __oopifSessions.get(sessionId).url = fUrl;
       }
@@ -1568,7 +1806,12 @@ if (chrome.debugger && chrome.debugger.onEvent) {
       }
       return;
     }
-    if (method === 'Page.frameDetached') {
+    if (method === 'Page.frameDetached' && params && params.frameId) {
+      const cfid = String(params.frameId);
+      const navMap = __frameNavState.get(tabId);
+      if (navMap) navMap.delete(cfid);
+      const bnd = __cdpToChromeFrame.get(tabId);
+      if (bnd) bnd.delete(cfid);
       for (const k of [...__observeBaselines.keys()]) {
         if (k.startsWith(`${tabId}|`)) __observeBaselines.delete(k);
       }
@@ -1741,48 +1984,133 @@ function parseKeyCombo(rawKey) {
   }
   return { modifiers, modList, spec: { key: mainRaw, code: mainRaw, keyCode: 0 }, isActivation: false };
 }
-async function checkFocusedState(tabId, cfg, op, actionCtx, requireEditable = false, frameId = 0, depth = 0) {
+async function resolveFocusedState(tabId, cfg, op, actionCtx, opts = {}) {
+  const o = typeof opts === 'boolean' ? { requireEditable: opts } : (opts || {});
+  const requireEditable = Boolean(o.requireEditable);
+  const expectedFrameId = (typeof o.expectedFrameId === 'number' && Number.isInteger(o.expectedFrameId)) ? o.expectedFrameId : null;
+  const expectedElId = typeof o.expectedElId === 'string' && o.expectedElId ? o.expectedElId : '';
   const liveErr = checkActionLive(actionCtx, cfg);
   if (liveErr) return liveErr;
-  if (depth > 8) return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'max focused frame depth exceeded' };
-  let fs = null;
-  try {
-    fs = await sendTabMessageTimed(tabId, { type: 'oub-focus-state' }, 2000, 'focus-state', frameId);
-  } catch (e) {
-    return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: String((e && e.message) || e) };
-  }
-  if (!fs || fs.ok !== true) {
-    // Follow focus into an authorized in-scope OOPIF if parent reports a cross-origin iframe.
-    if (fs && fs.code === 'FRAME_OUT_OF_SCOPE') {
-      const match = await sendTabMessageTimed(tabId, { type: 'oub-child-frame-match' }, 1500, 'child-frame-match', frameId).catch(() => null);
-      const candSrc = (match && match.ok && match.src) ? String(match.src) : String(fs.frameUrl || '');
-      if (candSrc) {
-        const { framesById } = await collectFrameTree(tabId, cfg, op, 1500);
-        let childEntry = null;
-        for (const fr of framesById.values()) {
-          if (fr.frameId === frameId || fr.frameId === 0) continue;
-          if (fr.rawUrl === candSrc || fr.url === candSrc) { childEntry = fr; break; }
-          try {
-            if (fr.origin && fr.origin !== 'null' && new URL(candSrc).origin === fr.origin) { childEntry = fr; break; }
-          } catch { /* ignore */ }
-        }
-        if (childEntry && childEntry.inScope) {
-          const inj = await ensureFrameScript(tabId, childEntry.frameId, cfg, op, 1500);
-          if (!inj.ok) return inj;
-          return checkFocusedState(tabId, cfg, op, actionCtx, requireEditable, childEntry.frameId, depth + 1);
-        }
+
+  // Always start walking focus from top frame (frameId 0). Never start at targetFrameId.
+  let curFrameId = 0;
+  let curCdpFrameId = '';
+  let curSessionId = '';
+  const visitedFrames = new Set([0]);
+  for (let depth = 0; depth <= 8; depth++) {
+    // Reject immediately if this CDP frame is currently navigating.
+    if (curCdpFrameId) {
+      const navMap = __frameNavState.get(tabId);
+      const navRec = navMap && navMap.get(curCdpFrameId);
+      if (navRec && navRec.navigating) {
+        return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: `focused frame ${curCdpFrameId} is navigating` };
       }
     }
-    return { ok: false, code: (fs && fs.code) || 'FRAME_OUT_OF_SCOPE', error: (fs && fs.reason) || 'focused frame could not be verified' };
-  }
-  if (fs.frameUrl && !/^about:/i.test(String(fs.frameUrl))) {
-    const fAuth = authorizeAction(cfg, { source: 'hub', op, url: String(fs.frameUrl) });
-    if (!fAuth.allow) {
-      return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: fAuth.reason };
+    let fs = null;
+    try {
+      fs = await sendTabMessageTimed(tabId, { type: 'oub-focus-state' }, 2000, 'focus-state', curFrameId);
+    } catch (e) {
+      return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: String((e && e.message) || e) };
     }
+    if (!fs || fs.ok !== true) {
+      if (fs && fs.code === 'FRAME_OUT_OF_SCOPE') {
+        if (!__cdpAttachedTabs.has(tabId)) {
+          try { await cdpAttach(tabId, 2000); } catch {
+            return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'CDP unavailable to verify focused iframe identity' };
+          }
+        }
+        // Resolve exact authoritative CDP frameId via DOM.describeNode -- NEVER match by src, URL, or origin!
+        const desc = await cdpDescribeFocusedIframe(tabId, curSessionId, 1500);
+        if (!desc.ok) return desc;
+        const nextCdpId = desc.cdpFrameId;
+        const navMap = __frameNavState.get(tabId);
+        const navRec = navMap && navMap.get(nextCdpId);
+        if (navRec && navRec.navigating) {
+          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: `focused iframe ${nextCdpId} is navigating` };
+        }
+        const byCdpId = await cdpDescribeFrameTreeById(tabId);
+        const fRec = byCdpId.get(nextCdpId);
+        if (!fRec) {
+          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: `focused iframe ${nextCdpId} missing from authoritative CDP frame tree` };
+        }
+        if (fRec.navigating) {
+          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: `focused iframe ${nextCdpId} is navigating` };
+        }
+        const parentRec = fRec.parentCdpFrameId ? byCdpId.get(fRec.parentCdpFrameId) : null;
+        const parentOrigin = parentRec && parentRec.securityOrigin && parentRec.securityOrigin !== 'null' && parentRec.securityOrigin !== '://' ? parentRec.securityOrigin : '';
+        const orig = resolveEffectiveFrameOrigin({ url: fRec.url, securityOrigin: fRec.securityOrigin, parentOrigin });
+        if (!orig.ok) {
+          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: orig.reason || 'focused iframe origin invalid or opaque' };
+        }
+        const targetUrl = /^https?:\/\//i.test(orig.url) ? orig.url : orig.origin + '/';
+        const fAuth = authorizeAction(cfg, { source: 'hub', op, url: targetUrl });
+        if (!fAuth.allow) {
+          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: fAuth.reason || 'focused iframe is out of scope' };
+        }
+        const bind = await bindCdpToChromeFrame(tabId, nextCdpId, fRec.sessionId || curSessionId, 1500);
+        if (!bind.ok) {
+          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: bind.error || 'could not uniquely bind focused iframe' };
+        }
+        if (visitedFrames.has(bind.chromeFrameId)) {
+          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'iframe focus loop detected' };
+        }
+        visitedFrames.add(bind.chromeFrameId);
+        curFrameId = bind.chromeFrameId;
+        curCdpFrameId = nextCdpId;
+        curSessionId = bind.sessionId || fRec.sessionId || curSessionId;
+        continue;
+      }
+      return { ok: false, code: (fs && fs.code) || 'FRAME_OUT_OF_SCOPE', error: (fs && fs.reason) || 'focused frame could not be verified' };
+    }
+    if (fs.frameUrl && !/^about:/i.test(String(fs.frameUrl))) {
+      const fAuth = authorizeAction(cfg, { source: 'hub', op, url: String(fs.frameUrl) });
+      if (!fAuth.allow) {
+        return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: fAuth.reason };
+      }
+    }
+    if (expectedFrameId !== null && curFrameId !== expectedFrameId) {
+      return { ok: false, code: 'FOCUS_MOVED', actualFrameId: curFrameId, error: `focus moved from frame ${expectedFrameId} to frame ${curFrameId}` };
+    }
+    if (expectedElId && fs.id !== expectedElId) {
+      return { ok: false, code: 'FOCUS_MOVED', actualFrameId: curFrameId, actualElId: fs.id || '', error: `focus moved from target ${expectedElId} to ${fs.id || 'another element'}` };
+    }
+    if (requireEditable && fs.editable !== true) {
+      return { ok: false, code: 'NOT_EDITABLE', actualFrameId: curFrameId, error: 'focused element is not editable or is readonly' };
+    }
+    return {
+      ok: true,
+      frameId: curFrameId,
+      cdpFrameId: curCdpFrameId,
+      elId: fs.id || '',
+      editable: Boolean(fs.editable),
+      tag: fs.tag || '',
+      isContentEditable: Boolean(fs.isContentEditable),
+    };
   }
-  if (requireEditable && fs.editable !== true) {
-    return { ok: false, code: 'NOT_EDITABLE', error: 'focused element is not editable or is readonly' };
+  return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'max focused frame depth exceeded' };
+}
+async function checkFocusedState(tabId, cfg, op, actionCtx, requireEditableOrOpts = false) {
+  const res = await resolveFocusedState(tabId, cfg, op, actionCtx, requireEditableOrOpts);
+  return res && res.ok === true ? null : res;
+}
+async function checkDestructiveKeyFailClosed(tabId, frameId, elId, key, isActivation, timeoutMs = 1500) {
+  let dk = null;
+  try {
+    dk = await sendTabMessageTimed(
+      tabId,
+      { type: 'oub-check-key-destructive', ...(elId ? { id: elId } : {}), key, isActivation: Boolean(isActivation) },
+      timeoutMs,
+      'key-destructive',
+      frameId,
+    );
+  } catch (e) {
+    return { ok: false, code: 'DESTRUCTIVE_CHECK_FAILED', error: `destructive key check failed (fail-closed): ${String((e && e.message) || e)}` };
+  }
+  if (!dk || typeof dk !== 'object') {
+    return { ok: false, code: 'DESTRUCTIVE_CHECK_FAILED', error: 'destructive key check returned no response (fail-closed)' };
+  }
+  if (dk.ok !== true) {
+    return dk.code ? dk : { ok: false, code: 'DESTRUCTIVE_BLOCKED', error: dk.error || 'Refused destructive key press' };
   }
   return null;
 }
@@ -1958,7 +2286,7 @@ async function screenshotDataUrl(tab, opts = {}) {
   const quality = fmt === 'jpeg' ? Math.max(40, Math.min(95, Number(opts.quality) || 82)) : undefined;
   let som = null;
   if (opts.annotate) {
-    try { som = await chrome.tabs.sendMessage(tab.id, { type: 'oub-som-show', limit: opts.limit || 90 }); } catch { som = null; }
+    try { som = await chrome.tabs.sendMessage(tab.id, { type: 'oub-som-show', limit: opts.limit || 90 }, { frameId: 0 }); } catch { som = null; }
     await new Promise((r) => setTimeout(r, 40));
   }
   try {
@@ -1975,7 +2303,7 @@ async function screenshotDataUrl(tab, opts = {}) {
     };
   } finally {
     if (opts.annotate) {
-      try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-som-hide' }); } catch { /* ignore */ }
+      try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-som-hide' }, { frameId: 0 }); } catch { /* ignore */ }
     }
   }
 }
@@ -2446,7 +2774,7 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       const storeId = await storeIdForTab(tab);
       const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
       let authInfo = { authorization: '', hostTokens: {}, storage: { local: {}, session: {} } };
-      try { authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }) || authInfo; } catch { /* ignore */ }
+      try { authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }, { frameId: 0 }) || authInfo; } catch { /* ignore */ }
       const jwts = [];
       const seen = new Set();
       const pushJwt = (raw, src) => {
@@ -2565,7 +2893,7 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       const x = Number(q.x) || 0;
       const y = Number(q.y) || 0;
       const ptCheck = await Promise.race([
-        chrome.tabs.sendMessage(tab.id, { type: 'oub-point-check', x, y }).catch(() => null),
+        chrome.tabs.sendMessage(tab.id, { type: 'oub-point-check', x, y }, { frameId: 0 }).catch(() => null),
         new Promise((resolve) => setTimeout(() => resolve({ ok: false, verified: false, reason: 'point-check timed out' }), Math.min(2500, opTimeoutMs))),
       ]);
       if (!ptCheck || ptCheck.ok !== true || ptCheck.verified !== true || ptCheck.crossOriginFrame === true) {
@@ -2584,11 +2912,11 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       const rawVal = String(q.value == null ? '' : q.value).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       for (const ch of rawVal) {
         const curCfg = await getCfg();
-        const focusErr = await checkFocusedState(tab.id, curCfg, 'trusted-type', actionCtx, true);
-        if (focusErr) return focusErr;
+        const focus = await resolveFocusedState(tab.id, curCfg, 'trusted-type', actionCtx, { requireEditable: true });
+        if (!focus || !focus.ok) return focus;
         if (ch === '\n' || ch === ' ') {
-          const dk = await sendTabMessageTimed(tab.id, { type: 'oub-check-key-destructive', key: ch, isActivation: true }, 1500, 'key-destructive').catch(() => ({ ok: true }));
-          if (dk && dk.ok === false) return dk;
+          const dkErr = await checkDestructiveKeyFailClosed(tab.id, focus.frameId, focus.elId, ch, true, 1500);
+          if (dkErr) return dkErr;
         }
         const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx);
         if (!kr.ok) return kr;
@@ -2771,8 +3099,16 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         return mv.aborted ? mv.error : { ok: true, op, trusted: true, method: 'cdp' };
       }
       if (op === 'press') {
-        const focusErr = await checkFocusedState(tab.id, await getCfg(), 'press', actionCtx, false, targetFrameId);
-        if (focusErr) return focusErr;
+        const hasExplicitTarget = Boolean(q.id || q.selector || q.label);
+        const focusOpts = hasExplicitTarget
+          ? { expectedFrameId: targetFrameId, expectedElId: prep.id || '' }
+          : {};
+        const focus = await resolveFocusedState(tab.id, await getCfg(), 'press', actionCtx, focusOpts);
+        if (!focus || !focus.ok) return focus;
+        if (normKey && normKey.isActivation) {
+          const dkErr = await checkDestructiveKeyFailClosed(tab.id, focus.frameId, focus.elId, normKey.spec.key, true, 1500);
+          if (dkErr) return dkErr;
+        }
         return await cdpPressCombo(tab.id, q.key || 'Enter', opTimeoutMs, actionCtx);
       }
       if (op === 'drag') return await cdpDragBetween(tab.id, prep.x, prep.y, prep.toX, prep.toY, opTimeoutMs, actionCtx);
@@ -2786,13 +3122,21 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       }
       if (op === 'fill' || op === 'clear') {
         const val = op === 'clear' ? '' : String(q.value == null ? '' : q.value);
-        // DOM focus was already performed in oub-prep-action (zero spurious click handlers fired).
-        const focusErr = await checkFocusedState(tab.id, await getCfg(), op, actionCtx, true, targetFrameId);
-        if (focusErr && focusErr.code === 'FRAME_OUT_OF_SCOPE') return focusErr;
-        await sendTabMessageTimed(tab.id, { type: 'oub-select-all', id: prep.id }, Math.min(2000, opTimeoutMs), 'select-all', targetFrameId).catch(() => {});
+        const focusOpts = { requireEditable: true, expectedFrameId: targetFrameId, expectedElId: prep.id || '' };
+        // 1. Verify focus/editability/identity from top frame BEFORE select-all (stop on ANY error).
+        const focus1 = await resolveFocusedState(tab.id, await getCfg(), op, actionCtx, focusOpts);
+        if (!focus1 || !focus1.ok) return focus1;
+        const sa = await sendTabMessageTimed(tab.id, { type: 'oub-select-all', id: prep.id, requireFocused: true }, Math.min(2000, opTimeoutMs), 'select-all', targetFrameId).catch((e) => ({ ok: false, code: 'FOCUS_MOVED', error: String((e && e.message) || e) }));
+        if (!sa || !sa.ok) return sa || { ok: false, code: 'FOCUS_MOVED', error: 'select-all failed' };
+        // 2. Re-verify focus/editability/identity right BEFORE Backspace.
+        const focus2 = await resolveFocusedState(tab.id, await getCfg(), op, actionCtx, focusOpts);
+        if (!focus2 || !focus2.ok) return focus2;
         const bs = await cdpPressCombo(tab.id, 'Backspace', opTimeoutMs, actionCtx);
         if (!bs.ok) return bs;
         if (val.length > 0) {
+          // 3. Re-verify focus/editability/identity right BEFORE Input.insertText.
+          const focus3 = await resolveFocusedState(tab.id, await getCfg(), op, actionCtx, focusOpts);
+          if (!focus3 || !focus3.ok) return focus3;
           const ins = await cdpCheckedSend(tab.id, 'Input.insertText', { text: val }, opTimeoutMs, actionCtx);
           if (ins.aborted) return ins.error;
         }
@@ -2807,16 +3151,28 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         if (rawVal.includes('\n') && prep.tag === 'input' && !prep.isContentEditable) {
           return { ok: false, code: 'NEWLINE_NOT_ALLOWED', error: 'newline characters are not allowed in single-line input' };
         }
-        const initRes = await sendTabMessageTimed(tab.id, { type: 'oub-get-value', id: prep.id }, Math.min(2000, opTimeoutMs), 'get-value', targetFrameId).catch(() => ({ ok: true, value: '' }));
-        const initialVal = (initRes && initRes.ok && typeof initRes.value === 'string') ? initRes.value : '';
-        await sendTabMessageTimed(tab.id, { type: 'oub-caret-end', id: prep.id }, Math.min(2000, opTimeoutMs), 'caret-end', targetFrameId).catch(() => {});
+        const focusOpts = { requireEditable: true, expectedFrameId: targetFrameId, expectedElId: prep.id || '' };
+        const initFocus = await resolveFocusedState(tab.id, await getCfg(), 'type', actionCtx, focusOpts);
+        if (!initFocus || !initFocus.ok) return initFocus;
+        let initRes = null;
+        try {
+          initRes = await sendTabMessageTimed(tab.id, { type: 'oub-get-value', id: prep.id }, Math.min(2000, opTimeoutMs), 'get-value', targetFrameId);
+        } catch (e) {
+          return { ok: false, code: 'READ_VALUE_FAILED', error: `could not read initial value before type: ${String((e && e.message) || e)}` };
+        }
+        if (!initRes || !initRes.ok || typeof initRes.value !== 'string') {
+          return { ok: false, code: 'READ_VALUE_FAILED', error: 'could not read initial value before type' };
+        }
+        const initialVal = initRes.value;
+        const ce = await sendTabMessageTimed(tab.id, { type: 'oub-caret-end', id: prep.id, requireFocused: true }, Math.min(2000, opTimeoutMs), 'caret-end', targetFrameId).catch((e) => ({ ok: false, code: 'FOCUS_MOVED', error: String((e && e.message) || e) }));
+        if (!ce || !ce.ok) return ce || { ok: false, code: 'FOCUS_MOVED', error: 'caret-end failed' };
         for (const ch of rawVal) {
           const curCfg = await getCfg();
-          const focusErr = await checkFocusedState(tab.id, curCfg, 'type', actionCtx, true, targetFrameId);
-          if (focusErr) return focusErr;
+          const focus = await resolveFocusedState(tab.id, curCfg, 'type', actionCtx, focusOpts);
+          if (!focus || !focus.ok) return focus;
           if (ch === '\n' || ch === ' ') {
-            const dk = await sendTabMessageTimed(tab.id, { type: 'oub-check-key-destructive', id: prep.id, key: ch, isActivation: true }, 1500, 'key-destructive', targetFrameId).catch(() => ({ ok: true }));
-            if (dk && dk.ok === false) return dk;
+            const dkErr = await checkDestructiveKeyFailClosed(tab.id, focus.frameId, focus.elId, ch, true, 1500);
+            if (dkErr) return dkErr;
           }
           const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx);
           if (!kr.ok) return kr;
@@ -3027,7 +3383,7 @@ async function executeHubAction(cfg, act, viaWs = false) {
                     const cookies = await getScopedCookies(freshTab.url, fu.hostname, fStore);
                     const cookieHeader = cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : '';
                     let authInfo = { authorization: '', extraHeaders: {}, hostTokens: {}, storage: { local: {}, session: {} } };
-                    try { authInfo = await chrome.tabs.sendMessage(freshTab.id, { type: 'oub-collect-auth' }) || authInfo; } catch { /* ignore */ }
+                    try { authInfo = await chrome.tabs.sendMessage(freshTab.id, { type: 'oub-collect-auth' }, { frameId: 0 }) || authInfo; } catch { /* ignore */ }
                     const mergedHostTokens = { ...(jarHostTokens[fJar] || {}), ...(authInfo.hostTokens || {}) };
                     const st = authInfo.storage || { local: {}, session: {} };
                     const hasStorage = Object.keys(st.local || {}).length > 0 || Object.keys(st.session || {}).length > 0;
@@ -3090,7 +3446,7 @@ async function executeHubAction(cfg, act, viaWs = false) {
                     const fStore = await storeIdForTab(freshTab);
                     const removed = await clearHostCookies(freshTab.url, fStore);
                     jarHostTokens[fJar] = {};
-                    try { await chrome.tabs.sendMessage(freshTab.id, { type: 'oub-clear-storage' }); } catch { /* ignore */ }
+                    try { await chrome.tabs.sendMessage(freshTab.id, { type: 'oub-clear-storage' }, { frameId: 0 }); } catch { /* ignore */ }
                     try { await postHub(freshCfg, '/api/ext/session/logout', { id: freshCfg.extId, account: accountForJar(freshCfg, fJar), host: fu.hostname, removed }); } catch { /* ignore */ }
                     await chrome.tabs.reload(freshTab.id);
                     setTimeout(() => { snapshotPreLogin(freshCfg, freshTab.url, fStore).catch(() => {}); }, 2500);
@@ -3151,7 +3507,7 @@ async function executeHubAction(cfg, act, viaWs = false) {
                           await clearHostCookies(targetOrigin + '/', fStore);
                           const applied = await applySavedCookies(targetOrigin + '/', loaded.cookies || [], fStore);
                           if (tab2.id && tab2.url.includes(loaded.host)) {
-                            try { await chrome.tabs.sendMessage(tab2.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } }); } catch { /* ignore */ }
+                            try { await chrome.tabs.sendMessage(tab2.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } }, { frameId: 0 }); } catch { /* ignore */ }
                           }
                           const patch = accountPatch(cfg2, fJar, acct);
                           await chrome.storage.local.set(patch);
@@ -3178,7 +3534,7 @@ async function executeHubAction(cfg, act, viaWs = false) {
                   email: p.email || '',
                   username: p.username || '',
                   password: p.password || '',
-                }) || { ok: false, error: 'No visible login/signup inputs found' };
+                }, { frameId: 0 }) || { ok: false, error: 'No visible login/signup inputs found' };
               } catch {
                 result = { ok: false, error: 'Could not reach content script on active tab' };
               }
@@ -3540,7 +3896,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) { sendResponse({ ok: false, error: 'that is not an http(s) tab' }); return; }
         const auth = authorizeAction(cfg, { source: 'panel', op: 'mail-tab', url: tab.url });
         if (!auth.allow) { sendResponse({ ok: false, code: auth.code, error: auth.reason }); return; }
-        const r = await chrome.tabs.sendMessage(tabId, { type: 'oub-mail' }).catch(() => null);
+        const r = await chrome.tabs.sendMessage(tabId, { type: 'oub-mail' }, { frameId: 0 }).catch(() => null);
         sendResponse(r || { ok: false, error: 'could not reach the content script on that tab (reload the tab and retry)' });
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
     })();
@@ -3659,7 +4015,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const cookieHeader = cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : '';
       let authInfo = { authorization: '', extraHeaders: {}, hostTokens: {}, storage: { local: {}, session: {} } };
       try {
-        authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }) || authInfo;
+        authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }, { frameId: 0 }) || authInfo;
       } catch { /* tab may not have content script */ }
       const mergedHostTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
       const st = authInfo.storage || { local: {}, session: {} };
@@ -3722,7 +4078,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       let stApplied = 0;
       if (tab && tab.id && tab.url && tab.url.includes(loaded.host)) {
         try {
-          const sr = await chrome.tabs.sendMessage(tab.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } });
+          const sr = await chrome.tabs.sendMessage(tab.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } }, { frameId: 0 });
           stApplied = (sr && sr.applied) || 0;
         } catch { /* ignore */ }
       }
@@ -3755,7 +4111,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       const removed = await clearHostCookies(tab.url, storeId);
       jarHostTokens[jarKey] = {};
-      try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-clear-storage' }); } catch { /* ignore */ }
+      try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-clear-storage' }, { frameId: 0 }); } catch { /* ignore */ }
       try {
         await postHub(cfg, '/api/ext/session/logout', { id: cfg.extId, account: accountForJar(cfg, jarKey), host: u.hostname, removed });
       } catch { /* ignore */ }
@@ -3814,7 +4170,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await clearHostCookies(targetOrigin + '/', storeId);
       const applied = await applySavedCookies(targetOrigin + '/', loaded.cookies || [], storeId);
       if (tab && tab.id && tab.url && tab.url.includes(loaded.host)) {
-        try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } }); } catch { /* ignore */ }
+        try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-apply-storage', storage: loaded.storage || { local: {}, session: {} } }, { frameId: 0 }); } catch { /* ignore */ }
       }
       const patch = jarKey === 'incognito' ? { accountIncognito: loaded.account || 'B' } : { account: loaded.account || 'A' };
       await chrome.storage.local.set(patch);
@@ -3835,7 +4191,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const h = new URL(tab.url).hostname;
       if (!isHostInScope(h, cfg)) { sendResponse({ ok: false, error: scopeGuardError(h, cfg) }); return; }
       try {
-        const r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-fill-email', email: msg.email || '' });
+        const r = await chrome.tabs.sendMessage(tab.id, { type: 'oub-fill-email', email: msg.email || '' }, { frameId: 0 });
         sendResponse(r || { ok: false, error: 'No email input found' });
       } catch {
         sendResponse({ ok: false, error: 'Open an http(s) signup/login page first' });
@@ -3893,7 +4249,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const cookieHeader = cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : '';
       let authInfo = { authorization: '', extraHeaders: {}, hostTokens: {} };
       try {
-        authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }) || authInfo;
+        authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }, { frameId: 0 }) || authInfo;
       } catch { /* ignore */ }
       const mergedTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
       const bestAuth = authInfo.authorization || mergedTokens[u.hostname] || Object.values(mergedTokens)[0] || '';
@@ -3933,7 +4289,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
       let authInfo = { authorization: '', hostTokens: {}, storage: { local: {}, session: {} } };
       try {
-        authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }) || authInfo;
+        authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }, { frameId: 0 }) || authInfo;
       } catch { /* ignore */ }
       const jwts = [];
       const seen = new Set();

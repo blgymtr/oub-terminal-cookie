@@ -14,6 +14,7 @@
     "test:e2e:faz2": "node test/e2e/faz2.mjs",
     "test:e2e:faz21": "node test/e2e/faz21.mjs",
     "test:e2e:faz3": "node test/e2e/faz3.mjs",
+    "test:e2e:faz31": "node test/e2e/faz31.mjs",
     "bench:faz2": "node test/e2e/bench-faz2.mjs"
   },
   "engines": {

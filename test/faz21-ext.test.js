@@ -240,8 +240,9 @@ test('FAZ2.1-0c: cross-origin iframe focus returns FRAME_OUT_OF_SCOPE before key
       if (msg.type === 'oub-get-value') return { ok: true, value: '' };
       if (msg.type === 'oub-focus-state') {
         charCount++;
-        if (charCount >= 2) return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: 'focus stole to cross-origin iframe' };
-        return { ok: true, frameUrl: 'https://app.acme.example/', editable: true };
+        // Call 1 = initFocus (before get-value), call 2 = before char 1, call 3 = before char 2 (focus stolen).
+        if (charCount >= 3) return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: 'focus stole to cross-origin iframe' };
+        return { ok: true, frameUrl: 'https://app.acme.example/', editable: true, id: 'o1' };
       }
       return { ok: true };
     },
@@ -297,7 +298,7 @@ test('FAZ2.1-0e: type rejects newline in single-line input (NEWLINE_NOT_ALLOWED)
     mcpPolicy: { mode: 'auto', allowContent: false, allowEval: false },
   }, {
     sendTabMessage: async (_tid, msg) => {
-      if (msg.type === 'oub-focus-state') return { ok: true, frameUrl: 'https://app.acme.example/', editable: true };
+      if (msg.type === 'oub-focus-state') return { ok: true, frameUrl: 'https://app.acme.example/', editable: true, id: 'o2' };
       if (msg.type === 'oub-get-value') return { ok: true, value: '' };
       if (msg.type === 'oub-prep-action') {
         if (msg.selector === '#single') return { ok: true, id: 'o1', x: 20, y: 20, tag: 'input', isContentEditable: false };

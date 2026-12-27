@@ -286,7 +286,8 @@ test('FAZ2-1b: fill uses CDP Input.insertText, verifies read-back (FILL_NOT_APPL
     mcpPolicy: { mode: 'auto', allowContent: false, allowEval: false },
   }, {
     sendTabMessage: async (_tid, msg) => {
-      if (msg.type === 'oub-prep-action') return { ok: true, x: 40, y: 20, width: 120, height: 30, tag: 'textarea', inputType: '', isContentEditable: false };
+      if (msg.type === 'oub-prep-action') return { ok: true, id: 'o1', x: 40, y: 20, width: 120, height: 30, tag: 'textarea', inputType: '', isContentEditable: false };
+      if (msg.type === 'oub-focus-state') return { ok: true, frameUrl: 'https://app.acme.example/', editable: true, tag: 'textarea', id: 'o1' };
       if (msg.type === 'oub-check-value') return { ok: readBack === msg.expected, actual: readBack };
       return { ok: true };
     },

@@ -428,22 +428,40 @@ test('FAZ3-3d: upgraded 0c checkFocusedState allows keyboard inside in-scope OOP
     { scopeHosts: ['app.acme.example', 'sub.acme.example'], mcpPolicy: { mode: 'auto', allowContent: false } },
     {
       frames,
+      onCdpSend: async (target, method, params) => {
+        if (method === 'Page.getFrameTree' && !target.sessionId) {
+          return {
+            frameTree: {
+              frame: { id: 'CDP_TOP', url: 'https://app.acme.example/', securityOrigin: 'https://app.acme.example' },
+              childFrames: [
+                { frame: { id: 'CDP_7', url: 'https://sub.acme.example/form', securityOrigin: 'https://sub.acme.example' } },
+                { frame: { id: 'CDP_9', url: 'https://evil.example/phish', securityOrigin: 'https://evil.example' } },
+              ],
+            },
+          };
+        }
+        if (method === 'Runtime.evaluate' && String(params.expression || '').includes('activeElement')) return { result: { objectId: 'obj-act' } };
+        if (method === 'Runtime.evaluate' && String(params.expression || '').includes('__OUB_FRAME_TOKEN__')) return { result: { value: 'tok-7' } };
+        if (method === 'DOM.describeNode') return { node: { frameId: activeFrameId === 7 ? 'CDP_7' : 'CDP_9' } };
+        return {};
+      },
       sendTabMessage: async (tabId, msg, sendOpts) => {
         const fid = sendOpts && typeof sendOpts.frameId === 'number' ? sendOpts.frameId : 0;
+        if (msg.type === 'oub-get-frame-token' && fid === 7) return { ok: true, token: 'tok-7' };
         if (msg.type === 'oub-focus-state' && fid === 0) {
-          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: 'cross-origin iframe', frameUrl: activeFrameId === 7 ? 'https://sub.acme.example/form' : 'https://evil.example/phish' };
-        }
-        if (msg.type === 'oub-child-frame-match' && fid === 0) {
-          return { ok: true, src: activeFrameId === 7 ? 'https://sub.acme.example/form' : 'https://evil.example/phish' };
+          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: 'cross-origin iframe' };
         }
         if (msg.type === 'oub-focus-state' && fid === 7) {
-          return { ok: true, frameUrl: 'https://sub.acme.example/form', editable: true, tag: 'input', isContentEditable: false };
+          return { ok: true, frameUrl: 'https://sub.acme.example/form', editable: true, tag: 'input', isContentEditable: false, id: 'o1' };
         }
         return { ok: true };
       },
     },
   );
   try {
+    h.debuggerOnEvent.fire({ tabId: 1 }, 'Runtime.executionContextCreated', {
+      context: { id: 701, origin: `chrome-extension://${EXT_RUNTIME_ID}`, auxData: { type: 'isolated', isDefault: false, frameId: 'CDP_7' } },
+    });
     const cfg = await h.ctx.getCfg();
     const okInScope = await h.ctx.checkFocusedState(1, cfg, 'press', null, true);
     assert.equal(okInScope, null, 'focus inside authorized in-scope OOPIF must be allowed');
@@ -743,15 +761,35 @@ test('FAZ3-6e: press and select with explicit selector probe in-scope child fram
     { scopeHosts: ['app.acme.example', 'sub.acme.example'], mcpPolicy: { mode: 'auto', allowContent: false } },
     {
       frames,
+      onCdpSend: async (target, method, params) => {
+        if (method === 'Page.getFrameTree' && !target.sessionId) {
+          return {
+            frameTree: {
+              frame: { id: 'CDP_TOP', url: 'https://app.acme.example/', securityOrigin: 'https://app.acme.example' },
+              childFrames: [
+                { frame: { id: 'CDP_5', url: 'https://sub.acme.example/form', securityOrigin: 'https://sub.acme.example' } },
+              ],
+            },
+          };
+        }
+        if (method === 'Runtime.evaluate' && String(params.expression || '').includes('activeElement')) return { result: { objectId: 'obj-5' } };
+        if (method === 'Runtime.evaluate' && String(params.expression || '').includes('__OUB_FRAME_TOKEN__')) return { result: { value: 'tok-5' } };
+        if (method === 'DOM.describeNode') return { node: { frameId: 'CDP_5' } };
+        return {};
+      },
       sendTabMessage: async (tabId, msg, sendOpts) => {
         const fid = sendOpts && typeof sendOpts.frameId === 'number' ? sendOpts.frameId : 0;
         if (fid === 9) throw new Error('must NEVER message out-of-scope frame 9');
+        if (msg.type === 'oub-get-frame-token' && fid === 5) return { ok: true, token: 'tok-5' };
         if (msg.type === 'oub-prep-action') {
           if (fid === 0) return { ok: false, code: 'ELEMENT_NOT_FOUND', error: 'not in top' };
           if (fid === 5) return { ok: true, op: msg.op, id: 'o3', x: 10, y: 10, width: 80, height: 24, tag: msg.op === 'select' ? 'select' : 'input', destructive: false };
         }
+        if (msg.type === 'oub-focus-state' && fid === 0) {
+          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: 'cross-origin iframe' };
+        }
         if (msg.type === 'oub-focus-state' && fid === 5) {
-          return { ok: true, frameUrl: 'https://sub.acme.example/form', editable: true, tag: 'input', isContentEditable: false };
+          return { ok: true, frameUrl: 'https://sub.acme.example/form', editable: true, tag: 'input', isContentEditable: false, id: 'o3' };
         }
         if (msg.type === 'oub-act' && msg.op === 'select') {
           if (fid === 0) return { ok: false, error: 'element not found' };
@@ -762,6 +800,9 @@ test('FAZ3-6e: press and select with explicit selector probe in-scope child fram
     },
   );
   try {
+    h.debuggerOnEvent.fire({ tabId: 1 }, 'Runtime.executionContextCreated', {
+      context: { id: 501, origin: `chrome-extension://${EXT_RUNTIME_ID}`, auxData: { type: 'isolated', isDefault: false, frameId: 'CDP_5' } },
+    });
     const cfg = await h.ctx.getCfg();
     const rPress = await h.ctx.runDriveOp(cfg, { op: 'press', selector: '#xo-in', key: 'q' }, 'hub');
     assert.equal(rPress.ok, true, 'press with explicit selector must find element inside in-scope child frame');
