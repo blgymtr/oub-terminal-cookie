@@ -157,7 +157,7 @@ async function runStandaloneSmoke(tmpRoot) {
     const stderr = client.stderr.trim();
     const printsToken = /token|x-qmux/i.test(stderr);
     return {
-      ok: Boolean(init && list && Array.isArray(list.tools) && list.tools.length === 21 && st.data && st.data.activeTarget === 'standalone'),
+      ok: Boolean(init && list && Array.isArray(list.tools) && list.tools.length === 24 && st.data && st.data.activeTarget === 'standalone'),
       toolCount: list && Array.isArray(list.tools) ? list.tools.length : 0,
       mode: st.data && st.data.mode,
       activeTarget: st.data && st.data.activeTarget,
@@ -267,8 +267,8 @@ async function main() {
       const listRes = await mcp.request('tools/list', {});
       return Array.isArray(listRes && listRes.tools) ? listRes.tools.length : 0;
     });
-    if (toolCount !== 21) {
-      throw new Error(`Startup failed at step "mcpInit": Expected 21 MCP tools from stdio server, got ${toolCount}`);
+    if (toolCount !== 24) {
+      throw new Error(`Startup failed at step "mcpInit": Expected 24 MCP tools from stdio server, got ${toolCount}`);
     }
 
     const args = [

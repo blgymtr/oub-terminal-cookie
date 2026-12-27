@@ -10,5 +10,6 @@ auto-config.json
 
 # dependencies & OS files
 node_modules/
+oob-files/
 .DS_Store
 Thumbs.db

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 4 Bug Bounty Target App</title>
+  <style>
+    body { margin: 12px; font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; }
+    iframe { width: 320px; height: 50px; border: 2px solid #334155; display: inline-block; margin-right: 8px; }
+  </style>
+</head>
+<body>
+  <h1>FAZ 4 Mock Bug Bounty Target</h1>
+  <div id="status">loading</div>
+  <div>
+    <iframe id="f4-api-frame" src="http://api.acme.example:__PORT__/faz4-api-frame.html" title="In-Scope API Frame"></iframe>
+    <iframe id="f4-sso-frame" src="http://sso.other.example:__PORT__/faz4-sso-frame.html" title="Out-Of-Scope SSO Frame"></iframe>
+  </div>
+  <script>
+    window.__f4 = { ready: false, notesStatus: 0, vaultStatus: 0 };
+    window.__runFetches = async () => {
+      try {
+        await fetch('/api/faz4/secret-echo?token=url_secret_123', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.sig',
+            'X-Api-Key': 'raw_api_key_777',
+          },
+          body: JSON.stringify({ password: 'body_pw_999', note: 'hello', email: 'alice@acme.example' }),
+        });
+        const rN = await fetch('/api/faz4/notes/1');
+        window.__f4.notesStatus = rN.status;
+        const rV = await fetch('/api/faz4/vault/1');
+        window.__f4.vaultStatus = rV.status;
+        await fetch('/api/faz4/public-status');
+        await fetch('/api/faz4/rate-probe');
+      } catch {}
+      window.__f4.ready = true;
+      document.getElementById('status').textContent = 'ready';
+    };
+  </script>
+</body>
+</html>

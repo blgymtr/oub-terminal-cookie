@@ -17,7 +17,7 @@ const { createMcpEngine, startStandaloneBridge, TOOL_DEFS, capJsonPayload } = mc
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 test('FAZ3-1: schemas add cursor/diff/frameId/includeNetwork/includeConsole cleanly and keep all 21 tools', () => {
-  assert.equal(TOOL_DEFS.length, 21, 'all 21 tool names must be preserved');
+  assert.ok(TOOL_DEFS.length >= 21, 'all 21 baseline tool names must be preserved');
   const obs = TOOL_DEFS.find((t) => t.name === 'browser_observe');
   assert.equal(obs.inputSchema.properties.cursor && obs.inputSchema.properties.cursor.type, 'string');
   assert.equal(obs.inputSchema.properties.diff && obs.inputSchema.properties.diff.type, 'boolean');

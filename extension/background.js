@@ -350,6 +350,7 @@ async function loadAutoConfig() {
 
 async function getCfg() {
   const data = await chrome.storage.local.get(DEFAULT_CFG);
+  __cachedScopeHosts = Array.isArray(data.scopeHosts) ? data.scopeHosts.slice() : [];
   if (!data.extId) {
     data.extId = 'ext-' + Math.random().toString(36).slice(2, 10);
     await chrome.storage.local.set({ extId: data.extId });
@@ -1110,6 +1111,130 @@ const __observeBaselines = new Map(); // `${tabId}|${frameKey}` -> Map(id -> { i
 const __openDialogs = new Map();     // tabId -> { tabId, sessionId?, type, message, defaultPrompt, url, openedAt }
 const __dialogWaiters = new Map();   // tabId -> Set(fn)
 const __dragWaiters = new Map();     // tabId -> Set(fn)
+const __cdpNetRing = [];             // max 200 CDP network entries (explicit scope only, ignores freeBrowse!)
+const __cdpNetInFlight = new Map();  // `${tabId}|${sessionId}|${requestId}` -> draft entry
+const MAX_CDP_NET_RING = 200;
+const MAX_CDP_BODY_BYTES = 64 * 1024;
+let __cdpNetSeq = 0;
+let __cachedScopeHosts = [];
+const SENSITIVE_HEADER_SET = new Set([
+  'cookie', 'set-cookie', 'authorization', 'proxy-authorization',
+  'x-api-key', 'x-auth-token', 'x-csrf-token', 'x-xsrf-token',
+]);
+const SENSITIVE_PARAM_RE = /^(?:token|access_token|api_key|apikey|key|secret|password|passwd|pwd|auth|session|sid|jwt|code|otp)$/i;
+const SENSITIVE_BODY_KEY_RE = /(?:token|access_token|api_key|apikey|secret|password|passwd|pwd|authorization|session|sid|jwt|otp|csrf|cookie)/i;
+function isExplicitInScopeHost(rawHost, scopeList) {
+  if (typeof OubG.isExplicitHostInScope === 'function') {
+    return OubG.isExplicitHostInScope(rawHost, scopeList);
+  }
+  const h = OubG.normalizeHost(rawHost);
+  if (!h || isProtectedHost(h)) return false;
+  return Array.isArray(scopeList) && scopeList.length > 0 && OubG.isHostInScope(h, scopeList);
+}
+function truncateCapText(str, maxBytes = MAX_CDP_BODY_BYTES) {
+  const s = typeof str === 'string' ? str : '';
+  const origBytes = s.length;
+  if (origBytes <= maxBytes) return { text: s, bodyTruncated: false, originalBytes: origBytes };
+  return { text: s.slice(0, maxBytes), bodyTruncated: true, originalBytes: origBytes };
+}
+function redactUrlSecrets(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    let changed = false;
+    for (const k of [...u.searchParams.keys()]) {
+      if (SENSITIVE_PARAM_RE.test(k)) {
+        u.searchParams.set(k, '[REDACTED]');
+        changed = true;
+      }
+    }
+    return changed ? u.href : OubG.redactSecrets(u.href);
+  } catch {
+    return OubG.redactSecrets(String(rawUrl || ''));
+  }
+}
+function redactHeadersObj(hdrs) {
+  const out = {};
+  if (!hdrs || typeof hdrs !== 'object') return out;
+  for (const [k, v] of Object.entries(hdrs)) {
+    if (SENSITIVE_HEADER_SET.has(String(k).toLowerCase())) out[k] = '[REDACTED]';
+    else out[k] = OubG.redactSecrets(String(v == null ? '' : v)).slice(0, 500);
+  }
+  return out;
+}
+function redactJsonDeep(val, depth = 0) {
+  if (depth > 6 || val === null || val === undefined) return val;
+  if (typeof val === 'string') return OubG.redactSecrets(val);
+  if (Array.isArray(val)) return val.map((x) => redactJsonDeep(x, depth + 1));
+  if (typeof val === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (SENSITIVE_BODY_KEY_RE.test(k)) out[k] = '[REDACTED]';
+      else out[k] = redactJsonDeep(v, depth + 1);
+    }
+    return out;
+  }
+  return val;
+}
+function redactBodyText(raw) {
+  const s = typeof raw === 'string' ? raw : '';
+  if (!s) return '';
+  const trimmed = s.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.stringify(redactJsonDeep(JSON.parse(trimmed)));
+    } catch { /* fall through to regex redaction */ }
+  }
+  return OubG.redactSecrets(s).replace(/((?:token|access_token|api_key|apikey|secret|password|passwd|pwd|auth|session|sid|jwt|code|otp)=)([^&\s]+)/gi, '$1[REDACTED]');
+}
+function redactNetworkEntry(entry, includeBody = false) {
+  if (!entry || typeof entry !== 'object') return entry;
+  let safePath = String(entry.path || '');
+  const qIdx = safePath.indexOf('?');
+  if (qIdx >= 0) {
+    try {
+      const u = new URL(entry.url || (`https://${entry.host}${safePath}`));
+      for (const k of [...u.searchParams.keys()]) {
+        if (SENSITIVE_PARAM_RE.test(k)) u.searchParams.set(k, '[REDACTED]');
+      }
+      safePath = u.pathname + u.search;
+    } catch { safePath = OubG.redactSecrets(safePath); }
+  }
+  const out = {
+    id: entry.id,
+    ts: entry.ts,
+    tabId: entry.tabId,
+    frameId: entry.frameId || '',
+    sessionId: entry.sessionId || '',
+    method: entry.method,
+    url: redactUrlSecrets(entry.url),
+    host: entry.host,
+    path: safePath,
+    status: entry.status,
+    resourceType: entry.resourceType || '',
+    durationMs: entry.durationMs || 0,
+    initiator: entry.initiator || null,
+    reqHeaders: redactHeadersObj(entry.reqHeaders),
+    respHeaders: redactHeadersObj(entry.respHeaders),
+    bodyTruncated: Boolean(entry.bodyTruncated),
+    originalBytes: Number(entry.originalBytes) || 0,
+  };
+  if (includeBody) {
+    out.reqBody = redactBodyText(entry.reqBody || '');
+    out.respBody = redactBodyText(entry.respBody || '');
+  }
+  return out;
+}
+function clearCdpNetForTab(tabId, sessionId = null) {
+  for (const [k, rec] of [...__cdpNetInFlight.entries()]) {
+    if (rec.tabId === tabId && (sessionId === null || rec.sessionId === sessionId)) {
+      __cdpNetInFlight.delete(k);
+    }
+  }
+}
+function pushCdpNetEntry(entry) {
+  __cdpNetRing.push(entry);
+  while (__cdpNetRing.length > MAX_CDP_NET_RING) __cdpNetRing.shift();
+}
 const DEFAULT_OP_TIMEOUT_MS = 6000;
 const CDP_INPUT_OPS = new Set(['click', 'rightclick', 'hover', 'press', 'type', 'fill', 'clear', 'check', 'uncheck', 'drag']);
 function openDialogsList() {
@@ -1134,6 +1259,7 @@ function cleanupTabOopifs(tabId) {
   __frameNavState.delete(tabId);
   __extContexts.delete(tabId);
   __cdpToChromeFrame.delete(tabId);
+  clearCdpNetForTab(tabId, null);
   for (const k of [...__observeBaselines.keys()]) {
     if (k.startsWith(`${tabId}|`)) __observeBaselines.delete(k);
   }
@@ -1171,6 +1297,7 @@ function cleanupOopifSession(tabId, sessionId) {
     __openDialogs.delete(tabId);
     pushDialogsState();
   }
+  clearCdpNetForTab(tabId, sessionId);
   for (const k of [...__observeBaselines.keys()]) {
     if (k.startsWith(`${tabId}|`)) __observeBaselines.delete(k);
   }
@@ -1309,6 +1436,9 @@ async function cdpAttachChildSession(tabId, sessionId, timeoutMs = 2500) {
     } catch { /* ignore on minimal test mocks */ }
     try {
       await withTimeout(chrome.debugger.sendCommand({ tabId, sessionId }, 'Runtime.enable', {}), Math.min(2500, timeoutMs), 'CDP child Runtime.enable');
+    } catch { /* ignore on minimal test mocks */ }
+    try {
+      await withTimeout(chrome.debugger.sendCommand({ tabId, sessionId }, 'Network.enable', { maxTotalBufferSize: 10485760, maxResourceBufferSize: 524288 }), Math.min(2500, timeoutMs), 'CDP child Network.enable');
     } catch { /* ignore on minimal test mocks */ }
     try {
       await withTimeout(chrome.debugger.sendCommand({ tabId, sessionId }, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }), Math.min(2500, timeoutMs), 'CDP child Target.setAutoAttach');
@@ -1699,10 +1829,17 @@ async function cdpAttach(tabId, timeoutMs = DEFAULT_OP_TIMEOUT_MS) {
   }
   if (freshlyAttached) {
     try {
+      const cNow = await getCfg();
+      __cachedScopeHosts = Array.isArray(cNow && cNow.scopeHosts) ? cNow.scopeHosts.slice() : [];
+    } catch { /* ignore */ }
+    try {
       await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Page.enable', {}), Math.min(3000, timeoutMs), 'CDP Page.enable');
     } catch { /* non-fatal on minimal test mocks */ }
     try {
       await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Runtime.enable', {}), Math.min(3000, timeoutMs), 'CDP Runtime.enable');
+    } catch { /* non-fatal on minimal test mocks */ }
+    try {
+      await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Network.enable', { maxTotalBufferSize: 10485760, maxResourceBufferSize: 524288 }), Math.min(3000, timeoutMs), 'CDP Network.enable');
     } catch { /* non-fatal on minimal test mocks */ }
     try {
       await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }), Math.min(3000, timeoutMs), 'CDP Target.setAutoAttach');
@@ -1817,6 +1954,96 @@ if (chrome.debugger && chrome.debugger.onEvent) {
       }
       return;
     }
+    if (method === 'Network.requestWillBeSent' && params && params.requestId && params.request) {
+      const reqUrl = String(params.request.url || '');
+      if (!/^https?:\/\//i.test(reqUrl)) return;
+      let u;
+      try { u = new URL(reqUrl); } catch { return; }
+      const host = OubG.normalizeHost(u.hostname);
+      // STRICT EXPLICIT SCOPE ONLY (ignores freeBrowse!): drop out-of-scope or protected hosts immediately!
+      if (!isExplicitInScopeHost(host, __cachedScopeHosts)) return;
+      const reqBodyCap = truncateCapText(params.request.postData || '', MAX_CDP_BODY_BYTES);
+      const initRaw = params.initiator || {};
+      const initiator = {
+        type: String(initRaw.type || ''),
+        ...(initRaw.url ? { url: String(initRaw.url).slice(0, 300) } : {}),
+        ...(typeof initRaw.lineNumber === 'number' ? { lineNumber: initRaw.lineNumber } : {}),
+        ...(initRaw.stack && Array.isArray(initRaw.stack.callFrames)
+          ? { stack: initRaw.stack.callFrames.slice(0, 5).map((cf) => ({ fn: String(cf.functionName || ''), url: String(cf.url || '').slice(0, 200), line: cf.lineNumber | 0 })) }
+          : {}),
+      };
+      const id = 'req-' + (++__cdpNetSeq);
+      const key = `${tabId}|${sessionId}|${params.requestId}`;
+      const entry = {
+        id,
+        cdpRequestId: String(params.requestId),
+        tabId,
+        frameId: String(params.frameId || ''),
+        sessionId: sessionId || '',
+        ts: Date.now(),
+        startTs: typeof params.timestamp === 'number' ? params.timestamp : 0,
+        method: String(params.request.method || 'GET').toUpperCase(),
+        url: u.href,
+        host,
+        path: u.pathname + u.search,
+        query: u.search,
+        status: 0,
+        resourceType: String(params.type || ''),
+        durationMs: 0,
+        initiator,
+        reqHeaders: params.request.headers && typeof params.request.headers === 'object' ? { ...params.request.headers } : {},
+        respHeaders: {},
+        reqBody: reqBodyCap.text,
+        respBody: '',
+        bodyTruncated: reqBodyCap.bodyTruncated,
+        originalBytes: reqBodyCap.originalBytes,
+      };
+      __cdpNetInFlight.set(key, entry);
+      pushCdpNetEntry(entry);
+      return;
+    }
+    if (method === 'Network.responseReceived' && params && params.requestId && params.response) {
+      const key = `${tabId}|${sessionId}|${params.requestId}`;
+      const entry = __cdpNetInFlight.get(key);
+      if (!entry) return;
+      entry.status = Number(params.response.status) || 0;
+      if (params.type && !entry.resourceType) entry.resourceType = String(params.type);
+      entry.respHeaders = params.response.headers && typeof params.response.headers === 'object' ? { ...params.response.headers } : {};
+      if (typeof params.timestamp === 'number' && entry.startTs > 0) {
+        entry.durationMs = Math.max(0, Math.round((params.timestamp - entry.startTs) * 1000));
+      }
+      return;
+    }
+    if (method === 'Network.loadingFinished' && params && params.requestId) {
+      const key = `${tabId}|${sessionId}|${params.requestId}`;
+      const entry = __cdpNetInFlight.get(key);
+      __cdpNetInFlight.delete(key);
+      if (!entry) return;
+      if (typeof params.timestamp === 'number' && entry.startTs > 0 && !entry.durationMs) {
+        entry.durationMs = Math.max(0, Math.round((params.timestamp - entry.startTs) * 1000));
+      }
+      const cdpReqId = entry.cdpRequestId;
+      withTimeout(
+        chrome.debugger.sendCommand(cdpTarget(tabId, sessionId || null), 'Network.getResponseBody', { requestId: cdpReqId }),
+        2000,
+        'CDP Network.getResponseBody',
+      ).then((res) => {
+        if (!res || typeof res.body !== 'string') return;
+        const bodyStr = res.base64Encoded ? `[base64 ${res.body.length} chars]` : res.body;
+        const cap = truncateCapText(bodyStr, MAX_CDP_BODY_BYTES);
+        entry.respBody = cap.text;
+        if (cap.bodyTruncated) entry.bodyTruncated = true;
+        if (cap.originalBytes > entry.originalBytes) entry.originalBytes = cap.originalBytes;
+      }).catch(() => {});
+      return;
+    }
+    if (method === 'Network.loadingFailed' && params && params.requestId) {
+      const key = `${tabId}|${sessionId}|${params.requestId}`;
+      const entry = __cdpNetInFlight.get(key);
+      __cdpNetInFlight.delete(key);
+      if (entry) entry.failed = String(params.errorText || 'failed');
+      return;
+    }
     if (method === 'Page.javascriptDialogOpening') {
       const dlg = {
         tabId,
@@ -1868,11 +2095,19 @@ if (chrome.tabs && chrome.tabs.onRemoved) {
 }
 if (chrome.tabs && chrome.tabs.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (!changeInfo || (!changeInfo.url && changeInfo.status !== 'complete')) return;
+    if (!changeInfo || (!changeInfo.url && changeInfo.status !== 'complete' && changeInfo.status !== 'loading')) return;
     const rawUrl = changeInfo.url || (tab && tab.url) || '';
     if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return;
     let nextHost = '';
     try { nextHost = OubG.normalizeHost(new URL(rawUrl).hostname); } catch { return; }
+    if (changeInfo.status === 'loading' || changeInfo.url) {
+      getCfg().then((cfg) => {
+        if (cfg && cfg.token && !cfg.paused && isExplicitInScopeHost(nextHost, cfg.scopeHosts) && !__cdpAttachedTabs.has(tabId)) {
+          cdpAttach(tabId, 2000).catch(() => {});
+        }
+      }).catch(() => {});
+    }
+    if (!changeInfo.url && changeInfo.status !== 'complete') return;
     const prevHost = __tabLastHost.get(tabId) || '';
     __tabLastHost.set(tabId, nextHost);
     if (!prevHost || prevHost === nextHost) return;
@@ -2294,7 +2529,19 @@ async function screenshotDataUrl(tab, opts = {}) {
   }
   try {
     const capOpts = fmt === 'jpeg' ? { format: 'jpeg', quality } : { format: 'png' };
-    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, capOpts);
+    let dataUrl = '';
+    try {
+      dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, capOpts);
+    } catch (capErr) {
+      // MV3 headless fallback via existing debugger permission (no new manifest permissions needed).
+      const shotParams = fmt === 'jpeg' ? { format: 'jpeg', quality } : { format: 'png' };
+      const cdpShot = await cdpSend(tab.id, 'Page.captureScreenshot', shotParams, DEFAULT_OP_TIMEOUT_MS);
+      if (cdpShot && typeof cdpShot.data === 'string' && cdpShot.data.length > 0) {
+        dataUrl = `data:image/${fmt};base64,${cdpShot.data}`;
+      } else {
+        throw capErr;
+      }
+    }
     return {
       ok: true,
       op: 'screenshot',
@@ -2465,6 +2712,91 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
     const initialLiveErr = checkActionLive(actionCtx, cfg);
     if (initialLiveErr) return initialLiveErr;
 
+  // Internal trusted-bridge ops for FAZ 4 (replay, authz_diff, evidence_pack).
+  // ALL strictly enforce explicit scopeHosts (ignoring freeBrowse!), PROTECTED_HOSTS, and paused.
+  if (op === 'network-get') {
+    if (cfg.paused === true) return { ok: false, code: 'PAUSED', error: 'Paused (STOP is active)' };
+    const rid = String(q.requestId || '').trim();
+    if (!rid) return { ok: false, code: 'NOT_FOUND', error: 'network-get requires requestId' };
+    const found = __cdpNetRing.find((e) => e && e.id === rid) || __netRing.find((e) => e && e.id === rid);
+    if (!found) return { ok: false, code: 'NOT_FOUND', error: `request ${rid} not found` };
+    if (!isExplicitInScopeHost(found.host, cfg.scopeHosts)) {
+      return { ok: false, code: 'SCOPE_DENIED', error: `request host ${found.host} is not explicitly in scope` };
+    }
+    return { ok: true, entry: { ...found } };
+  }
+  if (op === 'confirm-request') {
+    if (cfg.paused === true) return { ok: false, code: 'PAUSED', error: 'Paused (STOP is active)' };
+    const sumObj = q.summary && typeof q.summary === 'object' ? q.summary : {};
+    const targetUrl = String(sumObj.url || q.url || '').trim();
+    const nav = OubG.validateNavUrl(targetUrl);
+    if (!nav.ok) return { ok: false, code: 'SCOPE_DENIED', error: 'confirm-request requires a valid http(s) url' };
+    if (!isExplicitInScopeHost(nav.host, cfg.scopeHosts)) {
+      return { ok: false, code: 'SCOPE_DENIED', error: `${nav.host} is not explicitly in scope` };
+    }
+    const safeUrl = redactUrlSecrets(nav.url);
+    const safeHeaders = redactHeadersObj(sumObj.headers || q.headers || {});
+    const safeBody = redactBodyText(typeof (sumObj.body ?? q.body) === 'string' ? (sumObj.body ?? q.body) : JSON.stringify(sumObj.body ?? q.body ?? '')).slice(0, 200);
+    const method = String(sumObj.method || q.method || 'GET').toUpperCase();
+    const slot = sumObj.sessionSlot ? ` [${String(sumObj.sessionSlot)}]` : '';
+    const dTag = sumObj.destructiveGet ? ' [destructive GET]' : '';
+    const confirmHash = String(q.confirmHash || '');
+    const hdrSnippet = Object.keys(safeHeaders).length ? ` hdrs=${JSON.stringify(safeHeaders).slice(0, 80)}` : '';
+    const bodySnippet = safeBody ? ` body=${safeBody.slice(0, 60)}` : '';
+    const summaryText = `${method}${slot}${dTag} ${safeUrl}${hdrSnippet}${bodySnippet}`.slice(0, 180);
+    const cfm = await requestSidePanelConfirmEx('confirm-request', summaryText, nav.host, actionCtx);
+    if (!cfm.allowed) return { ok: false, code: cfm.code, error: cfm.error };
+    const freshCfg = await getCfg();
+    const liveErr = checkActionLive(actionCtx, freshCfg);
+    if (liveErr) return liveErr;
+    if (freshCfg.paused === true) return { ok: false, code: 'PAUSED', error: 'Paused (STOP is active)' };
+    if (!isExplicitInScopeHost(nav.host, freshCfg.scopeHosts)) {
+      return { ok: false, code: 'SCOPE_DENIED', error: `${nav.host} left explicit scope during confirmation` };
+    }
+    return {
+      ok: true,
+      approved: true,
+      confirmHash,
+      policyRevision: Number.isInteger(freshCfg.policyRevision) ? freshCfg.policyRevision : 0,
+      scopeHosts: Array.isArray(freshCfg.scopeHosts) ? freshCfg.scopeHosts.slice() : [],
+    };
+  }
+  if (op === 'session-creds-for-host') {
+    if (cfg.paused === true) return { ok: false, code: 'PAUSED', error: 'Paused (STOP is active)' };
+    const host = OubG.normalizeHost(q.host || q.url || '');
+    if (!isExplicitInScopeHost(host, cfg.scopeHosts)) {
+      return { ok: false, code: 'SCOPE_DENIED', error: `${host || 'host'} is not explicitly in scope` };
+    }
+    const probeUrl = `https://${host}/`;
+    let normalStoreId = '0';
+    let incogStoreId = '';
+    try {
+      const stores = await chrome.cookies.getAllCookieStores();
+      for (const s of stores || []) {
+        if (!s || !s.id) continue;
+        if (s.id === '0') normalStoreId = s.id;
+        else if (!incogStoreId) incogStoreId = s.id;
+      }
+    } catch { /* fallback */ }
+    const toCookieHeader = (list) => {
+      const filtered = (Array.isArray(list) ? list : []).filter((c) => c && c.name && cookieMatchesHost(c, host));
+      return filtered.map((c) => `${c.name}=${c.value == null ? '' : c.value}`).join('; ');
+    };
+    const cookiesA = await getScopedCookies(probeUrl, host, normalStoreId).catch(() => []);
+    const cookiesB = incogStoreId ? await getScopedCookies(probeUrl, host, incogStoreId).catch(() => []) : [];
+    const vaultA = cfg.vault && cfg.vault.A && typeof cfg.vault.A === 'object' ? cfg.vault.A : {};
+    const vaultB = cfg.vault && cfg.vault.B && typeof cfg.vault.B === 'object' ? cfg.vault.B : {};
+    const cookieHeaderA = toCookieHeader(cookiesA) || toCookieHeader(vaultA.cookies);
+    const cookieHeaderB = toCookieHeader(cookiesB) || toCookieHeader(vaultB.cookies);
+    const authA = typeof vaultA.authorization === 'string' ? vaultA.authorization : '';
+    const authB = typeof vaultB.authorization === 'string' ? vaultB.authorization : '';
+    return {
+      ok: true,
+      host,
+      A: { cookieHeader: cookieHeaderA, authorization: authA },
+      B: { cookieHeader: cookieHeaderB, authorization: authB },
+    };
+  }
   // Tab management ops (can operate across tabs without requiring an active http tab first)
   if (op === 'tabs-list') {
     const auth = authorizeAction(cfg, { source, op });
@@ -2627,6 +2959,9 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
 
   try {
     if (op === 'observe') {
+      if (isExplicitInScopeHost(u.hostname, cfg.scopeHosts)) {
+        await cdpAttach(tab.id, Math.min(2000, opTimeoutMs)).catch(() => {});
+      }
       const { frames, framesById } = await collectFrameTree(tab.id, cfg, op, Math.min(2500, opTimeoutMs));
       const reqFrameId = (q.frameId !== undefined && q.frameId !== null && q.frameId !== '') ? Number(q.frameId) : null;
       if (reqFrameId !== null) {
@@ -2758,7 +3093,59 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       });
       return await Promise.race([waitReq, abortP]);
     }
-    if (op === 'network') return queryNetRing({ ...q, allowContent: effectiveAllowContent }, tab.id, cfg.mcpPolicy);
+    if (op === 'network') {
+      if (isExplicitInScopeHost(u.hostname, cfg.scopeHosts)) {
+        await cdpAttach(tab.id, Math.min(2000, opTimeoutMs)).catch(() => {});
+      }
+      const scopeHosts = Array.isArray(cfg.scopeHosts) ? cfg.scopeHosts : [];
+      const includeBody = Boolean(q.includeBody === true);
+      if (q.requestId) {
+        const rid = String(q.requestId).trim();
+        const found = __cdpNetRing.find((e) => e && e.id === rid) || __netRing.find((e) => e && e.id === rid);
+        if (!found) return tagUntrusted({ ok: false, code: 'NOT_FOUND', error: `request ${rid} not found` });
+        if (!isExplicitInScopeHost(found.host, scopeHosts)) {
+          return tagUntrusted({ ok: false, code: 'SCOPE_DENIED', error: `request host ${found.host} is not explicitly in scope` });
+        }
+        const safe = redactNetworkEntry(found, includeBody);
+        return tagUntrusted({ ok: true, request: safe, entry: safe });
+      }
+      const hostF = typeof q.host === 'string' ? q.host.trim().toLowerCase() : '';
+      const methodF = typeof q.method === 'string' ? q.method.trim().toUpperCase() : '';
+      const pathF = typeof q.pathContains === 'string' ? q.pathContains.trim().toLowerCase() : '';
+      const rtF = typeof q.resourceType === 'string' ? q.resourceType.trim().toLowerCase() : '';
+      const statusF = Number.isInteger(Number(q.status)) && Number(q.status) > 0 ? Number(q.status) : null;
+      const limit = Math.max(1, Math.min(80, Number(q.limit) || 30));
+      const rawCursor = typeof q.cursor === 'string' ? q.cursor.trim() : '';
+      const offset = rawCursor ? Math.max(0, Number(rawCursor.replace(/^c-/, '')) || 0) : Math.max(0, Number(q.offset) || 0);
+      const sourceList = __cdpNetRing.length ? __cdpNetRing : __netRing.filter((e) => e && e.id && e.url);
+      const filtered = [];
+      for (let i = sourceList.length - 1; i >= 0; i--) {
+        const e = sourceList[i];
+        if (!e || !isExplicitInScopeHost(e.host, scopeHosts)) continue;
+        if (tab.id && e.tabId && e.tabId !== tab.id && !q.allTabs) continue;
+        if (hostF && e.host !== hostF && !e.host.endsWith('.' + hostF)) continue;
+        if (methodF && String(e.method || '').toUpperCase() !== methodF) continue;
+        if (pathF && !String(e.path || '').toLowerCase().includes(pathF)) continue;
+        if (rtF && String(e.resourceType || '').toLowerCase() !== rtF) continue;
+        if (statusF !== null && e.status !== statusF) continue;
+        filtered.push(redactNetworkEntry(e, includeBody));
+      }
+      const page = filtered.slice(offset, offset + limit);
+      const hasMore = offset + page.length < filtered.length;
+      const nextOffset = hasMore ? offset + page.length : null;
+      return tagUntrusted({
+        ok: true,
+        total: filtered.length,
+        offset,
+        limit,
+        cursor: `c-${offset}`,
+        nextOffset,
+        nextCursor: nextOffset !== null ? `c-${nextOffset}` : null,
+        hasMore,
+        allowContent: effectiveAllowContent,
+        entries: page,
+      });
+    }
     if (op === 'lineage') {
       const nr = queryNetRing({ ...q, limit: q.limit || 25, allowContent: effectiveAllowContent }, tab.id, cfg.mcpPolicy);
       return {
@@ -4086,6 +4473,93 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       scheduleAutoRefresh(jarKey, storeId, acct, slot.host, slot.origin);
     })();
     return false;
+  }
+  if (msg.type === 'oub-vault-save') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        const tab = await getActiveTab();
+        if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+          sendResponse({ ok: false, error: 'Open a target http(s) tab first' });
+          return;
+        }
+        const acct = (typeof msg.account === 'string' && /^[A-Z0-9_-]{1,24}$/i.test(msg.account.trim()))
+          ? msg.account.trim().toUpperCase() : 'A';
+        const u = new URL(tab.url);
+        const auth = authorizeAction(cfg, { source: 'panel', op: 'session-save', url: tab.url });
+        if (!auth.allow) { sendResponse({ ok: false, code: auth.code, error: auth.reason }); return; }
+        if (!isExplicitInScopeHost(u.hostname, cfg.scopeHosts)) {
+          sendResponse({ ok: false, code: 'SCOPE_DENIED', error: `${u.hostname} is not explicitly in scope` });
+          return;
+        }
+        const jarKey = jarKeyForTab(tab);
+        const storeId = await storeIdForTab(tab);
+        const cookies = await getScopedCookies(tab.url, u.hostname, storeId);
+        let authInfo = { authorization: '', extraHeaders: {}, hostTokens: {}, storage: { local: {}, session: {} } };
+        try {
+          authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }, { frameId: 0 }) || authInfo;
+        } catch { /* ignore */ }
+        const mergedHostTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
+        const bestAuth = authInfo.authorization || mergedHostTokens[u.hostname] || Object.values(mergedHostTokens)[0] || '';
+        const normCookies = cookies.map((c) => ({
+          name: c.name, value: c.value, domain: c.domain, path: c.path,
+          secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: c.expirationDate,
+        }));
+        const nextVault = { ...(cfg.vault && typeof cfg.vault === 'object' ? cfg.vault : { A: null, B: null }) };
+        nextVault[acct] = {
+          host: u.hostname,
+          origin: u.origin,
+          capturedAt: Date.now(),
+          cookies: normCookies,
+          cookie: normCookies.map((c) => `${c.name}=${c.value}`).join('; '),
+          authorization: bestAuth,
+          extraHeaders: authInfo.extraHeaders || {},
+          storage: authInfo.storage || { local: {}, session: {} },
+        };
+        await chrome.storage.local.set({ vault: nextVault });
+        sendResponse({ ok: true, account: acct, host: u.hostname, cookieCount: normCookies.length });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-vault-switch') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        const acct = (typeof msg.account === 'string' && /^[A-Z0-9_-]{1,24}$/i.test(msg.account.trim()))
+          ? msg.account.trim().toUpperCase() : 'A';
+        const slot = cfg.vault && cfg.vault[acct];
+        if (!slot || typeof slot !== 'object' || !slot.host) {
+          sendResponse({ ok: false, error: `Account ${acct} not saved in local vault yet` });
+          return;
+        }
+        const tab = await getActiveTab();
+        if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+          sendResponse({ ok: false, error: 'Open an in-scope tab first' });
+          return;
+        }
+        const targetOrigin = slot.origin || `https://${slot.host}`;
+        const auth = authorizeAction(cfg, { source: 'panel', op: 'session-switch', url: tab.url, targetOrigin });
+        if (!auth.allow) { sendResponse({ ok: false, code: auth.code, error: auth.reason }); return; }
+        if (!isExplicitInScopeHost(slot.host, cfg.scopeHosts)) {
+          sendResponse({ ok: false, code: 'SCOPE_DENIED', error: `${slot.host} is not explicitly in scope` });
+          return;
+        }
+        const storeId = await storeIdForTab(tab);
+        await clearHostCookies(tab.url, storeId);
+        await clearHostCookies(targetOrigin + '/', storeId);
+        const applied = await applySavedCookies(targetOrigin + '/', slot.cookies || [], storeId);
+        if (tab.id && tab.url.includes(slot.host)) {
+          try { await chrome.tabs.sendMessage(tab.id, { type: 'oub-apply-storage', storage: slot.storage || { local: {}, session: {} } }, { frameId: 0 }); } catch { /* ignore */ }
+        }
+        if (tab.id) {
+          if (tab.url.includes(slot.host)) await chrome.tabs.reload(tab.id);
+          else await chrome.tabs.update(tab.id, { url: targetOrigin + '/' });
+        }
+        sendResponse({ ok: true, account: acct, host: slot.host, applied });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
   }
   if (msg.type === 'oub-sync-session') {
     (async () => {

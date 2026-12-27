@@ -22,6 +22,21 @@ import { acceptUpgrade, rejectUpgrade } from './ws.js';
 import { ExtBridge, MCP_MODES } from './extbridge.js';
 import { safeEqual, requestUrl } from './security.js';
 import { redactText } from './redact.js';
+import {
+  MAX_RESPONSE_BYTES,
+  DEFAULT_RATE_LIMIT_PER_10S,
+  isExplicitlyInScope,
+  isDestructiveGetUrl,
+  validateCallerHeaders,
+  redactUrlSecrets,
+  redactHeaders,
+  redactBody,
+  canonicalRequestHash,
+  createPerHostRateLimiter,
+  sendScopedRequest,
+  runAuthzDiff,
+  writeEvidencePack,
+} from './faz4-http.js';
 
 const require = createRequire(import.meta.url);
 const OubGuards = require('../extension/guards.js');
@@ -362,7 +377,7 @@ export const TOOL_DEFS = Object.freeze([
   {
     name: 'browser_network',
     side: 'read',
-    description: 'Query the live in-scope fetch/XHR ring buffer with filters and pagination. Raw response bodies are withheld unless --allow-content and Side Panel allowContent are both enabled.',
+    description: 'Query the live strictly in-scope CDP network ring buffer with cursor pagination, resourceType filter, and requestId detail lookup. Secrets and bodies are redacted by default.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -371,10 +386,74 @@ export const TOOL_DEFS = Object.freeze([
         pathContains: { type: 'string' },
         status: { type: 'integer' },
         graphqlOnly: { type: 'boolean' },
+        resourceType: { type: 'string' },
+        requestId: { type: 'string' },
+        cursor: { type: 'string' },
+        includeBody: { type: 'boolean' },
         limit: { type: 'integer', minimum: 1, maximum: 80 },
         offset: { type: 'integer', minimum: 0 },
         allTabs: { type: 'boolean' },
         slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_replay',
+    side: 'write',
+    description: 'Replay a captured in-scope HTTP request from the local bridge with strict explicit-scope, DNS/SSRF, manual redirect, rate-limit, and body-cap guards. Non-GET/HEAD and destructive GET require human Side Panel confirmation.',
+    inputSchema: {
+      type: 'object',
+      required: ['requestId'],
+      properties: {
+        requestId: { type: 'string' },
+        method: { type: 'string' },
+        host: { type: 'string' },
+        path: { type: 'string' },
+        query: { type: 'string' },
+        headers: { type: 'object', additionalProperties: { type: 'string' } },
+        body: { type: 'string' },
+        followRedirects: { type: 'boolean' },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_authz_diff',
+    side: 'write',
+    description: 'Run isolated A/B/Anon authorization differential replay against a captured in-scope request without exposing raw cookies or tokens. Returns candidate classification only (never confirmed findings).',
+    inputSchema: {
+      type: 'object',
+      required: ['requestId'],
+      properties: {
+        requestId: { type: 'string' },
+        method: { type: 'string' },
+        host: { type: 'string' },
+        path: { type: 'string' },
+        query: { type: 'string' },
+        headers: { type: 'object', additionalProperties: { type: 'string' } },
+        body: { type: 'string' },
+        fields: { type: 'array', items: { type: 'string' } },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_evidence_pack',
+    side: 'read',
+    description: 'Write a local redacted evidence pack (requests.json, steps.md, optional screenshot.png, manifest.json with SHA-256 digests) strictly inside allowedDir.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        packName: { type: 'string' },
+        requestIds: { type: 'array', items: { type: 'string' } },
+        includeScreenshot: { type: 'boolean' },
+        steps: { type: 'array', items: { type: 'string' } },
+        notes: { type: 'string' },
         tabId: { type: 'integer' },
       },
       additionalProperties: false,
@@ -672,6 +751,8 @@ export function createMcpEngine({
   stateFile = '',
   freeBrowse = false,
   allowedExtIds = null,
+  allowedLocalHosts = {},
+  faz4RateLimit = DEFAULT_RATE_LIMIT_PER_10S,
   callTimeoutMs = CALL_HUB_TIMEOUT_MS,
   cliCeiling = undefined,
 } = {}) {
@@ -704,6 +785,9 @@ export function createMcpEngine({
         cliCeiling,
         freeBrowse: Boolean(freeBrowse),
         allowedExtIds,
+        allowedLocalHosts,
+        faz4RateLimit,
+        allowedDir,
         stateFile,
       });
       pinnedInstanceId = activeStandalone.instanceId;
@@ -1039,6 +1123,21 @@ export function createMcpEngine({
 
     if (name === 'browser_network') {
       const r = await callHub({ op: 'drive', params: { op: 'network', ...args } });
+      return toolResultJson(markUntrusted(r), !r || !r.ok);
+    }
+
+    if (name === 'browser_replay') {
+      const r = await callHub({ op: 'replay', ...args });
+      return toolResultJson(markUntrusted(r), !r || !r.ok);
+    }
+
+    if (name === 'browser_authz_diff') {
+      const r = await callHub({ op: 'authz-diff', ...args });
+      return toolResultJson(markUntrusted(r), !r || !r.ok);
+    }
+
+    if (name === 'browser_evidence_pack') {
+      const r = await callHub({ op: 'evidence-pack', ...args });
       return toolResultJson(r, !r || !r.ok);
     }
 
@@ -1236,6 +1335,10 @@ export async function startStandaloneBridge({
   approvalTtlMs = APPROVAL_TTL_MS,
   actionTimeoutMs = ACTION_TIMEOUT_MS,
   confirmTimeoutMs = CONFIRM_ACTION_TIMEOUT_MS,
+  allowedLocalHosts = {},
+  faz4RateLimit = DEFAULT_RATE_LIMIT_PER_10S,
+  faz4MaxBodyBytes = MAX_RESPONSE_BYTES,
+  allowedDir = '',
 } = {}) {
   const persisted = loadStandaloneState(stateFile) || {};
   // Split tokens: extension, MCP client, and operator-only policy control.
@@ -1283,6 +1386,7 @@ export async function startStandaloneBridge({
   const actionMeta = new Map();
   const extOpenDialogs = new Map();
   const cancelledActions = [];
+  const faz4Limiter = createPerHostRateLimiter({ maxPer10s: faz4RateLimit });
   let pendingEnqueueTtl = null;
   let suppressPolicyBroadcast = false;
   let allowedHosts = new Set();
@@ -1763,6 +1867,255 @@ export async function startStandaloneBridge({
           answer(r && r.ok ? 200 : 400, { instanceId, mcpPolicy: extBridge.getMcpPolicy(), ...r });
           return;
         }
+        if (op === 'replay' || op === 'authz-diff' || op === 'evidence-pack') {
+          const runExtAction = async (params, tMs, account = null) => {
+            const beforeIds = new Set(extBridge._actions.map((a) => a.id));
+            let actionPromise;
+            pendingEnqueueTtl = tMs;
+            try {
+              actionPromise = extBridge.enqueueAction('drive', params, tMs, { account });
+            } finally {
+              pendingEnqueueTtl = null;
+            }
+            const added = extBridge._actions.find((a) => !beforeIds.has(a.id));
+            if (added && !actionMeta.has(added.id)) {
+              actionMeta.set(added.id, { deadline: Date.now() + tMs, timeoutMs: tMs });
+            }
+            const onClose = () => {
+              if (!res.writableEnded && added) cancelAction(added.id, 'CLIENT_ABORTED', 'client aborted request');
+            };
+            res.once('close', onClose);
+            const out = await actionPromise;
+            res.off('close', onClose);
+            if (added && actionMeta.has(added.id)) {
+              actionMeta.delete(added.id);
+              if (out && out.ok === false && /did not answer/i.test(String(out.error || ''))) {
+                recordCancelledAction(added.id);
+              }
+            }
+            return out;
+          };
+
+          if (op === 'evidence-pack') {
+            const reqIds = Array.isArray(body.requestIds) ? body.requestIds.map((x) => String(x || '').trim()).filter(Boolean) : [];
+            const entries = [];
+            if (reqIds.length) {
+              for (const rid of reqIds.slice(0, 50)) {
+                const got = await runExtAction({ op: 'network-get', requestId: rid, tabId: body.tabId }, actionTimeoutMs);
+                if (got && got.ok && (got.entry || got.request)) entries.push(got.entry || got.request);
+              }
+            } else {
+              const list = await runExtAction({ op: 'network', limit: 50, includeBody: true, tabId: body.tabId }, actionTimeoutMs);
+              if (list && list.ok && Array.isArray(list.entries)) entries.push(...list.entries);
+            }
+            let screenshotBase64 = '';
+            let screenshotError = '';
+            if (body.includeScreenshot) {
+              const shot = await runExtAction({ op: 'screenshot', format: 'png', tabId: body.tabId }, actionTimeoutMs);
+              const rawShot = shot && shot.ok
+                ? (typeof shot.dataUrl === 'string' ? shot.dataUrl : (typeof shot.screenshot === 'string' ? shot.screenshot : ''))
+                : '';
+              if (rawShot) screenshotBase64 = rawShot;
+              else screenshotError = redactText(String((shot && shot.error) || 'screenshot unavailable')).slice(0, 180);
+            }
+            const pack = writeEvidencePack({
+              allowedDir,
+              packName: body.packName,
+              entries,
+              steps: body.steps,
+              notes: body.notes,
+              screenshotBase64,
+              assertPathFn: assertPathInAllowedDir,
+            });
+            answer(pack.ok ? 200 : (pack.code === 'PATH_DENIED' ? 403 : 400), {
+              instanceId,
+              ...pack,
+              ...(screenshotError ? { screenshotError } : {}),
+            });
+            return;
+          }
+
+          if (paused) {
+            answer(403, { ok: false, code: 'PAUSED', error: 'Paused (STOP is active); human resume required in Side Panel', instanceId });
+            return;
+          }
+          const curMode = extBridge.getMcpPolicy().mode;
+          if (curMode === 'read-only') {
+            answer(403, { ok: false, code: 'POLICY_READ_ONLY', effectiveMode: 'read-only', policyRevision, instanceId });
+            return;
+          }
+          const reqId = String(body.requestId || '').trim();
+          if (!reqId) {
+            answer(400, { ok: false, code: 'INVALID_REQUEST_ID', error: 'requestId is required' });
+            return;
+          }
+          const baseGot = await runExtAction({ op: 'network-get', requestId: reqId, tabId: body.tabId }, actionTimeoutMs);
+          const base = baseGot && baseGot.ok ? (baseGot.entry || baseGot.request) : null;
+          if (!base || !base.url) {
+            answer(404, { ok: false, code: (baseGot && baseGot.code) || 'REQUEST_NOT_FOUND', error: (baseGot && baseGot.error) || 'captured request not found' });
+            return;
+          }
+          let baseUrlObj;
+          try { baseUrlObj = new URL(base.url); } catch {
+            answer(400, { ok: false, code: 'INVALID_URL', error: 'captured request URL is invalid' });
+            return;
+          }
+          if (typeof body.host === 'string' && body.host.trim()) {
+            const hOv = body.host.trim();
+            if (/^https?:\/\//i.test(hOv)) baseUrlObj.host = new URL(hOv).host;
+            else baseUrlObj.host = hOv;
+          }
+          if (typeof body.path === 'string' && body.path.trim()) {
+            baseUrlObj.pathname = body.path.trim().startsWith('/') ? body.path.trim() : `/${body.path.trim()}`;
+          }
+          if (typeof body.query === 'string') {
+            baseUrlObj.search = body.query.trim() ? (body.query.trim().startsWith('?') ? body.query.trim() : `?${body.query.trim()}`) : '';
+          }
+          const finalUrl = baseUrlObj.toString();
+          const finalMethod = String(body.method || base.method || 'GET').trim().toUpperCase();
+          const hdrCheck = validateCallerHeaders(body.headers, baseUrlObj.host);
+          if (!hdrCheck.ok) {
+            answer(403, { ok: false, code: hdrCheck.code, error: hdrCheck.error, instanceId });
+            return;
+          }
+          // Start from safe non-auth captured headers + caller-validated headers
+          const finalHeaders = {};
+          for (const [k, v] of Object.entries(base.reqHeaders || {})) {
+            const low = k.toLowerCase();
+            if (low === 'host' || low === 'cookie' || low === 'authorization' || low === 'proxy-authorization' || low === 'content-length' || low === 'transfer-encoding' || low === 'connection') continue;
+            finalHeaders[k] = String(v ?? '');
+          }
+          Object.assign(finalHeaders, hdrCheck.headers);
+          const finalBody = body.body !== undefined ? String(body.body) : String(base.reqBody || '');
+
+          if (!isExplicitlyInScope(baseUrlObj.hostname, hosts)) {
+            answer(403, { ok: false, code: 'SCOPE_DENIED', error: `host ${baseUrlObj.hostname} is not explicitly in scopeHosts (freeBrowse ignored)`, instanceId });
+            return;
+          }
+
+          const destructiveGet = (finalMethod === 'GET' || finalMethod === 'HEAD') && isDestructiveGetUrl(finalUrl);
+          const needsConfirm = (finalMethod !== 'GET' && finalMethod !== 'HEAD') || destructiveGet;
+          const approvedHash = canonicalRequestHash({ method: finalMethod, url: finalUrl, headers: finalHeaders, body: finalBody });
+          const startRev = policyRevision;
+
+          if (op === 'replay') {
+            const slot = body.slot === 'B' ? 'B' : 'A';
+            if (needsConfirm) {
+              const conf = await runExtAction({
+                op: 'confirm-request',
+                summary: {
+                  method: finalMethod,
+                  url: redactUrlSecrets(finalUrl),
+                  headers: redactHeaders(finalHeaders),
+                  body: redactBody(finalBody),
+                  sessionSlot: slot,
+                  reason: destructiveGet ? 'destructive-get' : 'mutating-request',
+                  destructiveGet,
+                },
+                confirmHash: approvedHash,
+              }, confirmTimeoutMs, slot);
+              if (!conf || !conf.ok || !conf.approved) {
+                answer(403, { ok: false, code: (conf && conf.code) || 'CONFIRM_DENIED', error: (conf && conf.error) || 'human denied replay', instanceId });
+                return;
+              }
+              if (paused) { answer(403, { ok: false, code: 'PAUSED', error: 'STOP active after confirmation', instanceId }); return; }
+              if (policyRevision !== startRev && !isExplicitlyInScope(baseUrlObj.hostname, hosts)) {
+                answer(403, { ok: false, code: 'SCOPE_DENIED', error: 'scope narrowed out of host during confirmation', instanceId }); return;
+              }
+              if (!isExplicitlyInScope(baseUrlObj.hostname, hosts)) {
+                answer(403, { ok: false, code: 'SCOPE_DENIED', error: 'host no longer in explicit scopeHosts', instanceId }); return;
+              }
+              const reHash = canonicalRequestHash({ method: finalMethod, url: finalUrl, headers: finalHeaders, body: finalBody });
+              if (reHash !== approvedHash || (conf.confirmHash && conf.confirmHash !== approvedHash)) {
+                answer(403, { ok: false, code: 'CONFIRM_REQUEST_MODIFIED', error: 'request changed after human confirmation', instanceId }); return;
+              }
+            }
+            const credsRes = await runExtAction({ op: 'session-creds-for-host', host: baseUrlObj.hostname, tabId: body.tabId, slot }, actionTimeoutMs, slot);
+            if (!credsRes || !credsRes.ok) {
+              answer(403, { ok: false, code: (credsRes && credsRes.code) || 'CREDS_UNAVAILABLE', error: (credsRes && credsRes.error) || 'cannot read session credentials', instanceId });
+              return;
+            }
+            const authHeaders = slot === 'B' ? (credsRes.B || {}) : (credsRes.A || {});
+            const sendRes = await sendScopedRequest({
+              method: finalMethod,
+              url: finalUrl,
+              headers: finalHeaders,
+              body: finalBody,
+              authHeaders,
+              scopeHosts: hosts,
+              allowedLocalHosts,
+              rateLimiter: faz4Limiter,
+              maxBodyBytes: faz4MaxBodyBytes,
+              followRedirects: body.followRedirects !== false,
+              isPaused: () => paused,
+              deadlineMs: Date.now() + 30_000,
+            });
+            if (!sendRes.ok) {
+              answer(403, { ok: false, ...sendRes, instanceId });
+              return;
+            }
+            answer(200, {
+              ok: true,
+              instanceId,
+              method: sendRes.method,
+              url: redactUrlSecrets(sendRes.url),
+              status: sendRes.status,
+              headers: redactHeaders(sendRes.headers),
+              body: redactBody(sendRes.body),
+              truncated: Boolean(sendRes.truncated),
+              maxBodyBytes: sendRes.maxBodyBytes,
+              receivedBytes: sendRes.receivedBytes,
+              redirectChain: sendRes.redirectChain,
+              slot,
+            });
+            return;
+          }
+
+          // op === 'authz-diff'
+          const credsRes = await runExtAction({ op: 'session-creds-for-host', host: baseUrlObj.hostname, tabId: body.tabId }, actionTimeoutMs);
+          if (!credsRes || !credsRes.ok) {
+            answer(403, { ok: false, code: (credsRes && credsRes.code) || 'CREDS_UNAVAILABLE', error: (credsRes && credsRes.error) || 'cannot read session credentials', instanceId });
+            return;
+          }
+          const sessionCreds = { A: credsRes.A || {}, B: credsRes.B || {} };
+          if (needsConfirm) {
+            for (const sLabel of ['A', 'B', 'Anon']) {
+              const conf = await runExtAction({
+                op: 'confirm-request',
+                summary: {
+                  method: finalMethod,
+                  url: redactUrlSecrets(finalUrl),
+                  headers: redactHeaders(finalHeaders),
+                  body: redactBody(finalBody),
+                  sessionSlot: sLabel,
+                  reason: destructiveGet ? 'destructive-get-diff' : 'mutating-authz-diff',
+                  destructiveGet,
+                },
+                confirmHash: approvedHash,
+              }, confirmTimeoutMs);
+              if (!conf || !conf.ok || !conf.approved) {
+                answer(403, { ok: false, code: (conf && conf.code) || 'CONFIRM_DENIED', deniedSession: sLabel, error: `human denied ${sLabel} session in authz-diff`, instanceId });
+                return;
+              }
+              if (paused || !isExplicitlyInScope(baseUrlObj.hostname, hosts)) {
+                answer(403, { ok: false, code: paused ? 'PAUSED' : 'SCOPE_DENIED', instanceId }); return;
+              }
+            }
+          }
+          const diffRes = await runAuthzDiff({
+            request: { method: finalMethod, url: finalUrl, headers: finalHeaders, body: finalBody },
+            creds: sessionCreds,
+            fields: Array.isArray(body.fields) ? body.fields : [],
+            scopeHosts: hosts,
+            allowedLocalHosts,
+            rateLimiter: faz4Limiter,
+            maxBodyBytes: faz4MaxBodyBytes,
+            isPaused: () => paused,
+            deadlineMs: Date.now() + 30_000,
+          });
+          answer(diffRes.ok ? 200 : 403, { instanceId, ...diffRes });
+          return;
+        }
         answer(400, { ok: false, error: `standalone bridge does not support op: ${op}` });
         return;
       }
@@ -2012,7 +2365,7 @@ function attachStdio(engine) {
 }
 
 function parseCliArgs(argv) {
-  const out = { permission: 'balanced', permissionExplicit: false, allowContent: false, allowedDir: '', extIds: [], hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, pair: false, stateFile: '', stateDir: '', port: 7788, scope: [], scopeExplicit: false, printConfig: '' };
+  const out = { permission: 'balanced', permissionExplicit: false, allowContent: false, allowedDir: '', extIds: [], hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, pair: false, stateFile: '', stateDir: '', port: 7788, scope: [], scopeExplicit: false, allowedLocalHosts: {}, faz4RateLimit: DEFAULT_RATE_LIMIT_PER_10S, printConfig: '' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--permission' && argv[i + 1]) {
@@ -2021,6 +2374,19 @@ function parseCliArgs(argv) {
     }
     else if (a === '--allow-content') out.allowContent = true;
     else if (a === '--allowed-dir' && argv[i + 1]) out.allowedDir = argv[++i];
+    else if (a === '--allow-local-host' && argv[i + 1]) {
+      const pair = String(argv[++i]);
+      const eq = pair.indexOf('=');
+      if (eq > 0) {
+        const h = OubGuards.normalizeHost(pair.slice(0, eq));
+        const ip = pair.slice(eq + 1).trim();
+        if (h && ip) out.allowedLocalHosts[h] = ip;
+      }
+    }
+    else if (a === '--faz4-rate-limit' && argv[i + 1] !== undefined) {
+      const n = Number(argv[++i]);
+      if (Number.isFinite(n) && n >= 1) out.faz4RateLimit = Math.floor(n);
+    }
     else if (a === '--ext-id' && argv[i + 1]) out.extIds.push(...String(argv[++i]).split(',').map((s) => s.trim()).filter(Boolean));
     else if (a === '--hub-url' && argv[i + 1]) out.hubUrl = argv[++i];
     else if (a === '--run-dir' && argv[i + 1]) out.runDir = argv[++i];
@@ -2100,6 +2466,9 @@ if (isMain) {
         cliCeiling: opts.permissionExplicit ? opts.permission : null,
         freeBrowse: opts.freeBrowse,
         allowedExtIds: opts.extIds.length ? opts.extIds : null,
+        allowedLocalHosts: opts.allowedLocalHosts,
+        faz4RateLimit: opts.faz4RateLimit,
+        allowedDir: opts.allowedDir,
         stateFile,
       });
       const st = standaloneBridge.getState();
@@ -2125,6 +2494,8 @@ if (isMain) {
       freeBrowse: opts.freeBrowse,
       cliCeiling: opts.permissionExplicit ? opts.permission : null,
       allowedExtIds: opts.extIds.length ? opts.extIds : null,
+      allowedLocalHosts: opts.allowedLocalHosts,
+      faz4RateLimit: opts.faz4RateLimit,
     });
     attachStdio(engine);
   })().catch((e) => {

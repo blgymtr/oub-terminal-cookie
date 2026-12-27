@@ -57,7 +57,7 @@
 
   const DRIVE_READ_OPS = new Set([
     'observe', 'snapshot', 'read', 'text', 'screenshot', 'wait',
-    'network', 'lineage', 'console', 'sources', 'jwt', 'tabs-list', 'tab-select',
+    'network', 'network-get', 'confirm-request', 'lineage', 'console', 'sources', 'jwt', 'tabs-list', 'tab-select',
   ]);
 
   const DRIVE_WRITE_OPS = new Set([
@@ -76,7 +76,7 @@
     'save', 'session-save', 'logout', 'session-logout', 'switch', 'session-switch',
     'autofill', 'session-autofill', 'restore-history', 'mail-tab', 'export-auth',
     'live-cookies', 'cookie-set', 'cookie-delete', 'clear-session',
-    'capture-prelogin', 'check-invalidation', 'set-account',
+    'capture-prelogin', 'check-invalidation', 'set-account', 'session-creds-for-host',
   ]);
 
   const ALWAYS_CONFIRM_OPS = new Set(['js']);
@@ -226,6 +226,15 @@
       }
     }
     return false;
+  }
+
+  function isExplicitHostInScope(rawHost, scopeList) {
+    const h = normalizeHost(rawHost);
+    if (!h) return false;
+    if (isProtectedHost(h)) return false;
+    if (isReadablePlatformHost(h)) return false;
+    if (!Array.isArray(scopeList) || !scopeList.length) return false;
+    return isHostInScope(h, scopeList);
   }
 
   // Check whether nextHosts is a strict narrowing subset of currentHosts (safe without human escalation).
@@ -509,6 +518,7 @@
     isReadablePlatformHost,
     validateScopeEntry,
     isHostInScope,
+    isExplicitHostInScope,
     isScopeNarrowing,
     scopeGuardError,
     isSafeLocalHubUrl,

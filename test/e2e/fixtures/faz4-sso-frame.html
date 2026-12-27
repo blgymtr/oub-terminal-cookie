@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>FAZ 4 SSO OOPIF</title></head>
+<body style="margin:4px;font-family:system-ui,sans-serif;background:#fee2e2;">
+  <div id="sso-st">sso-loading</div>
+  <script>
+    window.__f4Sso = { ready: false };
+    (async () => {
+      try {
+        await fetch('/api/faz4/secret?src=sso-oopif');
+      } catch {}
+      window.__f4Sso.ready = true;
+      document.getElementById('sso-st').textContent = 'sso-ready';
+    })();
+  </script>
+</body>
+</html>
