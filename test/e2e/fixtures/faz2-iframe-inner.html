@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 2 Iframe Inner</title>
+  <style>
+    body { margin: 0; padding: 12px; font-family: system-ui, sans-serif; }
+    #inner-trusted-btn { width: 160px; height: 42px; background: #2563eb; color: #fff; border: 2px solid #1e3a8a; }
+  </style>
+</head>
+<body>
+  <button id="inner-trusted-btn" type="button">Iframe Action</button>
+  <script>
+    window.__f2Inner = { clicks: 0, trusted: [] };
+    document.getElementById('inner-trusted-btn').addEventListener('click', (ev) => {
+      window.__f2Inner.clicks += 1;
+      window.__f2Inner.trusted.push(Boolean(ev.isTrusted));
+    });
+  </script>
+</body>
+</html>

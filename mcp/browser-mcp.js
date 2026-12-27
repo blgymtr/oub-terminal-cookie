@@ -47,16 +47,40 @@ export function computeActionTimeoutMs(params, mode, { actionTimeoutMs = ACTION_
   const baseMs = Math.max(50, Number(actionTimeoutMs) || ACTION_TIMEOUT_MS);
   const confMs = Math.max(baseMs, Number(confirmTimeoutMs) || CONFIRM_ACTION_TIMEOUT_MS);
   const op = String((params && params.op) || '').trim().toLowerCase();
-  if (params && params.requireConfirm === true) return confMs;
-  if (CONFIRM_ALWAYS_OPS.has(op)) return confMs;
-  if (mode === 'ask') return confMs;
-  if (mode === 'balanced' && CONFIRM_BALANCED_OPS.has(op)) return confMs;
+  const rawWait = params && params.timeoutMs !== undefined ? Number(params.timeoutMs) : NaN;
+  const waitFloor = Number.isFinite(rawWait) && rawWait > 0
+    ? Math.min(CALL_HUB_TIMEOUT_MS, Math.max(baseMs, Math.min(30_000, rawWait) + 5_000))
+    : baseMs;
+  if (params && params.requireConfirm === true) return Math.max(confMs, waitFloor);
+  if (op === 'dialog') return params && params.accept === false ? waitFloor : Math.max(confMs, waitFloor);
+  if (CONFIRM_ALWAYS_OPS.has(op)) return Math.max(confMs, waitFloor);
+  if (mode === 'ask') return Math.max(confMs, waitFloor);
+  if (mode === 'balanced' && CONFIRM_BALANCED_OPS.has(op)) return Math.max(confMs, waitFloor);
   if (op === 'batch' && Array.isArray(params && params.steps) && params.steps.length > 0) {
     const settleMs = Math.max(0, Math.min(MAX_BATCH_SETTLE_MS, Number(params.settleMs) || 120));
     const est = Math.min(confMs, baseMs + params.steps.length * (settleMs + 1500));
-    return Math.max(baseMs, est);
+    return Math.max(waitFloor, est);
   }
-  return baseMs;
+  return waitFloor;
+}
+
+function sanitizeOpenDialogs(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    if (!Number.isInteger(item.tabId)) continue;
+    const type = redactText(String(item.type || 'alert')).slice(0, 24);
+    const message = redactText(String(item.message || '')).slice(0, 300);
+    const defaultPrompt = item.defaultPrompt !== undefined && item.defaultPrompt !== null
+      ? redactText(String(item.defaultPrompt)).slice(0, 200)
+      : '';
+    const url = redactText(String(item.url || '')).slice(0, 300);
+    const openedAt = Number.isFinite(Number(item.openedAt)) ? Math.round(Number(item.openedAt)) : Date.now();
+    out.push({ tabId: item.tabId, type, message, defaultPrompt, url, openedAt });
+    if (out.length >= 32) break;
+  }
+  return out;
 }
 
 export const TOOL_DEFS = Object.freeze([
@@ -142,6 +166,9 @@ export const TOOL_DEFS = Object.freeze([
         y: { type: 'number', description: 'Viewport Y coordinate for trusted-click.' },
         deltaY: { type: 'number', description: 'Vertical scroll pixels (default 500).' },
         to: { type: 'string', description: 'Target element id for drag.' },
+        toSelector: { type: 'string', description: 'Optional CSS selector for drag drop target.' },
+        timeoutMs: { type: 'integer', minimum: 100, maximum: 30000, description: 'Optional auto-wait timeout in ms (100..30000).' },
+        fallbackDom: { type: 'boolean', description: 'Explicit opt-in only: allow synthetic DOM fallback if CDP debugger is unavailable.' },
         slot: { type: 'string', enum: ['A', 'B'] },
         tabId: { type: 'integer' },
       },
@@ -713,7 +740,12 @@ export function createMcpEngine({
         if (fb.ok) return callHub(body);
         if (fb.fatal) return { ok: false, code: 'STATE_FILE_ERROR', error: fb.error };
       }
-      return { ok: false, code: 'HUB_UNREACHABLE', error: redactText(String((e && e.message) || e)).slice(0, 200) };
+      const causeCode = e && e.cause && e.cause.code ? String(e.cause.code) : '';
+      const baseMsg = redactText(String((e && e.message) || e)).slice(0, 180);
+      const errMsg = causeCode && !baseMsg.includes(causeCode) ? `${baseMsg} (${causeCode})` : baseMsg;
+      const errOut = { ok: false, code: 'HUB_UNREACHABLE', error: errMsg };
+      if (causeCode) errOut.causeCode = causeCode;
+      return errOut;
     } finally {
       clearTimeout(timer);
     }
@@ -1200,9 +1232,31 @@ export async function startStandaloneBridge({
   const pendingApprovals = new Map();
   const wsSockets = new Set();
   const actionMeta = new Map();
+  const extOpenDialogs = new Map();
   const cancelledActions = [];
   let pendingEnqueueTtl = null;
   let allowedHosts = new Set();
+
+  const updateExtOpenDialogs = (extId, rawDialogs) => {
+    if (!extId || !Array.isArray(rawDialogs)) return;
+    const clean = sanitizeOpenDialogs(rawDialogs);
+    if (clean.length) extOpenDialogs.set(extId, clean);
+    else extOpenDialogs.delete(extId);
+  };
+  const getOpenDialogs = () => {
+    const out = [];
+    const seen = new Set();
+    for (const [extId, list] of extOpenDialogs.entries()) {
+      for (const d of list) {
+        const key = `${extId}:${d.tabId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ ...d, extId });
+        if (out.length >= 64) return out;
+      }
+    }
+    return out;
+  };
 
   if (paused) extBridge.setPaused('all', true);
 
@@ -1445,6 +1499,7 @@ export async function startStandaloneBridge({
       if (u.pathname === '/api/ext/heartbeat') {
         const e = extBridge.heartbeat(body);
         if (!e) { answer(400, { ok: false, error: 'bad id' }); return; }
+        if (Array.isArray(body.openDialogs)) updateExtOpenDialogs(e.id, body.openDialogs);
         // Local extension pause is sticky on the bridge as well.
         if (body.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); }
         let pendingAction = null;
@@ -1524,7 +1579,8 @@ export async function startStandaloneBridge({
           answer(200, {
             ok: true, instanceId, activeTarget, scopeHosts: hosts, freeBrowse: unrestricted,
             browserLock: false, paused, policyRevision, mcpPolicy: extBridge.getMcpPolicy(),
-            extensions: extBridge.list(), burp: { configured: false, up: false, count: 0 },
+            extensions: extBridge.list(), openDialogs: getOpenDialogs(),
+            burp: { configured: false, up: false, count: 0 },
             vault: { A: null, B: null }, pendingApprovals: publicApprovals(),
           });
           return;
@@ -1693,6 +1749,7 @@ export async function startStandaloneBridge({
           clearTimeout(t); ws.close(1008, 'extId already connected'); return;
         }
         if (msg.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); }
+        if (Array.isArray(msg.openDialogs)) updateExtOpenDialogs(ent.id, msg.openDialogs);
         clearTimeout(t);
         decUnauthed();
         authed = true;
@@ -1701,9 +1758,15 @@ export async function startStandaloneBridge({
         return;
       }
       if (msg.t === 'ext-action-result') { actionMeta.delete(String(msg.id || '')); extBridge.completeAction(msg.id, msg.result); return; }
-      if (msg.t === 'ext-ping') { ws.sendJSON({ t: 'ext-pong', ts: msg.ts, instanceId, activeTarget, mcpPolicy: extBridge.getMcpPolicy(), paused, policyRevision }); return; }
+      if (msg.t === 'ext-dialogs') { updateExtOpenDialogs(extId, msg.openDialogs); return; }
+      if (msg.t === 'ext-ping') {
+        if (Array.isArray(msg.openDialogs)) updateExtOpenDialogs(extId, msg.openDialogs);
+        ws.sendJSON({ t: 'ext-pong', ts: msg.ts, instanceId, activeTarget, mcpPolicy: extBridge.getMcpPolicy(), paused, policyRevision, openDialogs: getOpenDialogs() });
+        return;
+      }
       if (msg.t === 'ext-heartbeat') {
         if (msg.paused === true && !paused) { paused = true; policyRevision++; extBridge.setPaused('all', true); persistState(); }
+        if (Array.isArray(msg.openDialogs)) updateExtOpenDialogs(extId, msg.openDialogs);
         extBridge.heartbeat({ ...msg, id: extId });
         return;
       }
@@ -1712,7 +1775,7 @@ export async function startStandaloneBridge({
         return;
       }
     });
-    ws.on('close', () => { clearTimeout(t); wsSockets.delete(sockRec); decUnauthed(); if (extId) extBridge.detachSocket(extId, ws); });
+    ws.on('close', () => { clearTimeout(t); wsSockets.delete(sockRec); decUnauthed(); if (extId) { extOpenDialogs.delete(extId); extBridge.detachSocket(extId, ws); } });
   });
 
   await new Promise((resolve, reject) => {
@@ -1738,6 +1801,7 @@ export async function startStandaloneBridge({
       mode: extBridge.getMcpPolicy().mode,
       freeBrowse: unrestricted,
       paused,
+      openDialogs: getOpenDialogs(),
       pendingApprovals: [...pendingApprovals.values()],
     }),
     conn: () => ({ hubUrl: `http://127.0.0.1:${boundPort}`, token: mcpToken }),

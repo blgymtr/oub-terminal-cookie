@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 2 Registry & Ambiguity Matrix</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 16px; }
+    button { margin: 4px; padding: 8px 12px; }
+  </style>
+</head>
+<body>
+  <div id="slot-rerender"><button id="btn-orig" type="button">Rerender Me</button></div>
+  <button id="btn-fake-target" type="button">Real Target</button>
+  <button id="btn-dup-1" class="dup" type="button">Export Report</button>
+  <button id="btn-dup-2" class="dup" type="button">Export Report</button>
+  <button id="btn-exact" type="button">Save</button>
+  <button id="btn-partial" type="button">Save Draft Copy</button>
+
+  <script>
+    window.__f2r = { origClicks: 0, rerenderClicks: 0, fakeClicks: 0, exactClicks: 0, partialClicks: 0 };
+    document.getElementById('btn-orig').addEventListener('click', () => { window.__f2r.origClicks += 1; });
+    document.getElementById('btn-fake-target').addEventListener('click', () => { window.__f2r.fakeClicks += 1; });
+    document.getElementById('btn-exact').addEventListener('click', () => { window.__f2r.exactClicks += 1; });
+    document.getElementById('btn-partial').addEventListener('click', () => { window.__f2r.partialClicks += 1; });
+
+    window.__doRerender = () => {
+      const slot = document.getElementById('slot-rerender');
+      slot.innerHTML = '';
+      const b = document.createElement('button');
+      b.id = 'btn-orig';
+      b.type = 'button';
+      b.textContent = 'Rerender Me';
+      b.addEventListener('click', () => { window.__f2r.rerenderClicks += 1; });
+      slot.appendChild(b);
+    };
+
+    window.__plantFakeId = (id) => {
+      document.getElementById('btn-fake-target').setAttribute('data-oub-id', id);
+    };
+  </script>
+</body>
+</html>

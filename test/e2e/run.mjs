@@ -472,19 +472,7 @@ async function main() {
     await record('14. drag-and-drop', async () => {
       const obs = await mcp.callTool('browser_observe', { tabId });
       await pacer.wait(1);
-      const snap = await mcp.callTool('browser_eval', {
-        code: `(() => {
-          const s = document.getElementById('drag-src');
-          const d = document.getElementById('drop-zone');
-          if (!s.getAttribute('data-oub-id')) s.setAttribute('data-oub-id', 'e2e_drag_src');
-          if (!d.getAttribute('data-oub-id')) d.setAttribute('data-oub-id', 'e2e_drop_zone');
-          return { src: s.getAttribute('data-oub-id'), dst: d.getAttribute('data-oub-id') };
-        })()`,
-        tabId,
-      });
-      const ids = snap.data && snap.data.value ? snap.data.value : { src: '', dst: '' };
-      await pacer.wait(1);
-      const rDrag = await mcp.callTool('browser_act', { op: 'drag', id: ids.src, to: ids.dst, tabId });
+      const rDrag = await mcp.callTool('browser_act', { op: 'drag', selector: '#drag-src', toSelector: '#drop-zone', tabId });
       const st = await page.evaluate(() => window.__adv);
       const ok = !rDrag.isError && st.dropped >= 1;
       return {
@@ -513,17 +501,25 @@ async function main() {
 
     await record('16. js-dialog', async () => {
       await pacer.wait(2);
-      const clickPromise = mcp.callTool('browser_act', { op: 'click', selector: '#btn-prompt', tabId }, 6000).catch((e) => ({ isError: true, data: { error: e.message } }));
-      await sleep(350);
-      const handleRes = await mcp.callTool('browser_handle_dialog', { accept: true, promptText: 'hello-oub', tabId }, 5000).catch((e) => ({ isError: true, data: { error: e.message } }));
-      const clickRes = await clickPromise;
-      await sleep(150);
-      const dlgState = await page.evaluate(() => (window.__adv ? window.__adv.dialogResult : null)).catch(() => 'page-blocked');
-      const ok = !handleRes.isError && dlgState === 'prompt:hello-oub';
-      return {
-        ok,
-        detail: `handle=${handleRes.isError ? (handleRes.data && handleRes.data.error) : 'ok'}, click=${clickRes.isError ? (clickRes.data && clickRes.data.error) : 'ok'}, result=${JSON.stringify(dlgState)}`,
-      };
+      // Hold dialog open in Playwright so its internal CDP client does not auto-dismiss
+      // before the extension's browser_handle_dialog accepts it.
+      const holdDialog = () => {};
+      page.on('dialog', holdDialog);
+      try {
+        const clickPromise = mcp.callTool('browser_act', { op: 'click', selector: '#btn-prompt', tabId }, 6000).catch((e) => ({ isError: true, data: { error: e.message } }));
+        await sleep(350);
+        const handleRes = await mcp.callTool('browser_handle_dialog', { accept: true, promptText: 'hello-oub', tabId }, 5000).catch((e) => ({ isError: true, data: { error: e.message } }));
+        const clickRes = await clickPromise;
+        await sleep(150);
+        const dlgState = await page.evaluate(() => (window.__adv ? window.__adv.dialogResult : null)).catch(() => 'page-blocked');
+        const ok = !handleRes.isError && dlgState === 'prompt:hello-oub';
+        return {
+          ok,
+          detail: `handle=${handleRes.isError ? (handleRes.data && handleRes.data.error) : 'ok'}, click=${clickRes.isError ? (clickRes.data && clickRes.data.error) : 'ok'}, result=${JSON.stringify(dlgState)}`,
+        };
+      } finally {
+        page.off('dialog', holdDialog);
+      }
     });
 
     await record('17. new-tab-popup', async () => {

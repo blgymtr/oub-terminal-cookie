@@ -440,7 +440,7 @@ test('FAZ1.8-0d: accessibleLabel reads descendant open shadowRoot text and block
   xText.parentElement = btn;
   const doc1 = makeDoc({
     elementFromPoint: () => btn,
-    queryMap: { '*': [btn], 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="switch"],[role="combobox"],[onclick],[contenteditable="true"]': [btn] },
+    queryMap: { '*': [btn], 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="switch"],[role="combobox"],[onclick],[contenteditable="true"],[draggable="true"]': [btn] },
   });
   const c1 = createContentHarness(doc1);
   const pc1 = await c1.send({ type: 'oub-point-check', x: 10, y: 10 });
@@ -474,7 +474,7 @@ test('FAZ1.8-0e: sensitive fields (password, one-time-code, cc-number) NEVER lea
   const otp = makeEl({ tagName: 'INPUT', id: 'otp', value: '994411', attrs: { type: 'text', autocomplete: 'one-time-code' } });
   const cc = makeEl({ tagName: 'INPUT', id: 'cc', value: '4111222233334444', attrs: { type: 'text', autocomplete: 'cc-number' } });
   const fields = [pwFilled, pwEmpty, otp, cc];
-  const selAll = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="switch"],[role="combobox"],[onclick],[contenteditable="true"]';
+  const selAll = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="switch"],[role="combobox"],[onclick],[contenteditable="true"],[draggable="true"]';
   const body = makeEl({ tagName: 'BODY', innerText: 'Login form S3cr3tPass! 994411 4111222233334444' });
   const doc = makeDoc({
     body,

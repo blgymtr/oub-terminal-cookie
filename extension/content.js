@@ -71,13 +71,32 @@
     return out;
   }
 
-  // ---- Active page control (OUB-COOKIE v1.3): stable-id snapshot, structured read, and one action. ----
-  // Elements get a stable integer id (data-oub-id) so an agent never guesses a CSS selector.
+  // ---- Active page control (OUB-COOKIE v2.1): in-memory element registry, auto-wait, hit-testing, and verified input. ----
+  // Never trusts page-writable data-oub-id attributes; IDs live strictly inside this isolated-world registry.
   let __oubSeq = 0;
+  let __oubGen = 0;
+  const __elRegistry = new Map(); // id -> { el, gen, doc }
+  const __elToId = new WeakMap(); // el -> { id, gen }
   function ensureId(el) {
-    let id = el.getAttribute('data-oub-id');
-    if (!id) { id = 'o' + (++__oubSeq); el.setAttribute('data-oub-id', id); }
+    if (!el) return '';
+    const existing = __elToId.get(el);
+    if (existing && existing.gen === __oubGen && __elRegistry.has(existing.id)) return existing.id;
+    const id = 'o' + (++__oubSeq);
+    __elRegistry.set(id, { el, gen: __oubGen, doc: el.ownerDocument || document });
+    __elToId.set(el, { id, gen: __oubGen });
     return id;
+  }
+  function resolveRegisteredId(id) {
+    const key = String(id || '');
+    const rec = __elRegistry.get(key);
+    if (!rec) {
+      return { ok: false, code: 'STALE_ELEMENT', hint: 'Call browser_observe again', error: `stale or unknown element id "${key}"` };
+    }
+    const el = rec.el;
+    if (!el || rec.gen !== __oubGen || rec.doc !== (el.ownerDocument || document) || el.isConnected === false) {
+      return { ok: false, code: 'STALE_ELEMENT', hint: 'Call browser_observe again', error: `element "${key}" is stale or detached` };
+    }
+    return { ok: true, el };
   }
   function isVisible(el) {
     if (!el || !el.getBoundingClientRect) return false;
@@ -152,7 +171,9 @@
     const filterQ = typeof o.filter === 'string' ? o.filter.trim().toLowerCase() : '';
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 800;
-    const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="switch"],[role="combobox"],[onclick],[contenteditable="true"]';
+    __oubGen++;
+    __elRegistry.clear();
+    const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="switch"],[role="combobox"],[onclick],[contenteditable="true"],[draggable="true"]';
     let els = [];
     try { els = queryAllDeep(sel).filter(isVisible); } catch { els = []; }
     const items = [];
@@ -339,18 +360,33 @@
   }
   function elById(id) {
     if (!id) return null;
-    try {
-      const safe = String(id).replace(/["\\]/g, '');
-      const hit = queryAllDeep(`[data-oub-id="${safe}"]`)[0];
-      if (hit) return hit;
-    } catch { /* ignore */ }
-    return document.getElementById(String(id));
+    const r = resolveRegisteredId(id);
+    return r.ok ? r.el : null;
   }
+  const NATIVE_SETTER_INPUT_TYPES = new Set(['date', 'range', 'color', 'time', 'month', 'week', 'datetime-local']);
   function setInputValue(node, val) {
     node.focus();
-    const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
-      || Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
-    if (proto && proto.set) proto.set.call(node, val); else node.value = val;
+    const tag = String(node.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA') {
+      const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+      if (proto && proto.set) proto.set.call(node, val); else node.value = val;
+      node.dispatchEvent(new Event('input', { bubbles: true }));
+      node.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
+    if (tag === 'INPUT') {
+      const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+      if (proto && proto.set) proto.set.call(node, val); else node.value = val;
+      node.dispatchEvent(new Event('input', { bubbles: true }));
+      node.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
+    if (node.isContentEditable || (node.getAttribute && node.getAttribute('contenteditable') === 'true')) {
+      node.textContent = String(val == null ? '' : val);
+      node.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
+    node.value = val;
     node.dispatchEvent(new Event('input', { bubbles: true }));
     node.dispatchEvent(new Event('change', { bubbles: true }));
   }
@@ -529,6 +565,9 @@
       return Boolean(st && st.cursor === 'pointer');
     } catch { return false; }
   }
+  function normalizeActionPathText(s) {
+    return String(s || '').replace(/[-_/]+/g, ' ').replace(/\s+/g, ' ').trim();
+  }
   function destructiveReason(el) {
     if (!el) return '';
     const visited = new Set();
@@ -541,12 +580,12 @@
       if (tag === 'BODY' || tag === 'HTML') break;
       if (tag === 'FORM') {
         try {
-          const formMeta = [
+          const formMeta = normalizeActionPathText([
             cur.getAttribute && cur.getAttribute('action'),
             cur.getAttribute && cur.getAttribute('aria-label'),
             cur.getAttribute && cur.getAttribute('name'),
             cur.id,
-          ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+          ].filter(Boolean).join(' '));
           if (formMeta && DESTRUCTIVE_CLICK_RE.test(formMeta)) return formMeta.slice(0, 80);
         } catch { /* ignore */ }
         break;
@@ -554,7 +593,7 @@
       const explicitInteractive = isExplicitInteractiveEl(cur);
       if (explicitInteractive) {
         sawExplicitInteractive = true;
-        const own = accessibleLabel(cur);
+        const own = normalizeActionPathText(accessibleLabel(cur));
         if (own && DESTRUCTIVE_CLICK_RE.test(own)) return own.slice(0, 80);
       } else if (!sawExplicitInteractive && isCursorPointerEl(cur)) {
         // cursor:pointer is inherited; climb to topmost contiguous cursor:pointer ancestor within explicit boundary.
@@ -569,23 +608,23 @@
           topPtr = parent;
           ptrHops++;
         }
-        const ptrLbl = accessibleLabel(topPtr);
+        const ptrLbl = normalizeActionPathText(accessibleLabel(topPtr));
         if (ptrLbl && DESTRUCTIVE_CLICK_RE.test(ptrLbl)) return ptrLbl.slice(0, 80);
         cur = topPtr;
       } else if (!sawExplicitInteractive && cur === el) {
         // Direct non-interactive target (e.g. drop zone div with explicit label/aria-label).
-        const own = accessibleLabel(cur);
+        const own = normalizeActionPathText(accessibleLabel(cur));
         if (own && DESTRUCTIVE_CLICK_RE.test(own)) return own.slice(0, 80);
       }
       try {
         const form = cur.form;
         if (form) {
-          const formMeta = [
+          const formMeta = normalizeActionPathText([
             form.getAttribute && form.getAttribute('action'),
             form.getAttribute && form.getAttribute('aria-label'),
             form.getAttribute && form.getAttribute('name'),
             form.id,
-          ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+          ].filter(Boolean).join(' '));
           if (formMeta && DESTRUCTIVE_CLICK_RE.test(formMeta)) return formMeta.slice(0, 80);
         }
       } catch { /* ignore */ }
@@ -656,7 +695,7 @@
     }
     return cur;
   }
-  function pointCheckAt(rawX, rawY) {
+  function pointCheckDetailAt(rawX, rawY) {
     let curDoc = document;
     let curX = Number(rawX) || 0;
     let curY = Number(rawY) || 0;
@@ -730,7 +769,322 @@
       return { ok: false, verified: false, crossOriginFrame: finalTag !== '', reason: 'unverifiable embedded element at point' };
     }
     const dReason = destructiveReason(cur);
-    return { ok: true, verified: true, destructive: Boolean(dReason), label: dReason || '', depth };
+    return { ok: true, verified: true, destructive: Boolean(dReason), label: dReason || '', depth, hitEl: cur };
+  }
+  function pointCheckAt(rawX, rawY) {
+    const d = pointCheckDetailAt(rawX, rawY);
+    if (!d.ok) return d;
+    return { ok: true, verified: true, destructive: d.destructive, label: d.label, depth: d.depth };
+  }
+  function isComposedDescendant(ancestor, node) {
+    if (!ancestor || !node) return false;
+    let cur = node;
+    let hops = 0;
+    const visited = new Set();
+    while (cur && hops < MAX_DEEP_DEPTH * 3 && !visited.has(cur)) {
+      if (cur === ancestor) return true;
+      visited.add(cur);
+      cur = composedParent(cur);
+      hops++;
+    }
+    return false;
+  }
+  function shortElDesc(el) {
+    if (!el) return '';
+    const tag = String(el.tagName || '').toLowerCase();
+    const id = el.id ? '#' + el.id : '';
+    const cls = (el.getAttribute && el.getAttribute('class')) ? '.' + String(el.getAttribute('class')).trim().split(/\s+/).slice(0, 2).join('.') : '';
+    const lbl = accessibleLabel(el).slice(0, 40);
+    return `${tag}${id}${cls}${lbl ? ` "${lbl}"` : ''}`;
+  }
+  function isEnabledEl(el) {
+    if (!el) return false;
+    if (el.disabled === true) return false;
+    if (el.getAttribute && String(el.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;
+    // Check disabled <fieldset> ancestor (elements inside its FIRST <legend> remain enabled per HTML spec).
+    let cur = el;
+    let hops = 0;
+    while (cur && hops < 16) {
+      const parent = composedParent(cur);
+      if (!parent) break;
+      const pTag = String(parent.tagName || '').toUpperCase();
+      if (pTag === 'FIELDSET' && (parent.disabled === true || (parent.hasAttribute && parent.hasAttribute('disabled')))) {
+        const firstLegend = parent.querySelector ? parent.querySelector('legend') : null;
+        if (!firstLegend || !isComposedDescendant(firstLegend, el)) return false;
+      }
+      if (pTag === 'BODY' || pTag === 'HTML') break;
+      cur = parent;
+      hops++;
+    }
+    return true;
+  }
+  function formSubmitButtons(form) {
+    if (!form) return [];
+    const submitSel = 'button[type="submit"],button:not([type]),input[type="submit"]';
+    const out = new Set();
+    try { if (form.querySelectorAll) for (const b of form.querySelectorAll(submitSel)) out.add(b); } catch { /* ignore */ }
+    try { for (const b of queryAllDeep(submitSel, form)) out.add(b); } catch { /* ignore */ }
+    if (form.id) {
+      const esc = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(form.id) : String(form.id).replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+      const root = (form.getRootNode && form.getRootNode()) || form.ownerDocument || document;
+      const extSel = `button[form="${esc}"],input[form="${esc}"]`;
+      const scanExt = (container) => {
+        if (!container || !container.querySelectorAll) return;
+        try {
+          for (const b of container.querySelectorAll(extSel)) {
+            const bt = String((b.getAttribute && b.getAttribute('type')) || '').toLowerCase();
+            if (!bt || bt === 'submit') out.add(b);
+          }
+        } catch { /* ignore */ }
+      };
+      scanExt(root);
+      if (form.ownerDocument && form.ownerDocument !== root) scanExt(form.ownerDocument);
+    }
+    return [...out];
+  }
+  function pressDestructiveCheck(node, key) {
+    const kLow = String(key || 'Enter').toLowerCase();
+    const isActivating = kLow === 'enter' || key === ' ' || kLow === 'space' || kLow === 'spacebar';
+    if (!isActivating || !node) return '';
+    const dNode = destructiveReason(node);
+    if (dNode) return dNode;
+    try {
+      const form = node.form || (node.closest && node.closest('form'));
+      if (form) {
+        const formMeta = normalizeActionPathText([
+          form.getAttribute && form.getAttribute('action'),
+          form.getAttribute && form.getAttribute('aria-label'),
+          form.getAttribute && form.getAttribute('name'),
+          form.id,
+        ].filter(Boolean).join(' '));
+        if (formMeta && DESTRUCTIVE_CLICK_RE.test(formMeta)) return formMeta.slice(0, 80);
+        for (const sb of formSubmitButtons(form)) {
+          const sr = destructiveReason(sb);
+          if (sr) return sr;
+        }
+      }
+    } catch { /* ignore */ }
+    return '';
+  }
+  function candidateInfo(el) {
+    return { id: ensureId(el), tag: String(el.tagName || '').toLowerCase(), label: accessibleLabel(el).slice(0, 60) };
+  }
+  function resolveTarget(msg, opts = {}) {
+    if (msg.id) {
+      return resolveRegisteredId(msg.id);
+    }
+    if (msg.selector) {
+      let matches = [];
+      try { matches = queryAllDeep(String(msg.selector)); } catch { return { ok: false, code: 'ELEMENT_NOT_FOUND', error: 'invalid selector' }; }
+      if (!matches.length) return { ok: false, code: 'ELEMENT_NOT_FOUND', error: 'element not found' };
+      const vis = matches.filter(isVisible);
+      if (vis.length === 1) return { ok: true, el: vis[0] };
+      if (vis.length > 1) return { ok: false, code: 'AMBIGUOUS_TARGET', candidates: vis.slice(0, 5).map(candidateInfo), error: `selector matched ${vis.length} visible elements` };
+      if (matches.length === 1) return { ok: true, el: matches[0] };
+      return { ok: false, code: 'AMBIGUOUS_TARGET', candidates: matches.slice(0, 5).map(candidateInfo), error: `selector matched ${matches.length} hidden elements` };
+    }
+    if (msg.label) {
+      const q = String(msg.label).trim().toLowerCase();
+      if (!q) return { ok: false, code: 'ELEMENT_NOT_FOUND', error: 'empty label' };
+      const sel = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[contenteditable="true"],[draggable="true"]';
+      let els = [];
+      try { els = queryAllDeep(sel).filter(isVisible); } catch { els = []; }
+      const exact = [];
+      const partial = [];
+      for (const el of els) {
+        const lbl = accessibleLabel(el).toLowerCase();
+        const ph = String((el.getAttribute && el.getAttribute('placeholder')) || '').toLowerCase();
+        const nm = String((el.getAttribute && el.getAttribute('name')) || el.id || '').toLowerCase();
+        if (lbl === q || ph === q || nm === q) exact.push(el);
+        else if (lbl.includes(q) || ph.includes(q) || nm.includes(q)) partial.push(el);
+      }
+      if (exact.length === 1) return { ok: true, el: exact[0] };
+      if (exact.length > 1) return { ok: false, code: 'AMBIGUOUS_TARGET', candidates: exact.slice(0, 5).map(candidateInfo), error: `label matched ${exact.length} exact elements` };
+      if (partial.length === 1) return { ok: true, el: partial[0] };
+      if (partial.length > 1) return { ok: false, code: 'AMBIGUOUS_TARGET', candidates: partial.slice(0, 5).map(candidateInfo), error: `label matched ${partial.length} elements` };
+      return { ok: false, code: 'ELEMENT_NOT_FOUND', error: `no visible element matched label "${msg.label}"` };
+    }
+    if (opts.allowActive) {
+      const act = deepActiveElement() || document.body;
+      return act ? { ok: true, el: act } : { ok: false, code: 'ELEMENT_NOT_FOUND', error: 'no active element' };
+    }
+    return { ok: false, code: 'ELEMENT_NOT_FOUND', error: 'element not found' };
+  }
+  function topViewportRect(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return { ok: false, code: 'COORDINATE_UNSAFE', error: 'no bounding rect' };
+    const r = el.getBoundingClientRect();
+    let x = Number(r.left) || 0;
+    let y = Number(r.top) || 0;
+    const width = Number(r.width) || 0;
+    const height = Number(r.height) || 0;
+    let doc = el.ownerDocument || document;
+    let hops = 0;
+    while (doc && doc !== document && hops < MAX_DEEP_DEPTH) {
+      const win = doc.defaultView;
+      const frame = win && win.frameElement;
+      if (!frame) return { ok: false, code: 'COORDINATE_UNSAFE', error: 'could not resolve parent iframe' };
+      const pDoc = frame.ownerDocument || document;
+      if (hasUnsafeTransform(frame, pDoc)) return { ok: false, code: 'COORDINATE_UNSAFE', error: 'transformed iframe cannot be reliably targeted' };
+      const fr = frame.getBoundingClientRect();
+      let borderL = Number(frame.clientLeft) || 0;
+      let borderT = Number(frame.clientTop) || 0;
+      let padL = 0;
+      let padT = 0;
+      try {
+        const pWin = pDoc.defaultView || window;
+        const st = pWin && pWin.getComputedStyle ? pWin.getComputedStyle(frame) : null;
+        if (st) {
+          const bl = parseFloat(st.borderLeftWidth);
+          const bt = parseFloat(st.borderTopWidth);
+          if (Number.isFinite(bl)) borderL = bl;
+          if (Number.isFinite(bt)) borderT = bt;
+          padL = parseFloat(st.paddingLeft) || 0;
+          padT = parseFloat(st.paddingTop) || 0;
+        }
+      } catch { /* ignore */ }
+      x += (Number(fr.left) || 0) + borderL + padL;
+      y += (Number(fr.top) || 0) + borderT + padT;
+      doc = pDoc;
+      hops++;
+    }
+    if (doc !== document) return { ok: false, code: 'COORDINATE_UNSAFE', error: 'iframe nesting depth exceeded' };
+    return { ok: true, x, y, width, height, cx: x + width / 2, cy: y + height / 2 };
+  }
+  function waitRaf() {
+    if (typeof requestAnimationFrame === 'function') {
+      return new Promise((r) => requestAnimationFrame(() => r()));
+    }
+    return new Promise((r) => setTimeout(r, 16));
+  }
+  function scrollIntoViewDeep(el) {
+    const frames = [];
+    let doc = el && el.ownerDocument;
+    let hops = 0;
+    while (doc && doc !== document && hops < MAX_DEEP_DEPTH) {
+      const win = doc.defaultView;
+      const frame = win && win.frameElement;
+      if (!frame) break;
+      frames.push(frame);
+      doc = frame.ownerDocument || document;
+      hops++;
+    }
+    for (const f of frames.reverse()) {
+      try { f.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch { try { f.scrollIntoView({ block: 'center' }); } catch { /* ignore */ } }
+    }
+    try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch { try { el.scrollIntoView({ block: 'center' }); } catch { /* ignore */ } }
+  }
+  async function prepAction(msg) {
+    const op = String(msg.op || '').toLowerCase();
+    const timeoutMs = Math.max(50, Math.min(30_000, Number(msg.timeoutMs) || 5000));
+    const waitKey = msg.actionId ? String(msg.actionId) : ('p-' + Math.random().toString(36).slice(2, 10));
+    const t0 = Date.now();
+    let cancelled = null;
+    const cancelObj = { cancel: (code) => { cancelled = code || 'ACTION_CANCELLED'; } };
+    __activeWaits.set(waitKey, cancelObj);
+    const checkCancel = () => cancelled ? { ok: false, code: cancelled, error: cancelled === 'PAUSED' ? 'action halted: STOP is active' : 'action cancelled' } : null;
+    let lastErr = { ok: false, code: 'ELEMENT_NOT_FOUND', error: 'element not found' };
+    try {
+      const checkPointer = op === 'click' || op === 'rightclick' || op === 'hover' || op === 'check' || op === 'uncheck' || op === 'drag' || op === 'fill' || op === 'type' || op === 'clear';
+      const checkEnabled = op === 'click' || op === 'check' || op === 'uncheck' || op === 'fill' || op === 'type' || op === 'clear' || op === 'select';
+      const checkDestructive = op === 'click' || op === 'check' || op === 'uncheck' || op === 'drag';
+      while (true) {
+        const ce = checkCancel(); if (ce) return ce;
+        const resolved = resolveTarget(msg, { allowActive: op === 'press' });
+        if (!resolved.ok) {
+          lastErr = resolved;
+          if (resolved.code === 'STALE_ELEMENT' || resolved.code === 'AMBIGUOUS_TARGET') return resolved;
+        } else {
+          const el = resolved.el;
+          if (el.isConnected === false) {
+            return { ok: false, code: 'STALE_ELEMENT', hint: 'Call browser_observe again', error: 'element detached' };
+          }
+          if (!isVisible(el)) {
+            lastErr = { ok: false, code: 'ELEMENT_NOT_VISIBLE', error: 'element is not visible' };
+          } else if (checkEnabled && !isEnabledEl(el)) {
+            lastErr = { ok: false, code: 'ELEMENT_DISABLED', error: 'element is disabled' };
+          } else if (op === 'press') {
+            const dReason = pressDestructiveCheck(el, msg.key || 'Enter');
+            if (dReason) return { ok: false, code: 'DESTRUCTIVE_BLOCKED', error: `Refused destructive/financial key press (${msg.key || 'Enter'} on "${dReason.slice(0, 60)}") -- requires explicit human action` };
+            if (msg.id || msg.selector || msg.label) {
+              try { if (typeof el.focus === 'function') el.focus(); } catch { /* ignore */ }
+            }
+            const pos = topViewportRect(el);
+            return { ok: true, op, tag: String(el.tagName || '').toLowerCase(), x: pos.ok ? pos.cx : 0, y: pos.ok ? pos.cy : 0, destructive: false };
+          } else {
+            scrollIntoViewDeep(el);
+            const r1 = topViewportRect(el);
+            if (!r1.ok) return r1;
+            await waitRaf();
+            const ce2 = checkCancel(); if (ce2) return ce2;
+            const r2 = topViewportRect(el);
+            if (!r2.ok) return r2;
+            const stable = Math.abs(r2.cx - r1.cx) <= 1 && Math.abs(r2.cy - r1.cy) <= 1;
+            if (!stable) {
+              lastErr = { ok: false, code: 'ELEMENT_UNSTABLE', error: 'element position kept moving' };
+            } else {
+              const cx = r2.cx;
+              const cy = r2.cy;
+              let hitRes = null;
+              if (checkPointer) {
+                hitRes = pointCheckDetailAt(cx, cy);
+                if (!hitRes.ok) {
+                  return { ok: false, code: hitRes.crossOriginFrame ? 'COORDINATE_UNSAFE' : 'POINT_CHECK_FAILED', crossOriginFrame: Boolean(hitRes.crossOriginFrame), error: hitRes.reason || 'hit-test failed' };
+                }
+                const hitOk = hitRes.hitEl === el || isComposedDescendant(el, hitRes.hitEl);
+                if (!hitOk) {
+                  lastErr = { ok: false, code: 'ELEMENT_COVERED', coveredBy: shortElDesc(hitRes.hitEl), error: `element is covered by ${shortElDesc(hitRes.hitEl)}` };
+                  if (Date.now() - t0 >= timeoutMs) return lastErr;
+                  await new Promise((r) => setTimeout(r, 50));
+                  continue;
+                }
+              }
+              if (checkDestructive) {
+                const dTarget = destructiveReason(el);
+                const dHit = hitRes && hitRes.destructive ? hitRes.label : '';
+                if (dTarget || dHit) {
+                  return { ok: false, code: 'DESTRUCTIVE_BLOCKED', error: `Refused destructive/financial ${op} ("${(dTarget || dHit).slice(0, 60)}") -- requires explicit human action` };
+                }
+              }
+              const tag = String(el.tagName || '').toLowerCase();
+              const inputType = String((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+              const isCe = Boolean(el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true'));
+              const out = {
+                ok: true,
+                op,
+                id: ensureId(el),
+                x: Math.round(cx),
+                y: Math.round(cy),
+                width: Math.round(r2.width),
+                height: Math.round(r2.height),
+                tag,
+                inputType,
+                isContentEditable: isCe,
+                nativeSetterOnly: tag === 'input' && NATIVE_SETTER_INPUT_TYPES.has(inputType),
+                checked: Boolean(el.checked),
+                sensitive: isSensitiveField(el),
+                destructive: false,
+              };
+              if (op === 'drag') {
+                const dstRes = resolveTarget({ id: msg.to, selector: msg.toSelector });
+                if (!dstRes.ok) return dstRes;
+                const dDst = destructiveReason(dstRes.el);
+                if (dDst) return { ok: false, code: 'DESTRUCTIVE_BLOCKED', error: `Refused destructive/financial drag target ("${dDst.slice(0, 60)}") -- requires explicit human action` };
+                const dr = topViewportRect(dstRes.el);
+                if (!dr.ok) return dr;
+                out.toId = ensureId(dstRes.el);
+                out.toX = Math.round(dr.cx);
+                out.toY = Math.round(dr.cy);
+              }
+              return out;
+            }
+          }
+        }
+        if (Date.now() - t0 >= timeoutMs) return lastErr;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    } finally {
+      __activeWaits.delete(waitKey);
+    }
   }
   function isHostAllowedForContent(rawUrl, msg) {
     if (!G) return /^https?:\/\//i.test(String(rawUrl || ''));
@@ -763,28 +1117,10 @@
       else if (op === 'select') { if (!el) return { ok: false, error: 'element not found' }; el.value = String(msg.value == null ? '' : msg.value); el.dispatchEvent(new Event('change', { bubbles: true })); }
       else if (op === 'press') {
         const key = String(msg.key || 'Enter');
-        const kLow = key.toLowerCase();
         const node = el || deepActiveElement() || document.body;
-        if (kLow === 'enter' || key === ' ' || kLow === 'space' || kLow === 'spacebar') {
-          const dReason = destructiveReason(node);
-          if (dReason) {
-            return { ok: false, error: `Refused destructive/financial key press (${key} on "${dReason.slice(0, 60)}") -- requires explicit human action` };
-          }
-          try {
-            const form = node.form || (node.closest && node.closest('form'));
-            if (form) {
-              const submitSel = 'button[type="submit"],button:not([type]),input[type="submit"]';
-              const directSubmits = form.querySelectorAll ? [...form.querySelectorAll(submitSel)] : [];
-              const deepSubmits = queryAllDeep(submitSel, form);
-              const submits = [...new Set([...directSubmits, ...deepSubmits])];
-              for (const sb of submits) {
-                const sr = destructiveReason(sb);
-                if (sr) {
-                  return { ok: false, error: `Refused destructive/financial form submit via ${key} ("${sr.slice(0, 60)}") -- requires explicit human action` };
-                }
-              }
-            }
-          } catch { /* ignore */ }
+        const dReason = pressDestructiveCheck(node, key);
+        if (dReason) {
+          return { ok: false, code: 'DESTRUCTIVE_BLOCKED', error: `Refused destructive/financial key press (${key} on "${dReason.slice(0, 60)}") -- requires explicit human action` };
         }
         node.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
         node.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
@@ -944,6 +1280,79 @@
     if (msg.type === 'oub-batch') { runBatch(msg.steps, msg.settleMs, { scopeHosts: msg.scopeHosts, freeBrowse: msg.freeBrowse }).then((r) => sendResponse(r)); return true; }
     if (msg.type === 'oub-point-check') {
       sendResponse(pointCheckAt(msg.x, msg.y));
+      return false;
+    }
+    if (msg.type === 'oub-prep-action') {
+      prepAction(msg).then((r) => sendResponse(r));
+      return true;
+    }
+    if (msg.type === 'oub-select-all') {
+      const r = msg.id ? resolveRegisteredId(msg.id) : resolveTarget(msg, { allowActive: true });
+      if (!r.ok) { sendResponse(r); return false; }
+      const el = r.el;
+      try {
+        el.focus();
+        if (typeof el.select === 'function') el.select();
+        else if (el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true')) {
+          const doc = el.ownerDocument || document;
+          const win = doc.defaultView || window;
+          const range = doc.createRange();
+          range.selectNodeContents(el);
+          const sel = win.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        sendResponse({ ok: true });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+      return false;
+    }
+    if (msg.type === 'oub-caret-end') {
+      const r = msg.id ? resolveRegisteredId(msg.id) : resolveTarget(msg, { allowActive: true });
+      if (!r.ok) { sendResponse(r); return false; }
+      const el = r.el;
+      try {
+        el.focus();
+        if (typeof el.setSelectionRange === 'function' && typeof el.value === 'string') {
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        } else if (el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true')) {
+          const doc = el.ownerDocument || document;
+          const win = doc.defaultView || window;
+          const range = doc.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          const sel = win.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        sendResponse({ ok: true });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+      return false;
+    }
+    if (msg.type === 'oub-native-set') {
+      const r = msg.id ? resolveRegisteredId(msg.id) : resolveTarget(msg);
+      if (!r.ok) { sendResponse(r); return false; }
+      try {
+        setInputValue(r.el, String(msg.value == null ? '' : msg.value));
+        sendResponse({ ok: true, method: 'dom', trusted: false, nativeSetter: true });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+      return false;
+    }
+    if (msg.type === 'oub-check-value') {
+      const r = msg.id ? resolveRegisteredId(msg.id) : resolveTarget(msg);
+      if (!r.ok) { sendResponse(r); return false; }
+      const el = r.el;
+      if (msg.kind === 'checked') {
+        const cur = Boolean(el.checked);
+        const want = Boolean(msg.expected);
+        sendResponse({ ok: cur === want, checked: cur, changed: true });
+        return false;
+      }
+      const isCe = Boolean(el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true'));
+      const raw = isCe ? textOf(el) : (el.value === undefined || el.value === null ? '' : String(el.value));
+      const norm = (s) => String(s || '').replace(/\r\n/g, '\n');
+      const ok = norm(raw) === norm(msg.expected == null ? '' : msg.expected);
+      sendResponse({ ok, sensitive: isSensitiveField(el), actualLen: raw.length });
       return false;
     }
     if (msg.type === 'oub-act') { sendResponse(performAct(msg)); return false; }

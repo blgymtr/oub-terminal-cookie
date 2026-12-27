@@ -111,3 +111,21 @@ Summary: **10 passed, 8 failed** (total 18).
 3. **Missing `ExtBridge` methods:** `mcp/browser-mcp.js` calls `extBridge.broadcastWs(...)` and `extBridge.setPaused(...)`, which do not exist on `mcp/extbridge.js` (triggers runtime `TypeError` when `browser_target` calls `set-scope`/`switch`/`pause`/`resume`).
 4. **Rate fuse pacing:** `extension/background.js` enforces 25 write ops / 10s and 8 navigations / 10s. The harness groups scenarios onto 4 fixture pages and uses a 18-writes/10.5s `WritePacer` so tests measure feature behavior rather than tripping the safety fuse (scenario 13 latency includes that wait).
 5. **Playwright / Chromium discovery:** No npm packages are installed in this repository. `test/e2e/run.mjs` reads `PLAYWRIGHT_PATH` and `CHROMIUM_PATH` from the environment and fails cleanly with instructions if Playwright is missing (never silently skips).
+
+## 5. FAZ 2 Real CDP Input Engine Benchmark (`e217a0e` vs FAZ 2)
+
+Measured on the same machine (Windows, Node.js `v24.22.3`, `--headless=new`, real unpacked extension over `/ext-ws`) using `node test/e2e/bench-faz2.mjs --reps 50` (1 warm-up discarded, 50 timed calls per operation, paced at 20 writes / 10.4s to respect the 25-writes/10s safety fuse).
+
+The `e217a0e` baseline ran against a clean detached temporary `git worktree` of commit `e217a0e` (synthetic DOM `el.click()` / setter / `KeyboardEvent`); the FAZ 2 measurement ran against the final real CDP `Input.*` engine with auto-wait, `rAF x2` stability check, hit-testing, and read-back verification.
+
+| Op | `e217a0e` p50 | `e217a0e` p95 | `e217a0e` min..max | FAZ 2 p50 | FAZ 2 p95 | FAZ 2 min..max | Failures (both) |
+|---|---|---|---|---|---|---|---|
+| `click` | `2.76ms` | `4.70ms` | `2.20..6.00ms` | `13.80ms` | `15.49ms` | `7.89..62.18ms` | `0 / 50` |
+| `fill` | `2.95ms` | `5.86ms` | `2.13..6.17ms` | `14.46ms` | `21.17ms` | `11.27..21.49ms` | `0 / 50` |
+| `press` | `2.39ms` | `3.76ms` | `2.13..5.19ms` | `3.29ms` | `5.46ms` | `2.67..5.57ms` | `0 / 50` |
+
+Notes:
+- Expected overhead on `click`/`fill` (~11ms median) comes from real `rAF x2` stability, top-viewport hit-testing across Shadow DOM / same-origin iframes, CDP `Input.dispatchMouseEvent` / `Input.insertText`, and `fill` read-back verification, delivering `isTrusted === true` events while keeping `press` at `3.29ms` p50.
+- `test/e2e/run.mjs` harness fixes approved for FAZ 2 (zero assertion weakening):
+  - `14. drag-and-drop`: removed the old `browser_eval` hack that wrote fake `data-oub-id` attributes (incompatible with `EVAL_DISABLED` and FAZ 2's isolated-world element registry); now calls `browser_act` with `selector: '#drag-src', toSelector: '#drop-zone'` and keeps `!rDrag.isError && st.dropped >= 1`.
+  - `16. js-dialog`: registers a temporary no-op `page.on('dialog', holdDialog)` inside `record('16. js-dialog', ...)` (removed in `finally`) so Playwright's internal CDP client stops auto-dismissing `prompt()` before the extension's `browser_handle_dialog` accepts it; keeps `!handleRes.isError && dlgState === 'prompt:hello-oub'`.

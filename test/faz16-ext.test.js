@@ -63,6 +63,7 @@ function createBgHarness(initialStorage = {}, opts = {}) {
   const onStartup = makeEvent();
   const onAlarm = makeEvent();
   const onDetach = makeEvent();
+  const onEvent = makeEvent();
   const onTabRemoved = makeEvent();
   const onTabUpdated = makeEvent();
   const onTabActivated = makeEvent();
@@ -138,6 +139,7 @@ function createBgHarness(initialStorage = {}, opts = {}) {
       attach: opts.debuggerAttach || (async () => {}),
       detach: opts.debuggerDetach || (async () => {}),
       sendCommand: opts.debuggerSendCommand || (async () => ({})),
+      onEvent,
       onDetach,
     },
   };
@@ -205,6 +207,7 @@ function createBgHarness(initialStorage = {}, opts = {}) {
     onInstalled,
     onStartup,
     onDetach,
+    onEvent,
     panelMessages,
     FakeWebSocket,
     dispatchRuntimeMsg,
@@ -859,6 +862,7 @@ test('FAZ1.6-6a: cdpSend times out cleanly instead of hanging forever when debug
     debuggerSendCommand: () => new Promise(() => { /* never resolves */ }),
   });
   try {
+    h.onEvent.fire({ tabId: 1 }, 'Page.javascriptDialogOpening', { type: 'alert', message: 'hi', defaultPrompt: '', url: 'https://app.acme.example/' });
     const t0 = Date.now();
     const res = await Promise.race([
       h.ctx.runDriveOp(

@@ -459,6 +459,7 @@ async function sendHeartbeat() {
       paused: Boolean(cfg.paused),
       sinks: cfg.sinks | 0,
       endpoints: cfg.endpoints | 0,
+      openDialogs: openDialogsList(),
     });
     if (r && r.ok) {
       const mergedCfg = await applyHubStatePayload(cfg, r, host, jarKey === 'incognito');
@@ -887,6 +888,7 @@ async function connectExtWs(cfgIn) {
         paused: Boolean(c.paused),
         sinks: c.sinks | 0,
         endpoints: c.endpoints | 0,
+        openDialogs: openDialogsList(),
       }));
     } catch { try { ws.close(); } catch { /* ignore */ } }
   });
@@ -910,7 +912,7 @@ async function connectExtWs(cfgIn) {
             const jk = jarKeyForTab(tb);
             let h = cur.lastHost || '';
             if (tb && tb.url && /^https?:\/\//i.test(tb.url)) { try { h = new URL(tb.url).hostname; } catch { /* ignore */ } }
-            __extWs.send(JSON.stringify({ t: 'ext-ping', ts: Date.now(), account: accountForJar(cur, jk), host: h }));
+            __extWs.send(JSON.stringify({ t: 'ext-ping', ts: Date.now(), account: accountForJar(cur, jk), host: h, openDialogs: openDialogsList() }));
           } catch { /* ignore */ }
         }, 18_000);
       }
@@ -1064,7 +1066,7 @@ if (chrome.tabs && chrome.tabs.onActivated) {
           const tb = await getActiveTab();
           let h = c.lastHost || '';
           if (tb && tb.url && /^https?:\/\//i.test(tb.url)) { try { h = new URL(tb.url).hostname; } catch { /* ignore */ } }
-          __extWs.send(JSON.stringify({ t: 'ext-heartbeat', account: accountForJar(c, jarKeyForTab(tb)), host: h, paused: Boolean(c.paused), sinks: c.sinks | 0, endpoints: c.endpoints | 0 }));
+          __extWs.send(JSON.stringify({ t: 'ext-heartbeat', account: accountForJar(c, jarKeyForTab(tb)), host: h, paused: Boolean(c.paused), sinks: c.sinks | 0, endpoints: c.endpoints | 0, openDialogs: openDialogsList() }));
         } catch { sendHeartbeat(); }
       } else {
         sendHeartbeat();
@@ -1086,9 +1088,22 @@ setInterval(() => {
   if (__extWsReady) sendHeartbeat();
 }, 15_000);
 
-// ---- Active-agent helpers (OUB-COOKIE v2.0): SoM screenshot, batch, wait, tabs, REB-lite telemetry. ----
+// ---- Active-agent helpers (OUB-COOKIE v2.1): CDP Input engine, dialogs, SoM, batch, wait, tabs. ----
 const __cdpTimers = new Map();
+const __cdpAttachedTabs = new Set();
+const __openDialogs = new Map();   // tabId -> { tabId, type, message, defaultPrompt, url, openedAt }
+const __dialogWaiters = new Map(); // tabId -> Set(fn)
+const __dragWaiters = new Map();   // tabId -> Set(fn)
 const DEFAULT_OP_TIMEOUT_MS = 6000;
+const CDP_INPUT_OPS = new Set(['click', 'rightclick', 'hover', 'press', 'type', 'fill', 'clear', 'check', 'uncheck', 'drag']);
+function openDialogsList() {
+  return [...__openDialogs.values()];
+}
+function pushDialogsState() {
+  if (__extWs && __extWs.readyState === WebSocket.OPEN) {
+    try { __extWs.send(JSON.stringify({ t: 'ext-dialogs', openDialogs: openDialogsList() })); } catch { /* ignore */ }
+  }
+}
 function withTimeout(promise, ms, label) {
   const limit = Math.max(50, Number(ms) || DEFAULT_OP_TIMEOUT_MS);
   let timer = null;
@@ -1110,28 +1125,86 @@ function clearCdpTimer(tabId) {
   if (prev) { clearTimeout(prev); __cdpTimers.delete(tabId); }
 }
 async function cdpAttach(tabId, timeoutMs = DEFAULT_OP_TIMEOUT_MS) {
-  try {
-    await withTimeout(chrome.debugger.attach({ tabId }, '1.3'), timeoutMs, 'debugger.attach');
-  } catch (e) {
-    if (/timed out/i.test(String((e && e.message) || e))) throw e;
-    /* already attached */
+  let freshlyAttached = false;
+  if (!__cdpAttachedTabs.has(tabId)) {
+    try {
+      await withTimeout(chrome.debugger.attach({ tabId }, '1.3'), timeoutMs, 'debugger.attach');
+      freshlyAttached = true;
+      __cdpAttachedTabs.add(tabId);
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (/timed out/i.test(msg)) throw e;
+      if (/another debugger|already attached/i.test(msg)) {
+        const err = new Error(`Debugger unavailable (is DevTools open on tab ${tabId}?): ${msg}`);
+        err.code = 'DEBUGGER_UNAVAILABLE';
+        throw err;
+      }
+      const err = new Error(`Debugger attach failed: ${msg}`);
+      err.code = 'DEBUGGER_UNAVAILABLE';
+      throw err;
+    }
+  }
+  if (freshlyAttached) {
+    try {
+      await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Page.enable', {}), Math.min(3000, timeoutMs), 'CDP Page.enable');
+    } catch { /* non-fatal on minimal test mocks */ }
   }
   clearCdpTimer(tabId);
   const t = setTimeout(() => {
     __cdpTimers.delete(tabId);
+    __cdpAttachedTabs.delete(tabId);
     chrome.debugger.detach({ tabId }).catch(() => {});
   }, 20_000);
   __cdpTimers.set(tabId, t);
 }
+if (chrome.debugger && chrome.debugger.onEvent) {
+  chrome.debugger.onEvent.addListener((source, method, params) => {
+    const tabId = source && typeof source.tabId === 'number' ? source.tabId : -1;
+    if (tabId < 0) return;
+    if (method === 'Page.javascriptDialogOpening') {
+      const dlg = {
+        tabId,
+        type: String((params && params.type) || 'alert'),
+        message: String((params && params.message) || '').slice(0, 500),
+        defaultPrompt: String((params && params.defaultPrompt) || '').slice(0, 200),
+        url: String((params && params.url) || '').slice(0, 400),
+        openedAt: Date.now(),
+      };
+      __openDialogs.set(tabId, dlg);
+      const waiters = __dialogWaiters.get(tabId);
+      if (waiters) {
+        for (const fn of [...waiters]) { waiters.delete(fn); try { fn(dlg); } catch { /* ignore */ } }
+      }
+      pushDialogsState();
+    } else if (method === 'Page.javascriptDialogClosed') {
+      __openDialogs.delete(tabId);
+      pushDialogsState();
+    } else if (method === 'Input.dragIntercepted') {
+      const waiters = __dragWaiters.get(tabId);
+      if (waiters) {
+        const data = params && params.data ? params.data : null;
+        for (const fn of [...waiters]) { waiters.delete(fn); try { fn(data); } catch { /* ignore */ } }
+      }
+    }
+  });
+}
 if (chrome.debugger && chrome.debugger.onDetach) {
   chrome.debugger.onDetach.addListener((source) => {
-    if (source && typeof source.tabId === 'number') clearCdpTimer(source.tabId);
+    if (source && typeof source.tabId === 'number') {
+      clearCdpTimer(source.tabId);
+      __cdpAttachedTabs.delete(source.tabId);
+      __openDialogs.delete(source.tabId);
+      pushDialogsState();
+    }
   });
 }
 if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
     __tabLastHost.delete(tabId);
     clearCdpTimer(tabId);
+    __cdpAttachedTabs.delete(tabId);
+    __openDialogs.delete(tabId);
+    pushDialogsState();
   });
 }
 if (chrome.tabs && chrome.tabs.onUpdated) {
@@ -1184,17 +1257,225 @@ async function cdpEvaluate(tabId, expression, timeoutMs = DEFAULT_OP_TIMEOUT_MS)
   if (r && r.exceptionDetails) return { ok: false, error: String((r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text || 'exception').slice(0, 300) };
   return { ok: true, value: r && r.result ? r.result.value : null };
 }
-async function cdpTrustedClick(tabId, x, y, timeoutMs = DEFAULT_OP_TIMEOUT_MS, actionCtx = null) {
-  await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 }, timeoutMs);
+const KEY_DEFS = Object.freeze({
+  enter: { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r' },
+  tab: { key: 'Tab', code: 'Tab', keyCode: 9 },
+  escape: { key: 'Escape', code: 'Escape', keyCode: 27 },
+  esc: { key: 'Escape', code: 'Escape', keyCode: 27 },
+  backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8 },
+  delete: { key: 'Delete', code: 'Delete', keyCode: 46 },
+  space: { key: ' ', code: 'Space', keyCode: 32, text: ' ' },
+  arrowup: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+  arrowdown: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+  arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+  arrowright: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+  home: { key: 'Home', code: 'Home', keyCode: 36 },
+  end: { key: 'End', code: 'End', keyCode: 35 },
+  pageup: { key: 'PageUp', code: 'PageUp', keyCode: 33 },
+  pagedown: { key: 'PageDown', code: 'PageDown', keyCode: 34 },
+});
+const MOD_KEYS = Object.freeze({
+  alt: { bit: 1, key: 'Alt', code: 'AltLeft', keyCode: 18 },
+  ctrl: { bit: 2, key: 'Control', code: 'ControlLeft', keyCode: 17 },
+  control: { bit: 2, key: 'Control', code: 'ControlLeft', keyCode: 17 },
+  meta: { bit: 4, key: 'Meta', code: 'MetaLeft', keyCode: 91 },
+  cmd: { bit: 4, key: 'Meta', code: 'MetaLeft', keyCode: 91 },
+  shift: { bit: 8, key: 'Shift', code: 'ShiftLeft', keyCode: 16 },
+});
+function parseKeyCombo(rawKey) {
+  const s = String(rawKey || 'Enter');
+  if (s === ' ') return { modifiers: 0, modList: [], spec: KEY_DEFS.space };
+  const parts = s.includes('+') && s.length > 1 ? s.split('+').map((x) => x.trim()).filter(Boolean) : [s];
+  let modifiers = 0;
+  const modList = [];
+  const mainRaw = parts.pop() || 'Enter';
+  for (const p of parts) {
+    const m = MOD_KEYS[p.toLowerCase()];
+    if (m && !(modifiers & m.bit)) { modifiers |= m.bit; modList.push(m); }
+  }
+  const low = mainRaw.toLowerCase();
+  if (Object.hasOwn(KEY_DEFS, low)) {
+    return { modifiers, modList, spec: KEY_DEFS[low] };
+  }
+  if (mainRaw.length === 1) {
+    const cc = mainRaw.toUpperCase().charCodeAt(0);
+    const isLetter = /^[a-zA-Z]$/.test(mainRaw);
+    const isDigit = /^[0-9]$/.test(mainRaw);
+    return {
+      modifiers,
+      modList,
+      spec: {
+        key: mainRaw,
+        code: isLetter ? `Key${mainRaw.toUpperCase()}` : (isDigit ? `Digit${mainRaw}` : ''),
+        keyCode: cc,
+        text: (modifiers & 2 || modifiers & 4) ? undefined : mainRaw,
+      },
+    };
+  }
+  return { modifiers, modList, spec: { key: mainRaw, code: mainRaw, keyCode: 0 } };
+}
+function raceDialogOpen(tabId, promise) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onDlg = (dlg) => {
+      if (settled) return;
+      settled = true;
+      resolve({ dialogOpened: { type: dlg.type, message: dlg.message, defaultPrompt: dlg.defaultPrompt } });
+    };
+    if (!__dialogWaiters.has(tabId)) __dialogWaiters.set(tabId, new Set());
+    const set = __dialogWaiters.get(tabId);
+    set.add(onDlg);
+    Promise.resolve(promise).then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        set.delete(onDlg);
+        resolve({ value: val, dialogOpened: null });
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        set.delete(onDlg);
+        reject(err);
+      }
+    );
+  });
+}
+async function cdpCheckedSend(tabId, method, params, timeoutMs, actionCtx) {
+  const preCfg = await getCfg();
+  const liveErr = checkActionLive(actionCtx, preCfg);
+  if (liveErr) return { aborted: true, error: liveErr };
+  const val = await cdpSend(tabId, method, params, timeoutMs);
+  return { aborted: false, value: val };
+}
+async function cdpClickAt(tabId, x, y, button = 'left', timeoutMs = DEFAULT_OP_TIMEOUT_MS, actionCtx = null) {
+  const mv = await cdpCheckedSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 }, timeoutMs, actionCtx);
+  if (mv.aborted) return mv.error;
   const preCfg = await getCfg();
   const liveErr = checkActionLive(actionCtx, preCfg);
   if (liveErr) return liveErr;
+  let dialogOpened = null;
+  let pressed = false;
   try {
-    await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }, timeoutMs);
+    pressed = true;
+    const res = await raceDialogOpen(tabId, cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: 1 }, timeoutMs));
+    if (res.dialogOpened) dialogOpened = res.dialogOpened;
   } finally {
-    await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }, Math.min(2000, timeoutMs)).catch(() => {});
+    if (pressed && !dialogOpened) {
+      const rel = await raceDialogOpen(tabId, cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: 1 }, Math.min(2000, timeoutMs))).catch(() => null);
+      if (rel && rel.dialogOpened) dialogOpened = rel.dialogOpened;
+    }
   }
-  return { ok: true };
+  if (!dialogOpened && __openDialogs.has(tabId)) {
+    const dlg = __openDialogs.get(tabId);
+    dialogOpened = { type: dlg.type, message: dlg.message, defaultPrompt: dlg.defaultPrompt };
+  }
+  const out = { ok: true, trusted: true, method: 'cdp' };
+  if (dialogOpened) out.dialogOpened = dialogOpened;
+  return out;
+}
+async function cdpTrustedClick(tabId, x, y, timeoutMs = DEFAULT_OP_TIMEOUT_MS, actionCtx = null) {
+  return cdpClickAt(tabId, x, y, 'left', timeoutMs, actionCtx);
+}
+async function cdpPressCombo(tabId, rawKey, timeoutMs = DEFAULT_OP_TIMEOUT_MS, actionCtx = null) {
+  const { modifiers, modList, spec } = parseKeyCombo(rawKey);
+  const pressedMods = [];
+  let mainPressed = false;
+  let dialogOpened = null;
+  try {
+    for (const m of modList) {
+      const r = await cdpCheckedSend(tabId, 'Input.dispatchKeyEvent', { type: 'rawKeyDown', key: m.key, code: m.code, windowsVirtualKeyCode: m.keyCode, nativeVirtualKeyCode: m.keyCode, modifiers }, timeoutMs, actionCtx);
+      if (r.aborted) return r.error;
+      pressedMods.push(m);
+    }
+    const preCfg = await getCfg();
+    const liveErr = checkActionLive(actionCtx, preCfg);
+    if (liveErr) return liveErr;
+    const kdParams = {
+      type: spec.text ? 'keyDown' : 'rawKeyDown',
+      key: spec.key,
+      code: spec.code,
+      windowsVirtualKeyCode: spec.keyCode,
+      nativeVirtualKeyCode: spec.keyCode,
+      modifiers,
+    };
+    if (spec.text) {
+      kdParams.text = spec.text;
+      kdParams.unmodifiedText = spec.text;
+    }
+    mainPressed = true;
+    const kdRes = await raceDialogOpen(tabId, cdpSend(tabId, 'Input.dispatchKeyEvent', kdParams, timeoutMs));
+    if (kdRes.dialogOpened) dialogOpened = kdRes.dialogOpened;
+  } finally {
+    if (!dialogOpened) {
+      if (mainPressed) {
+        await cdpSend(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: spec.key, code: spec.code, windowsVirtualKeyCode: spec.keyCode, nativeVirtualKeyCode: spec.keyCode, modifiers }, Math.min(1500, timeoutMs)).catch(() => {});
+      }
+      for (const m of pressedMods.reverse()) {
+        await cdpSend(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: m.key, code: m.code, windowsVirtualKeyCode: m.keyCode, nativeVirtualKeyCode: m.keyCode, modifiers: 0 }, Math.min(1500, timeoutMs)).catch(() => {});
+      }
+    }
+  }
+  if (!dialogOpened && __openDialogs.has(tabId)) {
+    const dlg = __openDialogs.get(tabId);
+    dialogOpened = { type: dlg.type, message: dlg.message, defaultPrompt: dlg.defaultPrompt };
+  }
+  const out = { ok: true, trusted: true, method: 'cdp' };
+  if (dialogOpened) out.dialogOpened = dialogOpened;
+  return out;
+}
+async function cdpDragBetween(tabId, x1, y1, x2, y2, timeoutMs = DEFAULT_OP_TIMEOUT_MS, actionCtx = null) {
+  let interceptEnabled = false;
+  let dragData = null;
+  let dropped = false;
+  let mouseDown = false;
+  if (!__dragWaiters.has(tabId)) __dragWaiters.set(tabId, new Set());
+  const dSet = __dragWaiters.get(tabId);
+  let onDrag = null;
+  const dragP = new Promise((resolve) => {
+    onDrag = (data) => resolve(data);
+    dSet.add(onDrag);
+  });
+  try {
+    await cdpSend(tabId, 'Input.setInterceptDrags', { enabled: true }, Math.min(2000, timeoutMs)).then(() => { interceptEnabled = true; }).catch(() => {});
+    const mv1 = await cdpCheckedSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: x1, y: y1, button: 'none', clickCount: 0 }, timeoutMs, actionCtx);
+    if (mv1.aborted) return mv1.error;
+    const md = await cdpCheckedSend(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: x1, y: y1, button: 'left', clickCount: 1 }, timeoutMs, actionCtx);
+    if (md.aborted) return md.error;
+    mouseDown = true;
+    const mvStep = await cdpCheckedSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: x1 + 12, y: y1 + 6, button: 'left', buttons: 1, clickCount: 1 }, timeoutMs, actionCtx);
+    if (mvStep.aborted) return mvStep.error;
+    const mv2 = await cdpCheckedSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: x2, y: y2, button: 'left', buttons: 1, clickCount: 1 }, timeoutMs, actionCtx);
+    if (mv2.aborted) return mv2.error;
+
+    if (interceptEnabled) {
+      dragData = await Promise.race([
+        dragP,
+        new Promise((r) => setTimeout(() => r(null), 250)),
+      ]);
+    }
+    if (dragData) {
+      const de = await cdpCheckedSend(tabId, 'Input.dispatchDragEvent', { type: 'dragEnter', x: x2, y: y2, data: dragData }, timeoutMs, actionCtx);
+      if (de.aborted) return de.error;
+      const dov = await cdpCheckedSend(tabId, 'Input.dispatchDragEvent', { type: 'dragOver', x: x2, y: y2, data: dragData }, timeoutMs, actionCtx);
+      if (dov.aborted) return dov.error;
+      const drp = await cdpCheckedSend(tabId, 'Input.dispatchDragEvent', { type: 'drop', x: x2, y: y2, data: dragData }, timeoutMs, actionCtx);
+      if (drp.aborted) return drp.error;
+      dropped = true;
+    }
+    return { ok: true, trusted: true, method: 'cdp', html5Drag: Boolean(dragData) };
+  } finally {
+    if (onDrag) dSet.delete(onDrag);
+    if (dragData && !dropped) {
+      await cdpSend(tabId, 'Input.dispatchDragEvent', { type: 'dragCancel', x: x2, y: y2, data: dragData }, Math.min(1500, timeoutMs)).catch(() => {});
+    }
+    if (mouseDown) {
+      await cdpSend(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: x2, y: y2, button: 'left', clickCount: 1 }, Math.min(1500, timeoutMs)).catch(() => {});
+    }
+    if (interceptEnabled) {
+      await cdpSend(tabId, 'Input.setInterceptDrags', { enabled: false }, Math.min(1500, timeoutMs)).catch(() => {});
+    }
+  }
 }
 async function cdpTypeText(tabId, text, timeoutMs = DEFAULT_OP_TIMEOUT_MS) {
   await cdpSend(tabId, 'Input.insertText', { text: String(text == null ? '' : text) }, timeoutMs);
@@ -1267,7 +1548,7 @@ function requestSidePanelConfirmEx(op, summary, host, actionCtx = null) {
       __pendingConfirms.delete(id);
       if (actionCtx && actionCtx.confirmId === id) actionCtx.confirmId = null;
       broadcastPanel({ type: 'oub-confirm-cleared', id });
-      const expired = Boolean(actionCtx && Date.now() >= actionCtx.deadline);
+      const expired = Boolean(actionCtx && (Date.now() >= actionCtx.deadline || (Number.isFinite(actionCtx.deadline) && waitMs === remMs)));
       if (expired && actionCtx) { actionCtx.cancelled = true; actionCtx.cancelCode = 'ACTION_EXPIRED'; }
       resolve({ allowed: false, code: expired ? 'ACTION_EXPIRED' : 'CONFIRM_TIMEOUT', error: expired ? 'Action TTL expired before operator approval' : `Operator denied or timed out confirmation for ${op}` });
     }, waitMs);
@@ -1528,8 +1809,18 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
   const u = new URL(tab.url);
   const effectiveAllowContent = auth.allowContent;
   const opTimeoutMs = (Number.isFinite(Number(q.timeoutMs)) && Number(q.timeoutMs) > 0)
-    ? Math.min(20_000, Number(q.timeoutMs))
+    ? Math.min(30_000, Number(q.timeoutMs))
     : DEFAULT_OP_TIMEOUT_MS;
+
+  // Reject other drive ops immediately while a JS dialog is open on this tab (never hang!).
+  if (op !== 'dialog' && __openDialogs.has(tab.id)) {
+    return {
+      ok: false,
+      code: 'DIALOG_OPEN',
+      dialog: __openDialogs.get(tab.id),
+      error: 'A JavaScript dialog is open on this tab; call browser_handle_dialog first',
+    };
+  }
 
   try {
     if (op === 'observe') {
@@ -1767,10 +2058,25 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       return { ok: true, op, count: files.length, selector: sel };
     }
     if (op === 'dialog') {
-      const params = { accept: q.accept !== false };
+      const dlg = __openDialogs.get(tab.id);
+      if (!dlg) {
+        return { ok: false, code: 'NO_DIALOG', error: 'No JavaScript dialog is currently open on this tab' };
+      }
+      const accept = q.accept !== false;
+      if (accept && OubG.DESTRUCTIVE_CLICK_RE.test(String(dlg.message || ''))) {
+        const cfm = await requestSidePanelConfirmEx('dialog-accept', `Accept destructive ${dlg.type}: ${String(dlg.message || '').slice(0, 100)}`, auth.host, actionCtx);
+        if (!cfm.allowed) return { ok: false, code: cfm.code, error: cfm.error };
+        const freshCfg = await getCfg();
+        const liveErr = checkActionLive(actionCtx, freshCfg);
+        if (liveErr) return liveErr;
+        if (!__openDialogs.has(tab.id)) return { ok: false, code: 'NO_DIALOG', error: 'Dialog closed while waiting for confirmation' };
+      }
+      const params = { accept };
       if (typeof q.promptText === 'string') params.promptText = q.promptText;
       await cdpSend(tab.id, 'Page.handleJavaScriptDialog', params, opTimeoutMs);
-      return { ok: true, op, accept: params.accept };
+      __openDialogs.delete(tab.id);
+      pushDialogsState();
+      return { ok: true, op, accept, dialog: dlg };
     }
     if (op === 'resize') {
       const width = Math.max(320, Math.min(3840, Math.round(Number(q.width) || 1280)));
@@ -1790,6 +2096,98 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
     }
     if (op === 'hud') return await sendTabMessageTimed(tab.id, { type: 'oub-hud', show: q.show !== false, text: q.text || 'active', ms: q.ms }, opTimeoutMs, 'hud');
     if (op === 'mail') return await sendTabMessageTimed(tab.id, { type: 'oub-mail' }, opTimeoutMs, 'mail');
+    if (CDP_INPUT_OPS.has(op)) {
+      const prepTimeout = (Number.isFinite(Number(q.timeoutMs)) && Number(q.timeoutMs) > 0)
+        ? Math.max(50, Math.min(30_000, Number(q.timeoutMs)))
+        : 5000;
+      const prepOuterMs = prepTimeout + (prepTimeout >= 300 ? 2500 : 500);
+      const prep = await sendTabMessageTimed(tab.id, {
+        type: 'oub-prep-action',
+        op,
+        id: q.id || '',
+        selector: q.selector || '',
+        label: q.label || '',
+        to: q.to || '',
+        toSelector: q.toSelector || '',
+        key: q.key || 'Enter',
+        timeoutMs: prepTimeout,
+        actionId: actionCtx.id,
+      }, prepOuterMs, `prep ${op}`);
+      if (!prep || !prep.ok) {
+        return prep || { ok: false, code: 'ELEMENT_NOT_FOUND', error: `prep failed for ${op}` };
+      }
+      // Special HTML5 input types (date, range, color, time, etc.) use native prototype setter explicitly tagged dom/untrusted.
+      if ((op === 'fill' || op === 'clear') && prep.nativeSetterOnly) {
+        const ns = await sendTabMessageTimed(tab.id, { type: 'oub-native-set', id: prep.id, value: op === 'clear' ? '' : (q.value == null ? '' : String(q.value)) }, opTimeoutMs, 'native-set');
+        return ns && ns.ok ? { ok: true, op, method: 'dom', trusted: false, nativeSetter: true } : (ns || { ok: false, method: 'dom', trusted: false, error: 'native-set failed' });
+      }
+      try {
+        await cdpAttach(tab.id, opTimeoutMs);
+      } catch (e) {
+        if (q.fallbackDom === true) {
+          const domRes = await sendTabMessageTimed(tab.id, {
+            type: 'oub-act',
+            op,
+            id: prep.id || q.id || '',
+            selector: q.selector || '',
+            label: q.label || '',
+            value: q.value,
+            key: q.key,
+            to: prep.toId || q.to || '',
+            toSelector: q.toSelector || '',
+            scopeHosts: Array.isArray(cfg.scopeHosts) ? cfg.scopeHosts : [],
+            freeBrowse: cfg.freeBrowse === true,
+          }, opTimeoutMs, `fallback dom ${op}`);
+          return domRes ? { ...domRes, trusted: false, method: 'dom' } : { ok: false, trusted: false, method: 'dom', error: 'DOM fallback failed' };
+        }
+        return { ok: false, code: (e && e.code) || 'DEBUGGER_UNAVAILABLE', trusted: false, method: 'cdp', error: String((e && e.message) || e) };
+      }
+      if (op === 'click') return await cdpClickAt(tab.id, prep.x, prep.y, 'left', opTimeoutMs, actionCtx);
+      if (op === 'rightclick') return await cdpClickAt(tab.id, prep.x, prep.y, 'right', opTimeoutMs, actionCtx);
+      if (op === 'hover') {
+        const mv = await cdpCheckedSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: prep.x, y: prep.y, button: 'none', clickCount: 0 }, opTimeoutMs, actionCtx);
+        return mv.aborted ? mv.error : { ok: true, op, trusted: true, method: 'cdp' };
+      }
+      if (op === 'press') return await cdpPressCombo(tab.id, q.key || 'Enter', opTimeoutMs, actionCtx);
+      if (op === 'drag') return await cdpDragBetween(tab.id, prep.x, prep.y, prep.toX, prep.toY, opTimeoutMs, actionCtx);
+      if (op === 'check' || op === 'uncheck') {
+        const want = op === 'check';
+        if (Boolean(prep.checked) === want) return { ok: true, op, changed: false, trusted: true, method: 'cdp' };
+        const cr = await cdpClickAt(tab.id, prep.x, prep.y, 'left', opTimeoutMs, actionCtx);
+        if (!cr.ok || cr.dialogOpened) return cr;
+        const ver = await sendTabMessageTimed(tab.id, { type: 'oub-check-value', id: prep.id, kind: 'checked', expected: want }, opTimeoutMs, 'verify checked').catch(() => ({ ok: false }));
+        return ver && ver.ok ? { ok: true, op, changed: true, checked: want, trusted: true, method: 'cdp' } : { ok: false, code: 'CHECK_NOT_APPLIED', trusted: true, method: 'cdp', error: `checkbox state did not become ${want}` };
+      }
+      if (op === 'fill' || op === 'clear') {
+        const val = op === 'clear' ? '' : String(q.value == null ? '' : q.value);
+        const clk = await cdpClickAt(tab.id, prep.x, prep.y, 'left', opTimeoutMs, actionCtx);
+        if (!clk.ok || clk.dialogOpened) return clk;
+        await sendTabMessageTimed(tab.id, { type: 'oub-select-all', id: prep.id }, Math.min(2000, opTimeoutMs), 'select-all').catch(() => {});
+        const bs = await cdpPressCombo(tab.id, 'Backspace', opTimeoutMs, actionCtx);
+        if (!bs.ok) return bs;
+        if (val.length > 0) {
+          const ins = await cdpCheckedSend(tab.id, 'Input.insertText', { text: val }, opTimeoutMs, actionCtx);
+          if (ins.aborted) return ins.error;
+        }
+        const ver = await sendTabMessageTimed(tab.id, { type: 'oub-check-value', id: prep.id, expected: val }, opTimeoutMs, 'verify fill').catch(() => ({ ok: false }));
+        if (!ver || !ver.ok) {
+          return { ok: false, code: 'FILL_NOT_APPLIED', trusted: true, method: 'cdp', error: `${op} value did not match after CDP input` };
+        }
+        return { ok: true, op, trusted: true, method: 'cdp' };
+      }
+      if (op === 'type') {
+        const val = String(q.value == null ? '' : q.value);
+        const clk = await cdpClickAt(tab.id, prep.x, prep.y, 'left', opTimeoutMs, actionCtx);
+        if (!clk.ok || clk.dialogOpened) return clk;
+        await sendTabMessageTimed(tab.id, { type: 'oub-caret-end', id: prep.id }, Math.min(2000, opTimeoutMs), 'caret-end').catch(() => {});
+        for (const ch of val) {
+          const kr = await cdpPressCombo(tab.id, ch, opTimeoutMs, actionCtx);
+          if (!kr.ok) return kr;
+          if (kr.dialogOpened) return kr;
+        }
+        return { ok: true, op, trusted: true, method: 'cdp' };
+      }
+    }
     return await sendTabMessageTimed(tab.id, {
       type: 'oub-act',
       op,
@@ -2379,6 +2777,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           console: __consoleRing.slice(-50).reverse(),
           pendingConfirms,
           pendingApprovals,
+          openDialogs: openDialogsList(),
         });
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
     })();
