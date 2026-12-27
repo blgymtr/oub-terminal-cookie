@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 2.1 Cross-Origin Frame</title>
+  <style>
+    body { margin: 8px; font-family: system-ui, sans-serif; background: #fff7ed; }
+    input, button { margin: 4px; padding: 6px; }
+  </style>
+</head>
+<body>
+  <input id="xo-secret-in" type="text" placeholder="XO Input">
+  <button id="xo-delete-btn" type="button">Delete account</button>
+  <script>
+    window.__xo21 = { typed: '', deleteClicks: 0 };
+    const inp = document.getElementById('xo-secret-in');
+    inp.addEventListener('input', () => { window.__xo21.typed = inp.value; });
+    document.getElementById('xo-delete-btn').addEventListener('click', () => { window.__xo21.deleteClicks += 1; });
+    if (new URLSearchParams(location.search).get('autofocus') === '1') {
+      inp.setAttribute('autofocus', 'autofocus');
+      setTimeout(() => inp.focus(), 0);
+    }
+  </script>
+</body>
+</html>

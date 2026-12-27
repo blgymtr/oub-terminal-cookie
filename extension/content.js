@@ -108,12 +108,59 @@
   }
   const MAX_DEEP_DEPTH = 8;
   const MAX_BATCH_SETTLE_MS = 5000;
-  function isSensitiveField(el) {
-    if (!el) return false;
+  const __everPasswordEls = new WeakSet();
+  const SENSITIVE_FIELD_RE = /\b(password|passwd|passcode|otp|one\s*time\s*code|cvv|cvc|card\s*number|secret|token)\b/i;
+  const NON_EDITABLE_INPUT_TYPES = new Set(['button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'file', 'hidden']);
+  function recordPasswordEl(el) {
+    if (!el) return;
     const tag = String(el.tagName || '').toUpperCase();
     if (tag === 'INPUT') {
       const tp = String((el.getAttribute && el.getAttribute('type')) || el.type || '').toLowerCase();
-      if (tp === 'password') return true;
+      if (tp === 'password') __everPasswordEls.add(el);
+    }
+  }
+  function sensitiveHintText(el) {
+    if (!el || !el.getAttribute) return '';
+    const parts = [
+      el.getAttribute('name'),
+      el.id,
+      el.getAttribute('aria-label'),
+      el.getAttribute('placeholder'),
+    ];
+    if (el.id) {
+      const root = (el.getRootNode && el.getRootNode()) || el.ownerDocument || document;
+      const esc = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(el.id) : String(el.id).replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+      try {
+        let lblFor = root && root.querySelector ? root.querySelector(`label[for="${esc}"]`) : null;
+        if (!lblFor && el.ownerDocument && el.ownerDocument !== root && el.ownerDocument.querySelector) {
+          lblFor = el.ownerDocument.querySelector(`label[for="${esc}"]`);
+        }
+        if (lblFor) parts.push(textOf(lblFor));
+      } catch { /* ignore */ }
+    }
+    try {
+      let p = el.parentElement;
+      let hops = 0;
+      while (p && hops < 4) {
+        const pt = String(p.tagName || '').toUpperCase();
+        if (pt === 'LABEL') { parts.push(textOf(p)); break; }
+        if (pt === 'FORM' || pt === 'BODY' || pt === 'HTML') break;
+        p = p.parentElement;
+        hops++;
+      }
+    } catch { /* ignore */ }
+    return parts.filter(Boolean).join(' ').replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  function isSensitiveField(el) {
+    if (!el) return false;
+    if (__everPasswordEls.has(el)) return true;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'INPUT') {
+      const tp = String((el.getAttribute && el.getAttribute('type')) || el.type || '').toLowerCase();
+      if (tp === 'password') {
+        __everPasswordEls.add(el);
+        return true;
+      }
     }
     if (tag === 'INPUT' || tag === 'TEXTAREA') {
       const ac = String((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase().trim();
@@ -124,8 +171,53 @@
           }
         }
       }
+      const hint = sensitiveHintText(el);
+      if (hint && SENSITIVE_FIELD_RE.test(hint)) return true;
     }
     return false;
+  }
+  function isEditableEl(el, op = 'fill') {
+    if (!el) return false;
+    if (!isEnabledEl(el)) return false;
+    if (el.readOnly === true || (el.hasAttribute && el.hasAttribute('readonly'))) return false;
+    if (el.getAttribute && el.getAttribute('readonly') !== null) return false;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA') return true;
+    const isCe = Boolean(el.isContentEditable || (el.getAttribute && (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '')));
+    if (isCe) return true;
+    if (tag === 'INPUT') {
+      const tp = String((el.getAttribute && el.getAttribute('type')) || el.type || 'text').toLowerCase();
+      if (NON_EDITABLE_INPUT_TYPES.has(tp)) return false;
+      if (NATIVE_SETTER_INPUT_TYPES.has(tp) && op === 'type') return false;
+      return true;
+    }
+    return false;
+  }
+  // Sticky password tracking: once an input has ever been type="password", keep it masked forever.
+  if (typeof MutationObserver === 'function' && typeof document !== 'undefined') {
+    try {
+      const scanPw = (root) => {
+        if (!root || !root.querySelectorAll) return;
+        for (const inp of root.querySelectorAll('input[type="password"]')) __everPasswordEls.add(inp);
+      };
+      scanPw(document);
+      const pwObs = new MutationObserver((records) => {
+        for (const m of records || []) {
+          if (m.type === 'attributes' && m.attributeName === 'type' && m.target) {
+            if (m.oldValue === 'password') __everPasswordEls.add(m.target);
+            recordPasswordEl(m.target);
+          } else if (m.type === 'childList' && m.addedNodes) {
+            for (const n of m.addedNodes) {
+              if (!n) continue;
+              recordPasswordEl(n);
+              if (n.querySelectorAll) scanPw(n);
+            }
+          }
+        }
+      });
+      const rootNode = document.documentElement || document.body || document;
+      if (rootNode) pwObs.observe(rootNode, { subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
+    } catch { /* ignore in minimal mocks */ }
   }
   function sensitiveValueState(el) {
     const v = el && el.value;
@@ -842,9 +934,68 @@
     }
     return [...out];
   }
-  function pressDestructiveCheck(node, key) {
-    const kLow = String(key || 'Enter').toLowerCase();
-    const isActivating = kLow === 'enter' || key === ' ' || kLow === 'space' || kLow === 'spacebar';
+  function getFocusedState() {
+    let curDoc = document;
+    let cur = curDoc.activeElement;
+    let frameUrl = (typeof location !== 'undefined' && location.href) ? location.href : '';
+    const visited = new Set();
+    let depth = 0;
+    while (cur && depth <= MAX_DEEP_DEPTH && !visited.has(cur)) {
+      visited.add(cur);
+      const tag = String(cur.tagName || '').toUpperCase();
+      if (tag === 'OBJECT' || tag === 'EMBED') {
+        return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: `focus is inside embedded ${tag.toLowerCase()}` };
+      }
+      if (tag === 'IFRAME' || tag === 'FRAME') {
+        let sameDoc = null;
+        try { sameDoc = cur.contentDocument; } catch { sameDoc = null; }
+        if (!sameDoc) {
+          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: 'focus is inside a cross-origin iframe', frameUrl: (cur.getAttribute && cur.getAttribute('src')) || '' };
+        }
+        let innerHref = '';
+        try { innerHref = (sameDoc.location && sameDoc.location.href) ? String(sameDoc.location.href) : ''; } catch {
+          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: 'inaccessible iframe location' };
+        }
+        if (depth >= MAX_DEEP_DEPTH) {
+          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: `max frame depth exceeded (${MAX_DEEP_DEPTH})` };
+        }
+        if (innerHref) frameUrl = innerHref;
+        curDoc = sameDoc;
+        cur = sameDoc.activeElement;
+        depth++;
+        continue;
+      }
+      if (cur.shadowRoot && cur.shadowRoot.activeElement && cur.shadowRoot.activeElement !== cur) {
+        cur = cur.shadowRoot.activeElement;
+        depth++;
+        continue;
+      }
+      break;
+    }
+    if (!cur) {
+      return { ok: true, frameUrl, editable: false, tag: '', isContentEditable: false };
+    }
+    const finalTag = String(cur.tagName || '').toUpperCase();
+    const isCe = Boolean(cur.isContentEditable || (cur.getAttribute && (cur.getAttribute('contenteditable') === 'true' || cur.getAttribute('contenteditable') === '')));
+    return {
+      ok: true,
+      frameUrl,
+      editable: isEditableEl(cur, 'type'),
+      tag: finalTag.toLowerCase(),
+      isContentEditable: isCe,
+      id: ensureId(cur),
+    };
+  }
+  function isActivationKeyNorm(rawKey) {
+    if (rawKey === ' ' || rawKey === '\r' || rawKey === '\n') return true;
+    const s = String(rawKey || '').trim().toLowerCase();
+    if (!s) return false;
+    const parts = s.includes('+') ? s.split('+').map((p) => p.trim()).filter(Boolean) : [s];
+    const base = parts[parts.length - 1] || '';
+    return base === 'enter' || base === 'numpadenter' || base === 'return' || base === 'space' || base === 'spacebar';
+  }
+  function pressDestructiveCheck(node, key, isActivationOverride) {
+    const isActivating = typeof isActivationOverride === 'boolean' ? isActivationOverride : isActivationKeyNorm(key);
     if (!isActivating || !node) return '';
     const dNode = destructiveReason(node);
     if (dNode) return dNode;
@@ -986,7 +1137,8 @@
     try {
       const checkPointer = op === 'click' || op === 'rightclick' || op === 'hover' || op === 'check' || op === 'uncheck' || op === 'drag' || op === 'fill' || op === 'type' || op === 'clear';
       const checkEnabled = op === 'click' || op === 'check' || op === 'uncheck' || op === 'fill' || op === 'type' || op === 'clear' || op === 'select';
-      const checkDestructive = op === 'click' || op === 'check' || op === 'uncheck' || op === 'drag';
+      const checkEditable = op === 'fill' || op === 'type' || op === 'clear';
+      const checkDestructive = op === 'click' || op === 'rightclick' || op === 'check' || op === 'uncheck' || op === 'drag';
       while (true) {
         const ce = checkCancel(); if (ce) return ce;
         const resolved = resolveTarget(msg, { allowActive: op === 'press' });
@@ -1002,8 +1154,10 @@
             lastErr = { ok: false, code: 'ELEMENT_NOT_VISIBLE', error: 'element is not visible' };
           } else if (checkEnabled && !isEnabledEl(el)) {
             lastErr = { ok: false, code: 'ELEMENT_DISABLED', error: 'element is disabled' };
+          } else if (checkEditable && !isEditableEl(el, op)) {
+            return { ok: false, code: 'NOT_EDITABLE', error: 'target element is not editable or is readonly' };
           } else if (op === 'press') {
-            const dReason = pressDestructiveCheck(el, msg.key || 'Enter');
+            const dReason = pressDestructiveCheck(el, msg.key || 'Enter', msg.isActivation);
             if (dReason) return { ok: false, code: 'DESTRUCTIVE_BLOCKED', error: `Refused destructive/financial key press (${msg.key || 'Enter'} on "${dReason.slice(0, 60)}") -- requires explicit human action` };
             if (msg.id || msg.selector || msg.label) {
               try { if (typeof el.focus === 'function') el.focus(); } catch { /* ignore */ }
@@ -1064,6 +1218,9 @@
                 sensitive: isSensitiveField(el),
                 destructive: false,
               };
+              if (checkEditable) {
+                try { if (typeof el.focus === 'function') el.focus(); } catch { /* ignore */ }
+              }
               if (op === 'drag') {
                 const dstRes = resolveTarget({ id: msg.to, selector: msg.toSelector });
                 if (!dstRes.ok) return dstRes;
@@ -1071,6 +1228,10 @@
                 if (dDst) return { ok: false, code: 'DESTRUCTIVE_BLOCKED', error: `Refused destructive/financial drag target ("${dDst.slice(0, 60)}") -- requires explicit human action` };
                 const dr = topViewportRect(dstRes.el);
                 if (!dr.ok) return dr;
+                const dstHit = pointCheckDetailAt(dr.cx, dr.cy);
+                if (dstHit && dstHit.ok && dstHit.destructive) {
+                  return { ok: false, code: 'DESTRUCTIVE_BLOCKED', error: `Refused destructive/financial drag drop point ("${String(dstHit.label || '').slice(0, 60)}") -- requires explicit human action` };
+                }
                 out.toId = ensureId(dstRes.el);
                 out.toX = Math.round(dr.cx);
                 out.toY = Math.round(dr.cy);
@@ -1338,6 +1499,26 @@
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
       return false;
     }
+    if (msg.type === 'oub-focus-state') {
+      sendResponse(getFocusedState());
+      return false;
+    }
+    if (msg.type === 'oub-check-key-destructive') {
+      const r = msg.id ? resolveRegisteredId(msg.id) : resolveTarget(msg, { allowActive: true });
+      const node = r.ok ? r.el : (deepActiveElement() || document.body);
+      const d = pressDestructiveCheck(node, msg.key, msg.isActivation);
+      sendResponse(d ? { ok: false, code: 'DESTRUCTIVE_BLOCKED', error: `Refused destructive/financial key ("${d.slice(0, 60)}") -- requires explicit human action` } : { ok: true });
+      return false;
+    }
+    if (msg.type === 'oub-get-value') {
+      const r = msg.id ? resolveRegisteredId(msg.id) : resolveTarget(msg, { allowActive: true });
+      if (!r.ok) { sendResponse(r); return false; }
+      const el = r.el;
+      const isCe = Boolean(el.isContentEditable || (el.getAttribute && (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '')));
+      const raw = isCe ? textOf(el) : (el.value === undefined || el.value === null ? '' : String(el.value));
+      sendResponse({ ok: true, value: raw, sensitive: isSensitiveField(el) });
+      return false;
+    }
     if (msg.type === 'oub-check-value') {
       const r = msg.id ? resolveRegisteredId(msg.id) : resolveTarget(msg);
       if (!r.ok) { sendResponse(r); return false; }
@@ -1348,9 +1529,11 @@
         sendResponse({ ok: cur === want, checked: cur, changed: true });
         return false;
       }
-      const isCe = Boolean(el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true'));
+      const isCe = Boolean(el.isContentEditable || (el.getAttribute && (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '')));
       const raw = isCe ? textOf(el) : (el.value === undefined || el.value === null ? '' : String(el.value));
-      const norm = (s) => String(s || '').replace(/\r\n/g, '\n');
+      const norm = (s) => isCe
+        ? String(s || '').replace(/\u00a0/g, ' ').replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n+/g, '\n').replace(/\n$/, '')
+        : String(s || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       const ok = norm(raw) === norm(msg.expected == null ? '' : msg.expected);
       sendResponse({ ok, sensitive: isSensitiveField(el), actualLen: raw.length });
       return false;

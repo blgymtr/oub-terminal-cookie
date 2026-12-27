@@ -1258,13 +1258,16 @@ async function cdpEvaluate(tabId, expression, timeoutMs = DEFAULT_OP_TIMEOUT_MS)
   return { ok: true, value: r && r.result ? r.result.value : null };
 }
 const KEY_DEFS = Object.freeze({
-  enter: { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r' },
+  enter: { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r', isActivation: true },
+  numpadenter: { key: 'Enter', code: 'NumpadEnter', keyCode: 13, text: '\r', isActivation: true },
+  return: { key: 'Enter', code: 'Enter', keyCode: 13, text: '\r', isActivation: true },
   tab: { key: 'Tab', code: 'Tab', keyCode: 9 },
   escape: { key: 'Escape', code: 'Escape', keyCode: 27 },
   esc: { key: 'Escape', code: 'Escape', keyCode: 27 },
   backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8 },
   delete: { key: 'Delete', code: 'Delete', keyCode: 46 },
-  space: { key: ' ', code: 'Space', keyCode: 32, text: ' ' },
+  space: { key: ' ', code: 'Space', keyCode: 32, text: ' ', isActivation: true },
+  spacebar: { key: ' ', code: 'Space', keyCode: 32, text: ' ', isActivation: true },
   arrowup: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
   arrowdown: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
   arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
@@ -1283,8 +1286,9 @@ const MOD_KEYS = Object.freeze({
   shift: { bit: 8, key: 'Shift', code: 'ShiftLeft', keyCode: 16 },
 });
 function parseKeyCombo(rawKey) {
-  const s = String(rawKey || 'Enter');
-  if (s === ' ') return { modifiers: 0, modList: [], spec: KEY_DEFS.space };
+  const s = rawKey === undefined || rawKey === null || rawKey === '' ? 'Enter' : String(rawKey);
+  if (s === ' ') return { modifiers: 0, modList: [], spec: KEY_DEFS.space, isActivation: true };
+  if (s === '\r' || s === '\n') return { modifiers: 0, modList: [], spec: KEY_DEFS.enter, isActivation: true };
   const parts = s.includes('+') && s.length > 1 ? s.split('+').map((x) => x.trim()).filter(Boolean) : [s];
   let modifiers = 0;
   const modList = [];
@@ -1293,9 +1297,12 @@ function parseKeyCombo(rawKey) {
     const m = MOD_KEYS[p.toLowerCase()];
     if (m && !(modifiers & m.bit)) { modifiers |= m.bit; modList.push(m); }
   }
+  if (mainRaw === ' ') return { modifiers, modList, spec: KEY_DEFS.space, isActivation: true };
+  if (mainRaw === '\r' || mainRaw === '\n') return { modifiers, modList, spec: KEY_DEFS.enter, isActivation: true };
   const low = mainRaw.toLowerCase();
   if (Object.hasOwn(KEY_DEFS, low)) {
-    return { modifiers, modList, spec: KEY_DEFS[low] };
+    const def = KEY_DEFS[low];
+    return { modifiers, modList, spec: def, isActivation: Boolean(def.isActivation) };
   }
   if (mainRaw.length === 1) {
     const cc = mainRaw.toUpperCase().charCodeAt(0);
@@ -1304,6 +1311,7 @@ function parseKeyCombo(rawKey) {
     return {
       modifiers,
       modList,
+      isActivation: false,
       spec: {
         key: mainRaw,
         code: isLetter ? `Key${mainRaw.toUpperCase()}` : (isDigit ? `Digit${mainRaw}` : ''),
@@ -1312,7 +1320,30 @@ function parseKeyCombo(rawKey) {
       },
     };
   }
-  return { modifiers, modList, spec: { key: mainRaw, code: mainRaw, keyCode: 0 } };
+  return { modifiers, modList, spec: { key: mainRaw, code: mainRaw, keyCode: 0 }, isActivation: false };
+}
+async function checkFocusedState(tabId, cfg, op, actionCtx, requireEditable = false) {
+  const liveErr = checkActionLive(actionCtx, cfg);
+  if (liveErr) return liveErr;
+  let fs = null;
+  try {
+    fs = await sendTabMessageTimed(tabId, { type: 'oub-focus-state' }, 2000, 'focus-state');
+  } catch (e) {
+    return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: String((e && e.message) || e) };
+  }
+  if (!fs || fs.ok !== true) {
+    return { ok: false, code: (fs && fs.code) || 'FRAME_OUT_OF_SCOPE', error: (fs && fs.reason) || 'focused frame could not be verified' };
+  }
+  if (fs.frameUrl && !/^about:/i.test(String(fs.frameUrl))) {
+    const fAuth = authorizeAction(cfg, { source: 'hub', op, url: String(fs.frameUrl) });
+    if (!fAuth.allow) {
+      return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: fAuth.reason };
+    }
+  }
+  if (requireEditable && fs.editable !== true) {
+    return { ok: false, code: 'NOT_EDITABLE', error: 'focused element is not editable or is readonly' };
+  }
+  return null;
 }
 function raceDialogOpen(tabId, promise) {
   return new Promise((resolve, reject) => {
@@ -2036,7 +2067,22 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       }
       return await cdpTrustedClick(tab.id, x, y, opTimeoutMs, actionCtx);
     }
-    if (op === 'trusted-type') return await cdpTypeText(tab.id, q.value, opTimeoutMs);
+    if (op === 'trusted-type') {
+      const rawVal = String(q.value == null ? '' : q.value).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      for (const ch of rawVal) {
+        const curCfg = await getCfg();
+        const focusErr = await checkFocusedState(tab.id, curCfg, 'trusted-type', actionCtx, true);
+        if (focusErr) return focusErr;
+        if (ch === '\n' || ch === ' ') {
+          const dk = await sendTabMessageTimed(tab.id, { type: 'oub-check-key-destructive', key: ch, isActivation: true }, 1500, 'key-destructive').catch(() => ({ ok: true }));
+          if (dk && dk.ok === false) return dk;
+        }
+        const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx);
+        if (!kr.ok) return kr;
+        if (kr.dialogOpened) return kr;
+      }
+      return { ok: true, op, trusted: true, method: 'cdp' };
+    }
     if (op === 'file-upload') {
       const files = Array.isArray(q.files) ? q.files.map((f) => String(f || '').trim()).filter(Boolean).slice(0, 10) : [];
       if (!files.length) return { ok: false, error: 'file-upload requires non-empty files array' };
@@ -2101,6 +2147,7 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         ? Math.max(50, Math.min(30_000, Number(q.timeoutMs)))
         : 5000;
       const prepOuterMs = prepTimeout + (prepTimeout >= 300 ? 2500 : 500);
+      const normKey = op === 'press' ? parseKeyCombo(q.key || 'Enter') : null;
       const prep = await sendTabMessageTimed(tab.id, {
         type: 'oub-prep-action',
         op,
@@ -2109,7 +2156,8 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         label: q.label || '',
         to: q.to || '',
         toSelector: q.toSelector || '',
-        key: q.key || 'Enter',
+        key: normKey ? normKey.spec.key : (q.key || 'Enter'),
+        isActivation: normKey ? Boolean(normKey.isActivation) : undefined,
         timeoutMs: prepTimeout,
         actionId: actionCtx.id,
       }, prepOuterMs, `prep ${op}`);
@@ -2148,7 +2196,11 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         const mv = await cdpCheckedSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: prep.x, y: prep.y, button: 'none', clickCount: 0 }, opTimeoutMs, actionCtx);
         return mv.aborted ? mv.error : { ok: true, op, trusted: true, method: 'cdp' };
       }
-      if (op === 'press') return await cdpPressCombo(tab.id, q.key || 'Enter', opTimeoutMs, actionCtx);
+      if (op === 'press') {
+        const focusErr = await checkFocusedState(tab.id, await getCfg(), 'press', actionCtx, false);
+        if (focusErr) return focusErr;
+        return await cdpPressCombo(tab.id, q.key || 'Enter', opTimeoutMs, actionCtx);
+      }
       if (op === 'drag') return await cdpDragBetween(tab.id, prep.x, prep.y, prep.toX, prep.toY, opTimeoutMs, actionCtx);
       if (op === 'check' || op === 'uncheck') {
         const want = op === 'check';
@@ -2160,8 +2212,9 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       }
       if (op === 'fill' || op === 'clear') {
         const val = op === 'clear' ? '' : String(q.value == null ? '' : q.value);
-        const clk = await cdpClickAt(tab.id, prep.x, prep.y, 'left', opTimeoutMs, actionCtx);
-        if (!clk.ok || clk.dialogOpened) return clk;
+        // DOM focus was already performed in oub-prep-action (zero spurious click handlers fired).
+        const focusErr = await checkFocusedState(tab.id, await getCfg(), op, actionCtx, true);
+        if (focusErr && focusErr.code === 'FRAME_OUT_OF_SCOPE') return focusErr;
         await sendTabMessageTimed(tab.id, { type: 'oub-select-all', id: prep.id }, Math.min(2000, opTimeoutMs), 'select-all').catch(() => {});
         const bs = await cdpPressCombo(tab.id, 'Backspace', opTimeoutMs, actionCtx);
         if (!bs.ok) return bs;
@@ -2176,14 +2229,28 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         return { ok: true, op, trusted: true, method: 'cdp' };
       }
       if (op === 'type') {
-        const val = String(q.value == null ? '' : q.value);
-        const clk = await cdpClickAt(tab.id, prep.x, prep.y, 'left', opTimeoutMs, actionCtx);
-        if (!clk.ok || clk.dialogOpened) return clk;
+        const rawVal = String(q.value == null ? '' : q.value).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        if (rawVal.includes('\n') && prep.tag === 'input' && !prep.isContentEditable) {
+          return { ok: false, code: 'NEWLINE_NOT_ALLOWED', error: 'newline characters are not allowed in single-line input' };
+        }
+        const initRes = await sendTabMessageTimed(tab.id, { type: 'oub-get-value', id: prep.id }, Math.min(2000, opTimeoutMs), 'get-value').catch(() => ({ ok: true, value: '' }));
+        const initialVal = (initRes && initRes.ok && typeof initRes.value === 'string') ? initRes.value : '';
         await sendTabMessageTimed(tab.id, { type: 'oub-caret-end', id: prep.id }, Math.min(2000, opTimeoutMs), 'caret-end').catch(() => {});
-        for (const ch of val) {
-          const kr = await cdpPressCombo(tab.id, ch, opTimeoutMs, actionCtx);
+        for (const ch of rawVal) {
+          const curCfg = await getCfg();
+          const focusErr = await checkFocusedState(tab.id, curCfg, 'type', actionCtx, true);
+          if (focusErr) return focusErr;
+          if (ch === '\n' || ch === ' ') {
+            const dk = await sendTabMessageTimed(tab.id, { type: 'oub-check-key-destructive', id: prep.id, key: ch, isActivation: true }, 1500, 'key-destructive').catch(() => ({ ok: true }));
+            if (dk && dk.ok === false) return dk;
+          }
+          const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx);
           if (!kr.ok) return kr;
           if (kr.dialogOpened) return kr;
+        }
+        const ver = await sendTabMessageTimed(tab.id, { type: 'oub-check-value', id: prep.id, expected: initialVal + rawVal }, opTimeoutMs, 'verify type').catch(() => ({ ok: false }));
+        if (!ver || !ver.ok) {
+          return { ok: false, code: 'TYPE_NOT_APPLIED', trusted: true, method: 'cdp', error: 'typed value did not match after CDP input' };
         }
         return { ok: true, op, trusted: true, method: 'cdp' };
       }

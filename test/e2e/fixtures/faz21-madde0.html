@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FAZ 2.1 Madde 0 Matrix</title>
+  <style>
+    body { margin: 14px; font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; }
+    section { border: 1px solid #cbd5e1; padding: 10px; margin-bottom: 10px; background: #fff; }
+    #f21-drag-src { width: 100px; height: 36px; background: #dbeafe; border: 2px solid #1d4ed8; display: inline-flex; align-items: center; justify-content: center; }
+    #f21-drop-del { width: 150px; height: 40px; background: #fee2e2; border: 2px dashed #dc2626; display: inline-flex; align-items: center; justify-content: center; margin-left: 14px; }
+    iframe { width: 420px; height: 64px; border: 2px solid #dc2626; display: block; margin-top: 6px; }
+    input { padding: 4px 6px; margin: 3px; }
+  </style>
+</head>
+<body>
+  <section id="sec-0a-0b">
+    <button id="f21-del-btn" type="button">Delete account</button>
+    <input id="f21-readonly" type="text" readonly value="keep-me">
+    <div id="f21-drag-src" draggable="true">Drag Me</div>
+    <div id="f21-drop-del">Delete account</div>
+    <form id="f21-destr-form">
+      <input id="f21-destr-in" type="text" placeholder="inside destructive form">
+      <button id="f21-destr-sub" type="submit">Delete account</button>
+    </form>
+  </section>
+
+  <section id="sec-0c">
+    <input id="f21-pre-xo" type="text" placeholder="before xo">
+    <iframe id="f21-xo-frame" src="http://sso.other.example:__PORT__/faz21-xo-frame.html" title="XO Frame"></iframe>
+    <input id="f21-steal-target" type="text" placeholder="typing target">
+    <button id="f21-safe-btn" type="button">Safe Focus</button>
+    <div id="f21-inject-slot"></div>
+  </section>
+
+  <section id="sec-0d">
+    <input id="f21-otp" name="otp" type="text" value="883322">
+    <input id="user_passwd" type="text" value="PasswdVal1">
+    <input id="f21-card" type="text" aria-label="Card number" value="4242555566667777">
+    <input id="f21-cvv" type="text" placeholder="Enter CVV" value="789">
+    <label for="f21-tok">API Token</label>
+    <input id="f21-tok" type="text" value="tok_live_987654">
+    <input id="f21-secret" name="client_secret" type="text" value="sec_abc_12345">
+    <input id="f21-shown-pw" type="password" value="ShownSecret99">
+    <button id="f21-toggle-pw" type="button">Show password</button>
+    <input id="f21-normal" type="text" name="plain-input" value="hello-public">
+  </section>
+
+  <section id="sec-0e">
+    <textarea id="f21-ta" rows="3" cols="24"></textarea>
+    <div id="f21-ce" contenteditable="true" style="display:inline-block;min-width:140px;min-height:42px;border:1px solid #475569;padding:4px;"></div>
+    <input id="f21-single" type="text" value="">
+    <input id="f21-revert" type="text" value="fixed">
+  </section>
+
+  <script>
+    window.__f21 = {
+      delClicks: 0,
+      delRclicks: 0,
+      destrSubmit: 0,
+      dropDel: 0,
+      safeClicks: 0,
+    };
+
+    const byId = (id) => document.getElementById(id);
+    byId('f21-del-btn').addEventListener('click', () => { window.__f21.delClicks += 1; });
+    byId('f21-del-btn').addEventListener('contextmenu', (e) => { e.preventDefault(); window.__f21.delRclicks += 1; });
+    byId('f21-destr-form').addEventListener('submit', (e) => { e.preventDefault(); window.__f21.destrSubmit += 1; });
+    byId('f21-drop-del').addEventListener('dragover', (e) => e.preventDefault());
+    byId('f21-drop-del').addEventListener('drop', (e) => { e.preventDefault(); window.__f21.dropDel += 1; });
+    byId('f21-safe-btn').addEventListener('click', () => { window.__f21.safeClicks += 1; });
+    byId('f21-toggle-pw').addEventListener('click', () => {
+      const pw = byId('f21-shown-pw');
+      pw.type = pw.type === 'password' ? 'text' : 'password';
+    });
+    byId('f21-revert').addEventListener('input', () => {
+      byId('f21-revert').value = 'fixed';
+    });
+
+    window.__armFocusSteal = (port) => {
+      const target = byId('f21-steal-target');
+      const slot = byId('f21-inject-slot');
+      slot.innerHTML = '';
+      let stolen = false;
+      target.addEventListener('input', () => {
+        if (stolen) return;
+        stolen = true;
+        const f = document.createElement('iframe');
+        f.id = 'f21-autofocus-xo';
+        f.src = 'http://sso.other.example:' + port + '/faz21-xo-frame.html?autofocus=1';
+        slot.appendChild(f);
+      });
+    };
+  </script>
+</body>
+</html>
