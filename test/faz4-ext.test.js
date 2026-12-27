@@ -315,7 +315,10 @@ test('FAZ4-3: session-creds-for-host returns isolated A/B creds without mutating
   const h = createBgHarness({
     scopeHosts: ['api.acme.example'],
     freeBrowse: true,
-    vault: { A: { authorization: 'Bearer vault_a' }, B: { authorization: 'Bearer vault_b' } },
+    vault: {
+      A: { host: 'api.acme.example', origin: 'https://api.acme.example', authorization: 'Bearer vault_a' },
+      B: { host: 'api.acme.example', origin: 'https://api.acme.example', authorization: 'Bearer vault_b' },
+    },
     mcpPolicy: { mode: 'auto', allowContent: false },
   });
   try {

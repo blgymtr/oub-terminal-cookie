@@ -611,7 +611,7 @@ function scheduleAutoRefresh(jarKey, storeId, acct, slotHost, originUrl) {
       for (const [th, tv] of Object.entries(jarHostTokens[jarKey] || {})) {
         if (isHostInScope(th, cfg)) hostTokens[th] = tv;
       }
-      const authVal = hostTokens[host] || Object.values(hostTokens)[0] || '';
+      const authVal = hostTokens[host] || '';
       if (!cookieHeader && !authVal) return;
       const fp = await sha256Hex16(`${host}|${cookieHeader}|${authVal}|${Object.keys(hostTokens).sort().join(',')}`);
       if (autoLastFp.get(key) === fp) return;
@@ -1141,6 +1141,15 @@ const SENSITIVE_PARAM_RE = /^(?:token|access_token|api_key|apikey|key|secret|pas
 const SENSITIVE_BODY_KEY_RE = /(?:token|access_token|api_key|apikey|secret|password|passwd|pwd|authorization|session|sid|jwt|otp|csrf|xsrf|cookie)/i;
 function isCustomAuthHeaderName(name) {
   return CUSTOM_AUTH_HEADER_RE.test(String(name || '').trim());
+}
+function normalizeHttpOrigin(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.origin.toLowerCase();
+  } catch {
+    return '';
+  }
 }
 function cloneExtraHeaders(raw) {
   const out = {};
@@ -2880,11 +2889,14 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
   }
   if (op === 'session-creds-for-host') {
     if (cfg.paused === true) return { ok: false, code: 'PAUSED', error: 'Paused (STOP is active)' };
-    const host = OubG.normalizeHost(q.host || q.url || '');
+    const reqOriginRaw = typeof q.origin === 'string' ? q.origin.trim() : '';
+    const reqUrlRaw = typeof q.url === 'string' ? q.url.trim() : '';
+    const reqOrigin = reqOriginRaw ? normalizeHttpOrigin(reqOriginRaw) : (reqUrlRaw ? normalizeHttpOrigin(reqUrlRaw) : '');
+    const host = OubG.normalizeHost(q.host || reqOrigin || reqUrlRaw || '');
     if (!isExplicitInScopeHost(host, cfg.scopeHosts)) {
       return { ok: false, code: 'SCOPE_DENIED', error: `${host || 'host'} is not explicitly in scope` };
     }
-    const probeUrl = `https://${host}/`;
+    const probeUrl = reqOrigin ? `${reqOrigin}/` : `https://${host}/`;
     let normalStoreId = '0';
     let incogStoreId = '';
     try {
@@ -2910,15 +2922,29 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
     }
     const vaultA = freshCfg.vault && freshCfg.vault.A && typeof freshCfg.vault.A === 'object' ? freshCfg.vault.A : {};
     const vaultB = freshCfg.vault && freshCfg.vault.B && typeof freshCfg.vault.B === 'object' ? freshCfg.vault.B : {};
+    const slotMatchesTarget = (slot) => {
+      if (!slot || typeof slot !== 'object') return false;
+      const slotOrigin = slot.origin ? normalizeHttpOrigin(slot.origin) : '';
+      const slotHost = OubG.normalizeHost(slot.host || slotOrigin || '');
+      if (reqOrigin) {
+        if (slotOrigin) return slotOrigin === reqOrigin;
+        if (reqOriginRaw) return false; // explicit origin requires exact saved slot.origin
+        return Boolean(slotHost && slotHost === host);
+      }
+      return Boolean(slotHost && slotHost === host);
+    };
     const cookieHeaderA = toCookieHeader(cookiesA) || toCookieHeader(vaultA.cookies);
     const cookieHeaderB = toCookieHeader(cookiesB) || toCookieHeader(vaultB.cookies);
-    const authA = typeof vaultA.authorization === 'string' ? vaultA.authorization : '';
-    const authB = typeof vaultB.authorization === 'string' ? vaultB.authorization : '';
-    const extraHeadersA = cloneExtraHeaders(vaultA.extraHeaders);
-    const extraHeadersB = cloneExtraHeaders(vaultB.extraHeaders);
+    const aOriginOk = slotMatchesTarget(vaultA);
+    const bOriginOk = slotMatchesTarget(vaultB);
+    const authA = aOriginOk && typeof vaultA.authorization === 'string' ? vaultA.authorization : '';
+    const authB = bOriginOk && typeof vaultB.authorization === 'string' ? vaultB.authorization : '';
+    const extraHeadersA = aOriginOk ? cloneExtraHeaders(vaultA.extraHeaders) : {};
+    const extraHeadersB = bOriginOk ? cloneExtraHeaders(vaultB.extraHeaders) : {};
     return {
       ok: true,
       host,
+      ...(reqOrigin ? { origin: reqOrigin } : {}),
       A: { cookieHeader: cookieHeaderA, authorization: authA, extraHeaders: extraHeadersA },
       B: { cookieHeader: cookieHeaderB, authorization: authB, extraHeaders: extraHeadersB },
     };
@@ -3977,7 +4003,7 @@ async function executeHubAction(cfg, act, viaWs = false) {
                     const mergedHostTokens = { ...(jarHostTokens[fJar] || {}), ...(authInfo.hostTokens || {}) };
                     const st = authInfo.storage || { local: {}, session: {} };
                     const hasStorage = Object.keys(st.local || {}).length > 0 || Object.keys(st.session || {}).length > 0;
-                    const bestAuth = authInfo.authorization || mergedHostTokens[fu.hostname] || Object.values(mergedHostTokens)[0] || '';
+                    const bestAuth = authInfo.authorization || mergedHostTokens[fu.hostname] || '';
                     if (!cookieHeader && !bestAuth && !Object.keys(authInfo.extraHeaders || {}).length && !hasStorage) {
                       result = { ok: false, error: `No cookies, Bearer token, or storage on ${fu.hostname}` };
                     } else {
@@ -4635,12 +4661,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const mergedHostTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
         // Capture recent CDP-observed custom auth/CSRF headers strictly for this tab + host
         const hostNorm = OubG.normalizeHost(u.hostname);
+        const tabOriginNorm = u.origin.toLowerCase();
         const cdpExtraHeaders = {};
         const seenLower = new Set();
         let cdpAuth = '';
         for (let i = __cdpNetRing.length - 1; i >= 0; i--) {
           const e = __cdpNetRing[i];
           if (!e || e.tabId !== tab.id || e.host !== hostNorm) continue;
+          if (e.url && normalizeHttpOrigin(e.url) !== tabOriginNorm) continue;
           const rh = e.reqHeaders && typeof e.reqHeaders === 'object' ? e.reqHeaders : null;
           if (!rh) continue;
           for (const [hk, hv] of Object.entries(rh)) {
@@ -4667,7 +4695,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
           mergedExtraHeaders[hk] = hv;
         }
-        const bestAuth = authInfo.authorization || cdpAuth || mergedHostTokens[u.hostname] || Object.values(mergedHostTokens)[0] || '';
+        const bestAuth = authInfo.authorization || cdpAuth || mergedHostTokens[u.hostname] || '';
         const normCookies = cookies.map((c) => ({
           name: c.name, value: c.value, domain: c.domain, path: c.path,
           secure: c.secure, httpOnly: c.httpOnly, sameSite: c.sameSite, expirationDate: c.expirationDate,
@@ -4755,7 +4783,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const mergedHostTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
       const st = authInfo.storage || { local: {}, session: {} };
       const hasStorage = Object.keys(st.local || {}).length > 0 || Object.keys(st.session || {}).length > 0;
-      const bestAuth = authInfo.authorization || mergedHostTokens[u.hostname] || Object.values(mergedHostTokens)[0] || '';
+      const bestAuth = authInfo.authorization || mergedHostTokens[u.hostname] || '';
       if (!cookieHeader && !bestAuth && !Object.keys(authInfo.extraHeaders || {}).length && !hasStorage) {
         sendResponse({ ok: false, error: `No cookies, Bearer token, or storage found on ${u.hostname}` });
         return;
@@ -4987,7 +5015,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         authInfo = await chrome.tabs.sendMessage(tab.id, { type: 'oub-collect-auth' }, { frameId: 0 }) || authInfo;
       } catch { /* ignore */ }
       const mergedTokens = { ...(jarHostTokens[jarKey] || {}), ...(authInfo.hostTokens || {}) };
-      const bestAuth = authInfo.authorization || mergedTokens[u.hostname] || Object.values(mergedTokens)[0] || '';
+      const bestAuth = authInfo.authorization || mergedTokens[u.hostname] || '';
       const hdrs = [];
       if (cookieHeader) hdrs.push(['Cookie', cookieHeader]);
       if (bestAuth) hdrs.push(['Authorization', bestAuth]);

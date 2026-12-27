@@ -639,23 +639,40 @@ export function redactBody(body) {
   return redactPiiAndSecrets(maskTruncatedJsonSecrets(str));
 }
 
+const COOKIE_PAIR_NAME_RE = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/;
+
 function addCredentialStringValues(vals, raw) {
   const s = String(raw || '').trim();
   if (s.length < 4) return;
-  vals.add(s);
+  const authMatch = /^(?:Bearer|Basic)\s+(\S+)$/i.exec(s);
+  if (authMatch) {
+    vals.add(s);
+    if (authMatch[1].length >= 4) vals.add(authMatch[1]);
+    return;
+  }
   if (s.includes('=')) {
-    for (const part of s.split(';')) {
+    const parts = s.split(';').map((p) => p.trim()).filter(Boolean);
+    const parsedPairs = [];
+    let allValidCookiePairs = parts.length > 0;
+    for (const part of parts) {
       const eq = part.indexOf('=');
-      if (eq > 0) {
-        const name = part.slice(0, eq).trim();
+      if (eq <= 0) { allValidCookiePairs = false; break; }
+      const name = part.slice(0, eq).trim();
+      const cv = part.slice(eq + 1).trim();
+      if (!COOKIE_PAIR_NAME_RE.test(name) || !cv || /^=+$/.test(cv)) { allValidCookiePairs = false; break; }
+      parsedPairs.push([name, cv]);
+    }
+    if (allValidCookiePairs) {
+      // Push individual non-analytics cookie values only (NOT the concatenated whole Cookie header string),
+      // so { sid=X } vs { sid=X; lang=tr-TR-std } subtracts X cleanly in computeForbiddenSecretsForB.
+      for (const [name, cv] of parsedPairs) {
         if (isAnalyticsCookieName(name)) continue;
-        const cv = part.slice(eq + 1).trim();
         if (cv.length >= 4) vals.add(cv);
       }
+      return;
     }
   }
-  const m = /^(?:Bearer|Basic)\s+(\S+)$/i.exec(s);
-  if (m && m[1].length >= 4) vals.add(m[1]);
+  vals.add(s);
 }
 
 export function collectCredentialValues(creds = {}) {
@@ -1132,7 +1149,360 @@ function stripFlat(summary) {
   return out;
 }
 
-function hasRawAnyCreds(c) {
+const UNAMBIGUOUS_AUTH_TOKENS = new Set([
+  'auth', 'authorization', 'token', 'jwt', 'bearer', 'csrf', 'xsrf',
+  'session', 'sess', 'sid', 'ssid', 'apikey', 'passwd', 'password', 'pwd',
+  'secret', 'otp', 'passcode', 'totp', 'credential', 'credentials',
+]);
+const AUTH_TOKEN_PAIRS = [
+  ['api', 'key'], ['access', 'key'], ['auth', 'key'],
+  ['session', 'id'], ['refresh', 'token'], ['id', 'token'], ['remember', 'token'],
+];
+const WEAK_FIELD_NAMES = new Set([
+  'id', 'status', 'ok', 'success', 'code', 'type', 'kind', 'count', 'total',
+  'version', 'page', 'limit', 'message', 'msg', 'result', 'empty', 'found',
+]);
+const IDENTITY_HINT_HEADERS = new Set([
+  'x-user-id', 'x-account-id', 'x-tenant-id', 'x-org-id', 'x-owner-id',
+  'x-customer-id', 'x-profile-id', 'x-workspace-id', 'x-member-id',
+]);
+
+export function tokenizeFieldName(name) {
+  const s = String(name || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase();
+  return s.split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+// Narrow tokenized auth-key check for REQUIRED credentials only.
+// Broad redaction continues to use SENSITIVE_FIELD_RE / SENSITIVE_QUERY_RE.
+export function isRequiredAuthFieldName(name, value = '', knownASecrets = []) {
+  const tokens = tokenizeFieldName(name);
+  if (!tokens.length) return false;
+  const tokSet = new Set(tokens);
+  for (const t of tokens) {
+    if (UNAMBIGUOUS_AUTH_TOKENS.has(t)) return true;
+  }
+  for (const [a, b] of AUTH_TOKEN_PAIRS) {
+    if (tokSet.has(a) && tokSet.has(b)) return true;
+  }
+  if (tokSet.has('key') || tokSet.has('code')) {
+    const v = String(value || '').trim();
+    if (v.length >= 4 && Array.isArray(knownASecrets)) {
+      for (const s of knownASecrets) {
+        if (s && String(s).trim() === v) return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function isRequiredAuthCookieName(name, value = '', knownASecrets = []) {
+  if (isAnalyticsCookieName(name)) return false;
+  return isRequiredAuthFieldName(name, value, knownASecrets);
+}
+
+function isWeakFieldName(dottedPath) {
+  const raw = String(dottedPath || '').split('.').pop() || '';
+  const clean = raw.replace(/\[\d+\]$/g, '').toLowerCase();
+  return WEAK_FIELD_NAMES.has(clean);
+}
+
+export function detectIdentityHintHeaders(headers = {}) {
+  const found = new Set();
+  if (headers && typeof headers === 'object') {
+    for (const k of Object.keys(headers)) {
+      const low = String(k || '').trim().toLowerCase();
+      if (IDENTITY_HINT_HEADERS.has(low)) found.add(low);
+    }
+  }
+  return [...found].sort();
+}
+
+export function computeForbiddenSecretsForB(slotASecrets = [], slotBCreds = null, bExtraSecrets = []) {
+  const bOwn = new Set();
+  if (slotBCreds && typeof slotBCreds === 'object') {
+    const bVals = collectSlotSecretValues(slotBCreds);
+    for (const v of bVals) bOwn.add(String(v).trim());
+    if (slotBCreds.queryParams && typeof slotBCreds.queryParams === 'object') {
+      for (const v of Object.values(slotBCreds.queryParams)) addCredentialStringValues(bOwn, v);
+    }
+    if (slotBCreds.bodyFields && typeof slotBCreds.bodyFields === 'object') {
+      for (const v of Object.values(slotBCreds.bodyFields)) addCredentialStringValues(bOwn, v);
+    }
+  }
+  for (const extra of Array.isArray(bExtraSecrets) ? bExtraSecrets : []) {
+    const s = String(extra || '').trim();
+    if (s.length >= 4) bOwn.add(s);
+  }
+  return (Array.isArray(slotASecrets) ? slotASecrets : [])
+    .map((v) => String(v || '').trim())
+    .filter((v) => v.length >= 6 && !bOwn.has(v));
+}
+
+function decodeHtmlEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function parseTagAttrsLinear(attrText) {
+  const attrs = {};
+  const s = String(attrText || '');
+  let i = 0;
+  while (i < s.length) {
+    while (i < s.length && s.charCodeAt(i) <= 32) i++;
+    if (i >= s.length) break;
+    const nameStart = i;
+    while (i < s.length && /[a-zA-Z0-9_:-]/.test(s[i])) i++;
+    const attrName = s.slice(nameStart, i).toLowerCase();
+    if (!attrName) { i++; continue; }
+    while (i < s.length && s.charCodeAt(i) <= 32) i++;
+    if (i >= s.length || s[i] !== '=') { attrs[attrName] = ''; continue; }
+    i++;
+    while (i < s.length && s.charCodeAt(i) <= 32) i++;
+    if (i >= s.length) { attrs[attrName] = ''; break; }
+    let val = '';
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      i++;
+      const end = s.indexOf(ch, i);
+      if (end < 0) break;
+      val = s.slice(i, end);
+      i = end + 1;
+    } else {
+      const start = i;
+      while (i < s.length && s.charCodeAt(i) > 32 && s[i] !== '>') i++;
+      val = s.slice(start, i);
+    }
+    attrs[attrName] = decodeHtmlEntities(val);
+  }
+  return attrs;
+}
+
+// Safe linear CSRF extractor (JSON dotted field or HTML meta/input selector; zero eval, zero ReDoS).
+export function extractCsrfToken(body, { field = '', selector = '' } = {}) {
+  const raw = String(body || '');
+  if (!raw.trim()) return '';
+  const fPath = String(field || '').trim();
+  if (fPath) {
+    try {
+      const val = getDottedJsonValue(JSON.parse(raw), fPath);
+      if (typeof val === 'string' && val.trim()) return val.trim();
+      if (typeof val === 'number') return String(val);
+    } catch { /* not JSON */ }
+  }
+  const sel = String(selector || '').trim();
+  if (sel) {
+    let tagFilter = '';
+    let wantName = '';
+    let wantId = '';
+    const idOnly = /^#([a-zA-Z0-9_.:-]+)$/.exec(sel);
+    if (idOnly) {
+      wantId = idOnly[1].toLowerCase();
+    } else {
+      const mTag = /^([a-zA-Z][a-zA-Z0-9]*)/.exec(sel);
+      if (mTag) tagFilter = mTag[1].toLowerCase();
+      const mAttr = /\[\s*(name|id)\s*=\s*["']?([^"'\]]+)["']?\s*\]/i.exec(sel);
+      if (mAttr) {
+        if (mAttr[1].toLowerCase() === 'name') wantName = mAttr[2].trim().toLowerCase();
+        else wantId = mAttr[2].trim().toLowerCase();
+      }
+      const mHash = /#([a-zA-Z0-9_.:-]+)/.exec(sel);
+      if (mHash && !wantId) wantId = mHash[1].toLowerCase();
+    }
+    const low = raw.toLowerCase();
+    const targetTags = tagFilter ? [tagFilter] : ['meta', 'input'];
+    for (const tag of targetTags) {
+      const needle = `<${tag}`;
+      let pos = 0;
+      while (pos < low.length) {
+        const idx = low.indexOf(needle, pos);
+        if (idx < 0) break;
+        const after = low.charCodeAt(idx + needle.length);
+        if (after > 32 && after !== 62 && after !== 47) { pos = idx + needle.length; continue; }
+        const gt = raw.indexOf('>', idx + needle.length);
+        if (gt < 0) break;
+        const attrText = raw.slice(idx + needle.length, gt).replace(/\/$/, '');
+        const attrs = parseTagAttrsLinear(attrText);
+        const nameOk = !wantName || String(attrs.name || '').toLowerCase() === wantName;
+        const idOk = !wantId || String(attrs.id || '').toLowerCase() === wantId;
+        if (nameOk && idOk) {
+          const tok = tag === 'meta' ? attrs.content : attrs.value;
+          if (typeof tok === 'string' && tok.trim()) return tok.trim();
+        }
+        pos = gt + 1;
+      }
+    }
+  }
+  return '';
+}
+
+export function validateCsrfSource(csrfSource, targetUrl, scopeHosts) {
+  if (!csrfSource || typeof csrfSource !== 'object') return { ok: true, enabled: false };
+  const rawUrl = String(csrfSource.url || '').trim();
+  if (!rawUrl) return { ok: false, code: 'CSRF_SOURCE_INVALID', error: 'csrfSource.url is required' };
+  let targetObj;
+  let srcObj;
+  try {
+    targetObj = new URL(String(targetUrl || ''));
+    srcObj = new URL(rawUrl, targetObj);
+  } catch {
+    return { ok: false, code: 'CSRF_SOURCE_INVALID', error: 'csrfSource.url is invalid' };
+  }
+  if (srcObj.protocol !== 'http:' && srcObj.protocol !== 'https:') {
+    return { ok: false, code: 'CSRF_SOURCE_INVALID', error: 'csrfSource.url must be http(s)' };
+  }
+  if (srcObj.origin !== targetObj.origin) {
+    return { ok: false, code: 'CSRF_SOURCE_ORIGIN_MISMATCH', error: 'csrfSource.url must share the exact same origin as target request' };
+  }
+  if (!isExplicitlyInScope(srcObj.hostname, scopeHosts)) {
+    return { ok: false, code: 'SCOPE_DENIED', error: 'csrfSource host is not explicitly in scopeHosts' };
+  }
+  if (isDestructiveGetUrl(srcObj.toString())) {
+    return { ok: false, code: 'CSRF_SOURCE_DESTRUCTIVE', error: 'csrfSource.url appears destructive and is refused' };
+  }
+  const field = typeof csrfSource.field === 'string' ? csrfSource.field.trim() : '';
+  const selector = typeof csrfSource.selector === 'string' ? csrfSource.selector.trim() : '';
+  if (!field && !selector) {
+    return { ok: false, code: 'CSRF_SOURCE_INVALID', error: 'csrfSource requires field or selector' };
+  }
+  return { ok: true, enabled: true, url: srcObj.toString(), field, selector };
+}
+
+function isCsrfTokenName(name) {
+  const toks = tokenizeFieldName(name);
+  return toks.includes('csrf') || toks.includes('xsrf');
+}
+
+export function injectCsrfIntoSlotCreds(template, slotCreds, csrfToken) {
+  const tok = String(csrfToken || '').trim();
+  if (!tok) return slotCreds;
+  const out = {
+    ...(slotCreds && typeof slotCreds === 'object' ? slotCreds : {}),
+    extraHeaders: { ...((slotCreds && slotCreds.extraHeaders) || {}) },
+    queryParams: { ...((slotCreds && slotCreds.queryParams) || {}) },
+    bodyFields: { ...((slotCreds && slotCreds.bodyFields) || {}) },
+  };
+  const rk = (template && template.requiredKinds) || {};
+  for (const h of rk.headers || []) {
+    if (isCsrfTokenName(h)) out.extraHeaders[h] = tok;
+  }
+  for (const qp of rk.queryParams || []) {
+    if (isCsrfTokenName(qp)) out.queryParams[qp] = tok;
+  }
+  for (const bf of rk.bodyFields || []) {
+    if (isCsrfTokenName(bf)) out.bodyFields[bf] = tok;
+  }
+  return out;
+}
+
+export async function fetchCsrfForSlot({
+  csrfCfg,
+  slotCreds,
+  forbiddenSecrets = [],
+  scopeHosts = [],
+  getScopeHosts = null,
+  allowedLocalHosts = {},
+  rateLimiter = null,
+  maxBodyBytes = MAX_RESPONSE_BYTES,
+  isPaused = () => false,
+  deadlineMs = Infinity,
+  dnsLookup = dns.promises.lookup,
+  activeRequests = null,
+  sendFn = sendScopedRequest,
+} = {}) {
+  const authHeaders = {
+    ...(filterAuthCookies(slotCreds && slotCreds.cookieHeader) ? { cookieHeader: filterAuthCookies(slotCreds.cookieHeader) } : {}),
+    ...(slotCreds && slotCreds.authorization ? { authorization: slotCreds.authorization } : {}),
+    ...(slotCreds && slotCreds.extraHeaders ? { extraHeaders: slotCreds.extraHeaders } : {}),
+  };
+  const res = await sendFn({
+    method: 'GET',
+    url: csrfCfg.url,
+    headers: {},
+    body: '',
+    authHeaders,
+    scopeHosts,
+    getScopeHosts,
+    allowedLocalHosts,
+    rateLimiter,
+    maxBodyBytes,
+    followRedirects: true,
+    isPaused,
+    deadlineMs,
+    dnsLookup,
+    activeRequests,
+    forbiddenSecrets,
+  });
+  if (!res || !res.ok) {
+    return { ok: false, code: (res && res.code) || 'CSRF_SOURCE_FAILED', error: (res && res.error) || 'csrfSource fetch failed' };
+  }
+  if (res.status < 200 || res.status >= 300) {
+    return { ok: false, code: 'CSRF_SOURCE_FAILED', error: `csrfSource returned HTTP ${res.status}` };
+  }
+  const token = extractCsrfToken(res.body, { field: csrfCfg.field, selector: csrfCfg.selector });
+  if (!token) {
+    return { ok: false, code: 'CSRF_SOURCE_FAILED', error: 'csrfSource did not contain a CSRF token matching field/selector' };
+  }
+  return { ok: true, token };
+}
+
+function setDottedJsonField(obj, dottedPath, value) {
+  const segs = [];
+  const re = /([^.[\]]+)|\[(\d+)\]/g;
+  let m;
+  while ((m = re.exec(String(dottedPath || ''))) !== null) {
+    segs.push(m[1] !== undefined ? m[1] : Number(m[2]));
+  }
+  if (!segs.length) return;
+  let cur = obj;
+  for (let i = 0; i < segs.length - 1; i++) {
+    const k = segs[i];
+    const nextK = segs[i + 1];
+    if (cur[k] === undefined || cur[k] === null || typeof cur[k] !== 'object') {
+      cur[k] = typeof nextK === 'number' ? [] : {};
+    }
+    cur = cur[k];
+  }
+  cur[segs[segs.length - 1]] = value;
+}
+
+function injectBodyFields(template, slotBf) {
+  if (!slotBf || typeof slotBf !== 'object' || !Object.keys(slotBf).length) return template.cleanBody;
+  const ctLow = String(template.contentType || '').toLowerCase();
+  const baseTrim = String(template.cleanBody || '').trim();
+  const mpBoundary = ctLow.includes('multipart/form-data') || String(template.originalBody || '').startsWith('--')
+    ? parseMultipartBoundary(template.contentType, template.originalBody)
+    : '';
+  if (mpBoundary) {
+    const delim = `--${mpBoundary}`;
+    const closingIdx = String(template.cleanBody || '').lastIndexOf(`${delim}--`);
+    const prefix = closingIdx >= 0 ? template.cleanBody.slice(0, closingIdx) : '';
+    const added = Object.entries(slotBf)
+      .map(([k, v]) => `${delim}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`)
+      .join('');
+    return `${prefix}${added}${delim}--\r\n`;
+  }
+  if (ctLow.includes('json') || ((baseTrim.startsWith('{') && baseTrim.endsWith('}')) || (baseTrim.startsWith('[') && baseTrim.endsWith(']')))) {
+    try {
+      const parsed = JSON.parse(baseTrim || '{}');
+      for (const [k, v] of Object.entries(slotBf)) setDottedJsonField(parsed, k, v);
+      return JSON.stringify(parsed);
+    } catch { return template.cleanBody; }
+  }
+  try {
+    const sp = new URLSearchParams(baseTrim);
+    for (const [k, v] of Object.entries(slotBf)) sp.set(k, String(v));
+    return sp.toString();
+  } catch { return template.cleanBody; }
+}
+
+export function hasRawAnyCreds(c) {
   if (!c || typeof c !== 'object') return false;
   if (c.cookieHeader && String(c.cookieHeader).trim()) return true;
   if (c.authorization && String(c.authorization).trim()) return true;
@@ -1144,7 +1514,7 @@ function hasRawAnyCreds(c) {
   return false;
 }
 
-function hasAnyCreds(c) {
+export function hasAnyCreds(c) {
   if (!c || typeof c !== 'object') return false;
   if (filterAuthCookies(c.cookieHeader)) return true;
   if (c.authorization && String(c.authorization).trim()) return true;
@@ -1156,7 +1526,7 @@ function hasAnyCreds(c) {
   return false;
 }
 
-function credsFingerprint(c) {
+export function credsFingerprint(c) {
   if (!c || typeof c !== 'object') return '';
   const extra = Object.entries(c.extraHeaders && typeof c.extraHeaders === 'object' ? c.extraHeaders : {})
     .map(([k, v]) => [k.toLowerCase(), String(v ?? '').trim()])
@@ -1195,18 +1565,18 @@ export function missingRequiredHeaders(credsSlot, requiredHeaderLows = []) {
   return requiredHeaderLows.filter((h) => !avail.has(h));
 }
 
-function stripSensitiveJsonFields(val, prefix, requiredBodyFields, secretSet, origBodyFields, depth = 0) {
+function stripSensitiveJsonFields(val, prefix, requiredBodyFields, secretSet, origBodyFields, knownASecrets, depth = 0) {
   if (val === null || val === undefined || depth > 8) return val;
   if (Array.isArray(val)) {
     return val.map((item, idx) =>
-      stripSensitiveJsonFields(item, `${prefix}[${idx}]`, requiredBodyFields, secretSet, origBodyFields, depth + 1)
+      stripSensitiveJsonFields(item, `${prefix}[${idx}]`, requiredBodyFields, secretSet, origBodyFields, knownASecrets, depth + 1)
     );
   }
   if (typeof val === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(val)) {
       const p = prefix ? `${prefix}.${k}` : k;
-      if (SENSITIVE_FIELD_RE.test(k) || SENSITIVE_QUERY_RE.test(k)) {
+      if (isRequiredAuthFieldName(k, typeof v === 'string' ? v : '', knownASecrets)) {
         requiredBodyFields.push(p);
         if (typeof v === 'string' && v.trim()) {
           addCredentialStringValues(secretSet, v);
@@ -1214,7 +1584,7 @@ function stripSensitiveJsonFields(val, prefix, requiredBodyFields, secretSet, or
         }
         continue;
       }
-      out[k] = stripSensitiveJsonFields(v, p, requiredBodyFields, secretSet, origBodyFields, depth + 1);
+      out[k] = stripSensitiveJsonFields(v, p, requiredBodyFields, secretSet, origBodyFields, knownASecrets, depth + 1);
     }
     return out;
   }
@@ -1222,14 +1592,14 @@ function stripSensitiveJsonFields(val, prefix, requiredBodyFields, secretSet, or
 }
 
 // Unified request template shared by BOTH browser_replay and browser_authz_diff.
-// Strips all auth/session/CSRF/token values from headers, query params, and body
-// (nested JSON, form-urlencoded, multipart/form-data).
-export function buildRequestTemplate(rawReq = {}, slotACreds = null) {
+// Uses narrow tokenized auth detection for requiredKinds while preserving broad redaction.
+export function buildRequestTemplate(rawReq = {}, slotACreds = null, { allowOrigAFallback = true } = {}) {
   const method = String(rawReq.method || 'GET').trim().toUpperCase() || 'GET';
   const rawUrl = String(rawReq.url || '').trim();
   const rawHeaders = rawReq.headers && typeof rawReq.headers === 'object' ? rawReq.headers : {};
   const rawBody = rawReq.body === null || rawReq.body === undefined ? '' : String(rawReq.body);
   const contentType = String(rawReq.contentType || getHeaderValueCaseInsensitive(rawHeaders, 'content-type') || '');
+  const knownASecrets = collectSlotSecretValues(slotACreds);
 
   const requiredKinds = {
     cookie: false,
@@ -1244,6 +1614,7 @@ export function buildRequestTemplate(rawReq = {}, slotACreds = null) {
   const origBodyFields = {};
   let origCookie = '';
   let origAuth = '';
+  const identityHeadersFromA = detectIdentityHintHeaders(rawHeaders);
 
   const cleanHeaders = {};
   for (const [kRaw, vRaw] of Object.entries(rawHeaders)) {
@@ -1255,9 +1626,20 @@ export function buildRequestTemplate(rawReq = {}, slotACreds = null) {
     if (low === 'cookie') {
       const authCookies = filterAuthCookies(val);
       if (authCookies) {
-        requiredKinds.cookie = true;
-        origCookie = authCookies;
-        addCredentialStringValues(secretSet, authCookies);
+        let hasAuthCookie = false;
+        for (const pair of authCookies.split(';')) {
+          const eq = pair.indexOf('=');
+          const cname = eq > 0 ? pair.slice(0, eq).trim() : pair.trim();
+          const cval = eq > 0 ? pair.slice(eq + 1).trim() : '';
+          if (isRequiredAuthCookieName(cname, cval, knownASecrets)) {
+            hasAuthCookie = true;
+            addCredentialStringValues(secretSet, `${cname}=${cval}`);
+          }
+        }
+        if (hasAuthCookie) {
+          requiredKinds.cookie = true;
+          origCookie = authCookies;
+        }
       }
       continue;
     }
@@ -1269,7 +1651,7 @@ export function buildRequestTemplate(rawReq = {}, slotACreds = null) {
       }
       continue;
     }
-    if (SENSITIVE_HEADER_RE.test(k) || isCredentialHeaderName(k)) {
+    if (isRequiredAuthFieldName(k, val, knownASecrets)) {
       if (val.trim()) {
         if (!requiredKinds.headers.includes(low)) requiredKinds.headers.push(low);
         origHeaderMap[k] = val;
@@ -1284,7 +1666,7 @@ export function buildRequestTemplate(rawReq = {}, slotACreds = null) {
   try {
     const u = new URL(rawUrl);
     for (const [k, v] of [...u.searchParams.entries()]) {
-      if (SENSITIVE_QUERY_RE.test(k)) {
+      if (isRequiredAuthFieldName(k, v, knownASecrets)) {
         u.searchParams.delete(k);
         if (!requiredKinds.queryParams.includes(k)) requiredKinds.queryParams.push(k);
         if (String(v || '').trim()) {
@@ -1309,7 +1691,7 @@ export function buildRequestTemplate(rawReq = {}, slotACreds = null) {
         const kept = [];
         for (const p of parts) {
           const pname = String(p.name || '').trim();
-          if (pname && (SENSITIVE_FIELD_RE.test(pname) || SENSITIVE_QUERY_RE.test(pname))) {
+          if (pname && isRequiredAuthFieldName(pname, p.value, knownASecrets)) {
             if (!requiredKinds.bodyFields.includes(pname)) requiredKinds.bodyFields.push(pname);
             if (p.value.trim()) {
               origBodyFields[pname] = p.value.trim();
@@ -1325,14 +1707,14 @@ export function buildRequestTemplate(rawReq = {}, slotACreds = null) {
     } else if (ctLow.includes('json') || ((bodyTrim.startsWith('{') && bodyTrim.endsWith('}')) || (bodyTrim.startsWith('[') && bodyTrim.endsWith(']')))) {
       try {
         const parsed = JSON.parse(bodyTrim);
-        const stripped = stripSensitiveJsonFields(parsed, '', requiredKinds.bodyFields, secretSet, origBodyFields, 0);
+        const stripped = stripSensitiveJsonFields(parsed, '', requiredKinds.bodyFields, secretSet, origBodyFields, knownASecrets, 0);
         cleanBody = JSON.stringify(stripped);
       } catch { /* keep */ }
     } else if (ctLow.includes('application/x-www-form-urlencoded') || (bodyTrim.includes('=') && !/[\s{}]/.test(bodyTrim))) {
       try {
         const sp = new URLSearchParams(bodyTrim);
         for (const [k, v] of [...sp.entries()]) {
-          if (SENSITIVE_FIELD_RE.test(k) || SENSITIVE_QUERY_RE.test(k)) {
+          if (isRequiredAuthFieldName(k, v, knownASecrets)) {
             sp.delete(k);
             if (!requiredKinds.bodyFields.includes(k)) requiredKinds.bodyFields.push(k);
             if (String(v || '').trim()) {
@@ -1346,7 +1728,7 @@ export function buildRequestTemplate(rawReq = {}, slotACreds = null) {
     }
   }
 
-  for (const s of collectSlotSecretValues(slotACreds)) {
+  for (const s of knownASecrets) {
     addCredentialStringValues(secretSet, s);
   }
 
@@ -1359,14 +1741,23 @@ export function buildRequestTemplate(rawReq = {}, slotACreds = null) {
     cleanHeaders,
     cleanBody,
     requiredKinds,
+    identityHeadersFromA,
     sourceSecretValues: [...secretSet],
-    _origA: {
-      cookieHeader: origCookie,
-      authorization: origAuth,
-      extraHeaders: origHeaderMap,
-      queryParams: origQueryMap,
-      bodyFields: origBodyFields,
-    },
+    _origA: allowOrigAFallback
+      ? {
+          cookieHeader: origCookie,
+          authorization: origAuth,
+          extraHeaders: origHeaderMap,
+          queryParams: origQueryMap,
+          bodyFields: origBodyFields,
+        }
+      : {
+          cookieHeader: '',
+          authorization: '',
+          extraHeaders: {},
+          queryParams: {},
+          bodyFields: {},
+        },
   };
 }
 
@@ -1439,15 +1830,17 @@ export function applyTemplateForSlot(template, slotLabel, slotCreds = {}) {
     }
     if (rk.bodyFields && rk.bodyFields.length) {
       let allPresent = true;
+      const resolvedBf = {};
       for (const bf of rk.bodyFields) {
         const val = slotBf[bf] !== undefined && String(slotBf[bf]).trim()
           ? String(slotBf[bf])
           : (isSlotA && template._origA.bodyFields[bf] ? template._origA.bodyFields[bf] : '');
         if (!val) { missingCredentials.push(`body:${bf}`); allPresent = false; }
+        else resolvedBf[bf] = val;
       }
-      if (allPresent && isSlotA && Object.keys(slotBf).length === 0) {
-        // Restore A's exact original body when slot A owns the captured template.
-        outBody = template.originalBody;
+      if (allPresent) {
+        if (isSlotA && Object.keys(slotBf).length === 0) outBody = template.originalBody;
+        else outBody = injectBodyFields(template, resolvedBf);
       }
     }
   }
@@ -1496,6 +1889,9 @@ export async function runAuthzDiff({
   fields = [],
   identityUrl = '',
   identityField = '',
+  csrfSource = null,
+  preResolvedCsrf = null,
+  allowOrigAFallback = true,
   scopeHosts = [],
   getScopeHosts = null,
   allowedLocalHosts = {},
@@ -1507,9 +1903,36 @@ export async function runAuthzDiff({
   activeRequests = null,
   sendFn = sendScopedRequest,
 } = {}) {
-  const template = buildRequestTemplate(request, creds.A || null);
-  const slotASecrets = template.sourceSecretValues.filter((v) => String(v || '').trim().length >= 6);
-  const knownSecrets = [...new Set([...collectCredentialValues(creds), ...template.sourceSecretValues])];
+  const effectiveScope = typeof getScopeHosts === 'function' ? getScopeHosts() : scopeHosts;
+
+  // A1: identityUrl MUST share exact same origin as target request (zero requests sent otherwise!)
+  let resolvedIdUrl = '';
+  const idUrlRaw = String(identityUrl || '').trim();
+  const idFieldRaw = String(identityField || '').trim();
+  if (idUrlRaw) {
+    let targetOrigin = '';
+    let idOrigin = '';
+    try {
+      const targetObj = new URL(String(request.url || ''));
+      const idObj = new URL(idUrlRaw, targetObj);
+      targetOrigin = targetObj.origin;
+      idOrigin = idObj.origin;
+      resolvedIdUrl = idObj.toString();
+    } catch {
+      return { ok: false, code: 'INVALID_IDENTITY_URL', error: 'identityUrl is invalid' };
+    }
+    if (idOrigin !== targetOrigin) {
+      return { ok: false, code: 'IDENTITY_ORIGIN_MISMATCH', error: 'identityUrl must share the exact same origin as target request' };
+    }
+  }
+
+  // A4: validate optional csrfSource before sending anything
+  const csrfCfg = validateCsrfSource(csrfSource, request.url, effectiveScope);
+  if (!csrfCfg.ok) return { ok: false, code: csrfCfg.code, error: csrfCfg.error };
+
+  const template = buildRequestTemplate(request, creds.A || null, { allowOrigAFallback });
+  const slotASecretsBase = template.sourceSecretValues.filter((v) => String(v || '').trim().length >= 6);
+  const knownSecretsSet = new Set([...collectCredentialValues(creds), ...template.sourceSecretValues]);
 
   const baseResp = {
     ok: true,
@@ -1518,17 +1941,62 @@ export async function runAuthzDiff({
     notice: AUTHZ_DIFF_NOTICE,
     request: {
       method: String(request.method || 'GET').toUpperCase(),
-      url: scrubKnownSecrets(redactUrlSecrets(request.url), knownSecrets),
+      url: scrubKnownSecrets(redactUrlSecrets(request.url), [...knownSecretsSet]),
     },
     dynamicFieldsIgnored: [],
     matchedFields: [],
+    privateMatchedFields: [],
+    publicMatchedFields: [],
+    differingFields: [],
+    identityHeadersFromA: template.identityHeadersFromA,
     identityVerified: false,
   };
 
   if (!hasRawAnyCreds(creds.B)) {
     return { ...baseResp, classification: 'session-missing', sessions: {} };
   }
-  const bApplied = applyTemplateForSlot(template, 'B', creds.B || {});
+
+  let credsA = creds.A || {};
+  let credsB = creds.B || {};
+  let csrfTokA = preResolvedCsrf && preResolvedCsrf.A ? String(preResolvedCsrf.A) : '';
+  let csrfTokB = preResolvedCsrf && preResolvedCsrf.B ? String(preResolvedCsrf.B) : '';
+
+  if (csrfCfg.enabled) {
+    if (!csrfTokA) {
+      const fA = await fetchCsrfForSlot({
+        csrfCfg, slotCreds: credsA, forbiddenSecrets: [],
+        scopeHosts, getScopeHosts, allowedLocalHosts, rateLimiter, maxBodyBytes,
+        isPaused, deadlineMs, dnsLookup, activeRequests, sendFn,
+      });
+      if (!fA.ok) return { ok: false, code: fA.code, error: scrubKnownSecrets(fA.error, [...knownSecretsSet]), session: 'A' };
+      csrfTokA = fA.token;
+    }
+    if (!csrfTokB) {
+      const forbidBeforeCsrf = computeForbiddenSecretsForB(slotASecretsBase, credsB);
+      const fB = await fetchCsrfForSlot({
+        csrfCfg, slotCreds: credsB, forbiddenSecrets: forbidBeforeCsrf,
+        scopeHosts, getScopeHosts, allowedLocalHosts, rateLimiter, maxBodyBytes,
+        isPaused, deadlineMs, dnsLookup, activeRequests, sendFn,
+      });
+      if (!fB.ok) return { ok: false, code: fB.code, error: scrubKnownSecrets(fB.error, [...knownSecretsSet]), session: 'B' };
+      csrfTokB = fB.token;
+    }
+    knownSecretsSet.add(csrfTokA);
+    knownSecretsSet.add(csrfTokB);
+    credsA = injectCsrfIntoSlotCreds(template, credsA, csrfTokA);
+    credsB = injectCsrfIntoSlotCreds(template, credsB, csrfTokB);
+  }
+
+  const knownSecrets = [...knownSecretsSet];
+  baseResp.request.url = scrubKnownSecrets(redactUrlSecrets(request.url), knownSecrets);
+  const slotASecrets = csrfTokA && csrfTokA.length >= 6
+    ? [...new Set([...slotASecretsBase, csrfTokA])]
+    : slotASecretsBase;
+  // A2: subtract B's OWN credential values so shared non-bleed cookies/keys (lang/consent) do not false-trip!
+  const forbiddenSecretsForB = computeForbiddenSecretsForB(slotASecrets, credsB, csrfTokB ? [csrfTokB] : []);
+  const forbiddenSecretsForAnon = slotASecrets;
+
+  const bApplied = applyTemplateForSlot(template, 'B', credsB);
   if (!bApplied.ok) {
     return {
       ...baseResp,
@@ -1538,7 +2006,7 @@ export async function runAuthzDiff({
       sessions: {},
     };
   }
-  if (!hasAnyCreds(creds.B)) {
+  if (!hasAnyCreds(credsB)) {
     return {
       ...baseResp,
       classification: 'credentials-incomplete',
@@ -1546,11 +2014,11 @@ export async function runAuthzDiff({
       sessions: {},
     };
   }
-  if (hasAnyCreds(creds.A) && credsFingerprint(creds.A) === credsFingerprint(creds.B)) {
+  if (hasAnyCreds(credsA) && credsFingerprint(credsA) === credsFingerprint(credsB)) {
     return { ...baseResp, classification: 'same-session', sessions: {} };
   }
 
-  const aApplied = applyTemplateForSlot(template, 'A', creds.A || {});
+  const aApplied = applyTemplateForSlot(template, 'A', credsA);
   const anonApplied = applyTemplateForSlot(template, 'Anon', {});
 
   const runApplied = (applied, forbiddenSecrets = []) => sendFn({
@@ -1572,16 +2040,12 @@ export async function runAuthzDiff({
     forbiddenSecrets,
   });
 
-  // Optional identity probe (strictly in-scope safe GET)
+  // Optional same-origin identity probe
   let identityVerified = false;
   let bSessionLivenessVerified = false;
-  const idUrlRaw = String(identityUrl || '').trim();
-  const idFieldRaw = String(identityField || '').trim();
-  if (idUrlRaw && idFieldRaw) {
-    let resolvedIdUrl = '';
-    try { resolvedIdUrl = new URL(idUrlRaw, request.url).toString(); } catch { resolvedIdUrl = ''; }
-    const idRisk = resolvedIdUrl ? assessRequestRisk({ method: 'GET', url: resolvedIdUrl }) : null;
-    if (resolvedIdUrl && idRisk && !idRisk.requiresConfirm && !isDestructiveGetUrl(resolvedIdUrl)) {
+  if (resolvedIdUrl && idFieldRaw) {
+    const idRisk = assessRequestRisk({ method: 'GET', url: resolvedIdUrl });
+    if (!idRisk.requiresConfirm && !isDestructiveGetUrl(resolvedIdUrl)) {
       const probeOne = (authHeaders, forbiddenSecrets) => sendFn({
         method: 'GET',
         url: resolvedIdUrl,
@@ -1601,17 +2065,17 @@ export async function runAuthzDiff({
         forbiddenSecrets,
       });
       const idAuthA = {
-        ...(filterAuthCookies(creds.A && creds.A.cookieHeader) ? { cookieHeader: filterAuthCookies(creds.A.cookieHeader) } : {}),
-        ...(creds.A && creds.A.authorization ? { authorization: creds.A.authorization } : {}),
-        ...(creds.A && creds.A.extraHeaders ? { extraHeaders: creds.A.extraHeaders } : {}),
+        ...(filterAuthCookies(credsA.cookieHeader) ? { cookieHeader: filterAuthCookies(credsA.cookieHeader) } : {}),
+        ...(credsA.authorization ? { authorization: credsA.authorization } : {}),
+        ...(credsA.extraHeaders ? { extraHeaders: credsA.extraHeaders } : {}),
       };
       const idAuthB = {
-        ...(filterAuthCookies(creds.B && creds.B.cookieHeader) ? { cookieHeader: filterAuthCookies(creds.B.cookieHeader) } : {}),
-        ...(creds.B && creds.B.authorization ? { authorization: creds.B.authorization } : {}),
-        ...(creds.B && creds.B.extraHeaders ? { extraHeaders: creds.B.extraHeaders } : {}),
+        ...(filterAuthCookies(credsB.cookieHeader) ? { cookieHeader: filterAuthCookies(credsB.cookieHeader) } : {}),
+        ...(credsB.authorization ? { authorization: credsB.authorization } : {}),
+        ...(credsB.extraHeaders ? { extraHeaders: credsB.extraHeaders } : {}),
       };
       const pA = await probeOne(idAuthA, []);
-      const pB = await probeOne(idAuthB, slotASecrets);
+      const pB = await probeOne(idAuthB, forbiddenSecretsForB);
       if (pA && pA.ok && pA.status >= 200 && pA.status < 300 && pB && pB.ok && pB.status >= 200 && pB.status < 300) {
         try {
           const valA = getDottedJsonValue(JSON.parse(pA.body), idFieldRaw);
@@ -1629,24 +2093,26 @@ export async function runAuthzDiff({
     }
   }
 
-  const rA1 = await runApplied(aApplied.ok ? aApplied : { url: template.cleanUrl, headers: template.cleanHeaders, body: template.cleanBody, authHeaders: creds.A || {} }, []);
+  const rA1 = await runApplied(aApplied.ok ? aApplied : { url: template.cleanUrl, headers: template.cleanHeaders, body: template.cleanBody, authHeaders: credsA }, []);
   if (!rA1.ok) return { ok: false, code: rA1.code || 'DIFF_FAILED', error: scrubKnownSecrets(rA1.error, knownSecrets), session: 'A' };
-  const rA2 = await runApplied(aApplied.ok ? aApplied : { url: template.cleanUrl, headers: template.cleanHeaders, body: template.cleanBody, authHeaders: creds.A || {} }, []);
+  const rA2 = await runApplied(aApplied.ok ? aApplied : { url: template.cleanUrl, headers: template.cleanHeaders, body: template.cleanBody, authHeaders: credsA }, []);
   if (!rA2.ok) return { ok: false, code: rA2.code || 'DIFF_FAILED', error: scrubKnownSecrets(rA2.error, knownSecrets), session: 'A_control' };
-  const rB = await runApplied(bApplied, slotASecrets);
+  const rB = await runApplied(bApplied, forbiddenSecretsForB);
   if (!rB.ok) return { ok: false, code: rB.code || 'DIFF_FAILED', error: scrubKnownSecrets(rB.error, knownSecrets), session: 'B' };
-  const rAnon = await runApplied(anonApplied, slotASecrets);
+  const rAnon = await runApplied(anonApplied, forbiddenSecretsForAnon);
   if (!rAnon.ok) return { ok: false, code: rAnon.code || 'DIFF_FAILED', error: scrubKnownSecrets(rAnon.error, knownSecrets), session: 'Anon' };
 
   const anyTruncated = Boolean(rA1.truncated || rA2.truncated || rB.truncated || rAnon.truncated);
   const sA1raw = summarizeSessionResp(rA1, fields, new Set(), knownSecrets);
   const sA2raw = summarizeSessionResp(rA2, fields, new Set(), knownSecrets);
   const dynamicKeys = new Set();
+  const stableKeys = new Set();
   if (sA1raw._flat && sA2raw._flat) {
     const allKeys = new Set([...Object.keys(sA1raw._flat), ...Object.keys(sA2raw._flat)]);
     for (const k of allKeys) {
       if (JSON.stringify(sA1raw._flat[k]) !== JSON.stringify(sA2raw._flat[k])) dynamicKeys.add(k);
       else if (VOLATILE_KEY_RE.test(k) || VIEWER_FIELD_RE.test(k)) dynamicKeys.add(k);
+      else stableKeys.add(k);
     }
   }
   const sAraw = summarizeSessionResp(rA1, fields, dynamicKeys, knownSecrets);
@@ -1664,27 +2130,32 @@ export async function runAuthzDiff({
   const aStable = aOk && a2Ok && sA.contentHash === sA2.contentHash;
   if (bOk) bSessionLivenessVerified = true;
 
-  // Field-level comparison across A, B, AND Anon (respect caller `fields` if specified)
+  // A5: strict per-field classification across A, A_control, B, and Anon
   const hasExplicitFields = Array.isArray(fields) && fields.length > 0;
-  const selectedKeys = hasExplicitFields && sAraw._flat
-    ? fields.filter((f) => Object.hasOwn(sAraw._flat, f))
-    : [];
-  const matchedFields = [];
+  const evalKeys = hasExplicitFields
+    ? fields.filter((f) => stableKeys.has(f))
+    : [...stableKeys].sort();
+
+  const privateMatchedFields = [];
+  const publicMatchedFields = [];
+  const differingFields = [];
   if (sAraw._flat && sBraw._flat) {
-    const candidateKeys = hasExplicitFields
-      ? selectedKeys
-      : Object.keys(sAraw._flat).filter((k) => !dynamicKeys.has(k));
-    for (const k of candidateKeys) {
+    for (const k of evalKeys) {
       if (Object.hasOwn(sBraw._flat, k) && JSON.stringify(sAraw._flat[k]) === JSON.stringify(sBraw._flat[k])) {
-        matchedFields.push(k);
+        const matchesAnon = anonOk && sAnonRaw._flat
+          && Object.hasOwn(sAnonRaw._flat, k)
+          && JSON.stringify(sAraw._flat[k]) === JSON.stringify(sAnonRaw._flat[k]);
+        if (matchesAnon) publicMatchedFields.push(k);
+        else privateMatchedFields.push(k);
+      } else {
+        differingFields.push(k);
       }
     }
   }
-  const anonMatchesAllSelected = hasExplicitFields && anonOk && Boolean(sAraw._flat && sAnonRaw._flat)
-    && selectedKeys.length > 0
-    && selectedKeys.every((k) => Object.hasOwn(sAnonRaw._flat, k) && JSON.stringify(sAraw._flat[k]) === JSON.stringify(sAnonRaw._flat[k]));
+  const matchedFields = privateMatchedFields.slice();
 
   let classification = 'inconclusive';
+  let label = 'not-candidate';
   let isCandidate = false;
   let caveat = undefined;
   let notice = AUTHZ_DIFF_NOTICE;
@@ -1697,17 +2168,32 @@ export async function runAuthzDiff({
       notice = `${AUTHZ_DIFF_NOTICE} ${caveat}`;
     }
   } else if (!bOk) {
-    // 500, 404, 429, 3xx -> inconclusive (NEVER falsely 'protected')
     classification = 'inconclusive';
-  } else if (hasExplicitFields && anonMatchesAllSelected) {
+  } else if (hasExplicitFields) {
+    if (privateMatchedFields.length > 0) {
+      classification = 'idor-candidate';
+      label = 'candidate';
+      isCandidate = true;
+    } else if (publicMatchedFields.length > 0 && differingFields.length === 0) {
+      classification = 'public-content';
+    } else if (publicMatchedFields.length > 0) {
+      classification = 'public-content';
+    } else {
+      classification = 'not-candidate';
+    }
+  } else if (privateMatchedFields.length > 0) {
+    const nonWeakPrivate = privateMatchedFields.filter((k) => !isWeakFieldName(k));
+    if (nonWeakPrivate.length > 0) {
+      classification = 'idor-candidate';
+      label = 'candidate';
+      isCandidate = true;
+    } else {
+      classification = 'possible';
+      label = 'possible';
+      isCandidate = false;
+    }
+  } else if (anonOk && sAnon.contentHash === sA.contentHash) {
     classification = 'public-content';
-  } else if (!hasExplicitFields && anonOk && sAnon.contentHash === sA.contentHash) {
-    classification = 'public-content';
-  } else if (bOk && (
-    (hasExplicitFields ? matchedFields.length > 0 : sB.contentHash === sA.contentHash)
-  ) && (hasExplicitFields ? !anonMatchesAllSelected : (!anonOk || sAnon.contentHash !== sA.contentHash))) {
-    classification = 'idor-candidate';
-    isCandidate = true;
   }
 
   return {
@@ -1715,13 +2201,16 @@ export async function runAuthzDiff({
     notice,
     ...(caveat ? { caveat } : {}),
     isCandidate,
-    label: isCandidate ? 'candidate' : 'not-candidate',
+    label,
     classification,
     identityVerified,
     bSessionLivenessVerified,
     sessions: { A: sA, A_control: sA2, B: sB, Anon: sAnon },
     dynamicFieldsIgnored: [...dynamicKeys].sort(),
     matchedFields,
+    privateMatchedFields,
+    publicMatchedFields,
+    differingFields,
   };
 }
 

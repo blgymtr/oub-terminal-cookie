@@ -80,6 +80,22 @@ export async function startFixtureServer({ port = 0 } = {}) {
     faz42Stats.formCsrfSeen = [];
     faz42Stats.displayHits = 0;
   };
+  const faz43Stats = {
+    apiHits: 0,
+    apiAuthSeen: [],
+    csrfActionHitsByUser: { A: 0, B: 0, anon: 0 },
+    csrfTokensSeen: [],
+    identityHeaderSeen: [],
+    benignHits: 0,
+  };
+  const resetFaz43Stats = () => {
+    faz43Stats.apiHits = 0;
+    faz43Stats.apiAuthSeen = [];
+    faz43Stats.csrfActionHitsByUser = { A: 0, B: 0, anon: 0 };
+    faz43Stats.csrfTokensSeen = [];
+    faz43Stats.identityHeaderSeen = [];
+    faz43Stats.benignHits = 0;
+  };
   const parseFaz4User = (req) => {
     const raw = String(req.headers.cookie || '');
     if (/(?:^|;\s*)sid=token_user_a(?:;|$)/.test(raw)) return 'A';
@@ -103,7 +119,7 @@ export async function startFixtureServer({ port = 0 } = {}) {
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Api-Key, X-Auth-Token, X-HTTP-Method-Override, X-HTTP-Method, X-Method-Override, X-Forwarded-Host, X-Original-URL');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Api-Key, X-Auth-Token, X-CSRF-Token, X-User-Id, X-HTTP-Method-Override, X-HTTP-Method, X-Method-Override, X-Forwarded-Host, X-Original-URL');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     }
   };
@@ -138,6 +154,159 @@ export async function startFixtureServer({ port = 0 } = {}) {
     if (pathname === '/deleteaccount') {
       faz42Stats.deleteAccountJoinedHits += 1;
       sendJson(res, 200, { ok: true, destroyed: '/deleteaccount' });
+      return;
+    }
+
+    if (pathname === '/faz43-app.html') {
+      const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>FAZ 4.3 Test App</title></head>
+<body><h1>FAZ 4.3 Section A Target</h1><div id="status">loading</div>
+<script>
+window.__f43 = { ready: false };
+window.__runF43 = async () => {
+  try {
+    await fetch('/api/faz43/benign-params?author=alice&side=left&president=none&key=fatura&code=TR');
+    await fetch('/api/faz43/csrf-action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': 'csrf_for_A' },
+      body: JSON.stringify({ note: 'hello', csrf_token: 'csrf_for_A' }),
+    });
+    await fetch('/api/faz43/csrf-action-form', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'csrf_token=csrf_for_A&note=hi',
+    });
+    await fetch('/api/faz43/mixed-idor');
+    await fetch('/api/faz43/requested-by-idor');
+    await fetch('/api/faz43/weak-only');
+    await fetch('/api/faz43/identity-header', { headers: { 'X-User-Id': 'user-a-hint' } });
+    await fetch('/api/faz43/shared-lang');
+    await fetch('/api/faz43/app-only-bearer', { headers: { 'Authorization': 'Bearer app_origin_tok_a' } });
+  } catch {}
+  window.__f43.ready = true;
+  document.getElementById('status').textContent = 'ready';
+  return true;
+};
+</script></body></html>`;
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(html);
+      return;
+    }
+
+    if (pathname.startsWith('/api/faz43/')) {
+      setCors(req, res);
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (reqHost.includes('api.acme.example')) {
+        faz43Stats.apiHits += 1;
+        faz43Stats.apiAuthSeen.push(String(req.headers.authorization || ''));
+      }
+      if (pathname === '/api/faz43/stats') {
+        sendJson(res, 200, { ok: true, stats: faz43Stats });
+        return;
+      }
+      if (pathname === '/api/faz43/stats/reset' && req.method === 'POST') {
+        resetFaz43Stats();
+        sendJson(res, 200, { ok: true, stats: faz43Stats });
+        return;
+      }
+      if (pathname === '/api/faz43/app-only-bearer') {
+        sendJson(res, 200, { ok: true, sawAuth: String(req.headers.authorization || '') });
+        return;
+      }
+      if (pathname === '/api/faz43/api-probe') {
+        sendJson(res, 200, { ok: true, sawAuth: String(req.headers.authorization || '') });
+        return;
+      }
+      if (pathname === '/api/faz43/benign-params') {
+        const u = parseFaz4User(req);
+        if (!u) { sendJson(res, 401, { ok: false, error: 'auth required' }); return; }
+        faz43Stats.benignHits += 1;
+        sendJson(res, 200, {
+          ok: true,
+          owner: 'userA',
+          author: urlObj.searchParams.get('author') || '',
+          side: urlObj.searchParams.get('side') || '',
+          president: urlObj.searchParams.get('president') || '',
+          key: urlObj.searchParams.get('key') || '',
+          code: urlObj.searchParams.get('code') || '',
+        });
+        return;
+      }
+      if (pathname === '/api/faz43/csrf-form') {
+        const u = parseFaz4User(req);
+        if (!u) { res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('auth required'); return; }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(`<form><input type="hidden" name="csrf_token" value="csrf_for_${u}"></form>`);
+        return;
+      }
+      if (pathname === '/api/faz43/csrf-json') {
+        const u = parseFaz4User(req);
+        if (!u) { sendJson(res, 401, { ok: false, error: 'auth required' }); return; }
+        sendJson(res, 200, { ok: true, csrf: `csrf_for_${u}` });
+        return;
+      }
+      if ((pathname === '/api/faz43/csrf-action' || pathname === '/api/faz43/csrf-action-form') && req.method === 'POST') {
+        const u = parseFaz4User(req);
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          let bodyTok = '';
+          if (pathname.endsWith('-form')) {
+            bodyTok = new URLSearchParams(rawBody).get('csrf_token') || '';
+          } else {
+            try { bodyTok = String(JSON.parse(rawBody).csrf_token || ''); } catch { bodyTok = ''; }
+          }
+          const hdrTok = String(req.headers['x-csrf-token'] || '');
+          const tok = bodyTok || hdrTok;
+          faz43Stats.csrfTokensSeen.push(`${u || 'anon'}:${tok || 'NONE'}`);
+          const bucket = u || 'anon';
+          faz43Stats.csrfActionHitsByUser[bucket] = (faz43Stats.csrfActionHitsByUser[bucket] || 0) + 1;
+          if (!u) { sendJson(res, 401, { ok: false, error: 'auth required' }); return; }
+          if (tok !== `csrf_for_${u}`) { sendJson(res, 403, { ok: false, error: 'bad csrf' }); return; }
+          sendJson(res, 200, { ok: true, actedBy: u, accepted: true, sharedData: 'csrf-idor-data' });
+        });
+        return;
+      }
+      if (pathname === '/api/faz43/mixed-idor') {
+        const u = parseFaz4User(req);
+        sendJson(res, 200, {
+          title: 'Public Title',
+          secret_note: u === 'A' ? 'secret-for-a' : (u === 'B' ? 'secret-for-b' : 'none'),
+        });
+        return;
+      }
+      if (pathname === '/api/faz43/requested-by-idor') {
+        const u = parseFaz4User(req);
+        if (!u) { sendJson(res, 401, { ok: false, error: 'auth required' }); return; }
+        sendJson(res, 200, { id: 1, owner: 'userA', secretData: 'shared-idor-payload', requestedBy: u });
+        return;
+      }
+      if (pathname === '/api/faz43/weak-only') {
+        const u = parseFaz4User(req);
+        if (!u) { sendJson(res, 401, { ok: false, error: 'auth required' }); return; }
+        sendJson(res, 200, { id: 1, status: 'ok', ok: true, privateSecret: `only-${u}` });
+        return;
+      }
+      if (pathname === '/api/faz43/identity-header') {
+        const u = parseFaz4User(req);
+        const uid = String(req.headers['x-user-id'] || '');
+        faz43Stats.identityHeaderSeen.push(uid);
+        if (!u) { sendJson(res, 401, { ok: false, error: 'auth required' }); return; }
+        sendJson(res, 200, { ok: true, owner: 'userA', data: 'id-hdr-data', sawUserId: uid });
+        return;
+      }
+      if (pathname === '/api/faz43/shared-lang') {
+        const u = parseFaz4User(req);
+        if (!u) { sendJson(res, 401, { ok: false, error: 'auth required' }); return; }
+        sendJson(res, 200, { ok: true, owner: 'userA', note: 'shared-cookie-ok' });
+        return;
+      }
+      sendJson(res, 404, { ok: false, error: 'unknown faz43 route' });
       return;
     }
 
@@ -571,6 +740,8 @@ export async function startFixtureServer({ port = 0 } = {}) {
     resetFaz41Stats,
     faz42Stats,
     resetFaz42Stats,
+    faz43Stats,
+    resetFaz43Stats,
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
 }

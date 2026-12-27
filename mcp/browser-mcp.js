@@ -25,6 +25,7 @@ import { redactText } from './redact.js';
 import {
   MAX_RESPONSE_BYTES,
   DEFAULT_RATE_LIMIT_PER_10S,
+  AUTHZ_DIFF_NOTICE,
   isExplicitlyInScope,
   isDestructiveGetUrl,
   assessRequestRisk,
@@ -33,6 +34,13 @@ import {
   buildRequestPreview,
   buildRequestTemplate,
   applyTemplateForSlot,
+  validateCsrfSource,
+  fetchCsrfForSlot,
+  injectCsrfIntoSlotCreds,
+  computeForbiddenSecretsForB,
+  hasRawAnyCreds,
+  hasAnyCreds,
+  credsFingerprint,
   isCredentialHeaderName,
   extractRequiredCustomCreds,
   missingRequiredHeaders,
@@ -90,6 +98,20 @@ export function computeActionTimeoutMs(params, mode, { actionTimeoutMs = ACTION_
     return Math.max(waitFloor, est);
   }
   return waitFloor;
+}
+
+function mergePreviewHeaders(headers = {}, authHeaders = {}) {
+  const out = { ...(headers && typeof headers === 'object' ? headers : {}) };
+  if (authHeaders && typeof authHeaders === 'object') {
+    if (authHeaders.cookieHeader) out.Cookie = String(authHeaders.cookieHeader);
+    if (authHeaders.authorization) out.Authorization = String(authHeaders.authorization);
+    if (authHeaders.extraHeaders && typeof authHeaders.extraHeaders === 'object') {
+      for (const [k, v] of Object.entries(authHeaders.extraHeaders)) {
+        if (v !== undefined && v !== null && String(v) !== '') out[k] = String(v);
+      }
+    }
+  }
+  return out;
 }
 
 function markUntrusted(obj) {
@@ -426,6 +448,16 @@ export const TOOL_DEFS = Object.freeze([
         headers: { type: 'object', additionalProperties: { type: 'string' } },
         body: { type: 'string' },
         followRedirects: { type: 'boolean' },
+        csrfSource: {
+          type: 'object',
+          properties: {
+            url: { type: 'string' },
+            field: { type: 'string' },
+            selector: { type: 'string' },
+          },
+          required: ['url'],
+          additionalProperties: false,
+        },
         slot: { type: 'string', enum: ['A', 'B'] },
         tabId: { type: 'integer' },
       },
@@ -450,6 +482,16 @@ export const TOOL_DEFS = Object.freeze([
         fields: { type: 'array', items: { type: 'string' } },
         identityUrl: { type: 'string' },
         identityField: { type: 'string' },
+        csrfSource: {
+          type: 'object',
+          properties: {
+            url: { type: 'string' },
+            field: { type: 'string' },
+            selector: { type: 'string' },
+          },
+          required: ['url'],
+          additionalProperties: false,
+        },
         tabId: { type: 'integer' },
       },
       additionalProperties: false,
@@ -1991,11 +2033,13 @@ export async function startStandaloneBridge({
             answer(400, { ok: false, code: 'INVALID_URL', error: 'captured request URL is invalid' });
             return;
           }
+          const origOrigin = baseUrlObj.origin;
           if (typeof body.host === 'string' && body.host.trim()) {
             const hOv = body.host.trim();
             if (/^https?:\/\//i.test(hOv)) baseUrlObj.host = new URL(hOv).host;
             else baseUrlObj.host = hOv;
           }
+          const crossOriginOverride = baseUrlObj.origin !== origOrigin;
           if (typeof body.path === 'string' && body.path.trim()) {
             baseUrlObj.pathname = body.path.trim().startsWith('/') ? body.path.trim() : `/${body.path.trim()}`;
           }
@@ -2043,18 +2087,81 @@ export async function startStandaloneBridge({
               : (risk.hasOverride && risk.requiresConfirm
                 ? 'method-override'
                 : (proxyHeaders.length > 0 ? 'proxy-header' : (destructiveGet ? 'destructive-get' : 'mutating-request'))));
-          const approvedHash = canonicalRequestHash({ method: finalMethod, url: finalUrl, headers: finalHeaders, body: finalBody });
           const startRev = policyRevision;
+          const csrfCfg = validateCsrfSource(body.csrfSource, finalUrl, hosts);
+          if (!csrfCfg.ok) {
+            answer(csrfCfg.code === 'SCOPE_DENIED' ? 403 : 400, { ok: false, code: csrfCfg.code, error: csrfCfg.error, instanceId });
+            return;
+          }
 
           if (op === 'replay') {
             const slot = body.slot === 'B' ? 'B' : 'A';
+            // A6: resolve credentials & build actual sanitized outgoing request BEFORE any confirm card.
+            const credsRes = await runExtAction({ op: 'session-creds-for-host', host: baseUrlObj.hostname, origin: baseUrlObj.origin, tabId: body.tabId, slot }, actionTimeoutMs, slot);
+            if (!credsRes || !credsRes.ok) {
+              answer(403, { ok: false, code: (credsRes && credsRes.code) || 'CREDS_UNAVAILABLE', error: (credsRes && credsRes.error) || 'cannot read session credentials', instanceId });
+              return;
+            }
+            const template = buildRequestTemplate(
+              { method: finalMethod, url: finalUrl, headers: origReqHeaders, body: finalBody },
+              credsRes.A || null,
+              { allowOrigAFallback: !crossOriginOverride }
+            );
+            const slotASecretsBase = template.sourceSecretValues.filter((v) => String(v || '').trim().length >= 6);
+            let slotCreds = slot === 'B' ? (credsRes.B || {}) : (credsRes.A || {});
+            let csrfTok = '';
+            if (csrfCfg.enabled) {
+              const csrfForbid = slot === 'B' ? computeForbiddenSecretsForB(slotASecretsBase, slotCreds) : [];
+              const fCsrf = await fetchCsrfForSlot({
+                csrfCfg,
+                slotCreds,
+                forbiddenSecrets: csrfForbid,
+                getScopeHosts: () => hosts,
+                allowedLocalHosts,
+                rateLimiter: faz4Limiter,
+                maxBodyBytes: faz4MaxBodyBytes,
+                isPaused: () => paused,
+                deadlineMs: Date.now() + 30_000,
+                activeRequests: faz4ActiveRequests,
+              });
+              if (!fCsrf.ok) {
+                answer(403, { ok: false, code: fCsrf.code, error: fCsrf.error, instanceId });
+                return;
+              }
+              csrfTok = fCsrf.token;
+              slotCreds = injectCsrfIntoSlotCreds(template, slotCreds, csrfTok);
+            }
+            const applied = applyTemplateForSlot(template, slot, slotCreds);
+            if (!applied.ok) {
+              answer(403, {
+                ok: false,
+                code: 'CREDENTIALS_INCOMPLETE',
+                missingCredentials: applied.missingCredentials,
+                missingHeaders: applied.missingCredentials.filter((m) => m.startsWith('header:')).map((m) => m.slice(7)),
+                error: `session ${slot} is missing required credentials: ${applied.missingCredentials.join(', ')}`,
+                instanceId,
+              });
+              return;
+            }
+            const knownSecrets = [...new Set([
+              ...collectCredentialValues({ A: credsRes.A, B: credsRes.B }),
+              ...template.sourceSecretValues,
+              ...(csrfTok ? [csrfTok] : []),
+            ])];
+            const forbiddenSecrets = (slot === 'B' || crossOriginOverride)
+              ? computeForbiddenSecretsForB(slotASecretsBase, slotCreds, csrfTok ? [csrfTok] : [])
+              : [];
+
+            // Confirm hash and preview MUST cover the exact outgoing request (incl. authHeaders) that will be transmitted.
+            const outgoingHeaders = mergePreviewHeaders(applied.headers, applied.authHeaders);
+            const approvedHash = canonicalRequestHash({ method: finalMethod, url: applied.url, headers: outgoingHeaders, body: applied.body });
             if (needsConfirm) {
               const preview = buildRequestPreview({
                 method: finalMethod,
                 effectiveMethod: effMethod,
-                url: finalUrl,
-                headers: finalHeaders,
-                body: finalBody,
+                url: scrubKnownSecrets(applied.url, knownSecrets),
+                headers: outgoingHeaders,
+                body: scrubKnownSecrets(applied.body, knownSecrets),
                 sessionSlot: slot,
                 reason: confirmReason,
                 destructiveGet,
@@ -2077,37 +2184,11 @@ export async function startStandaloneBridge({
               if (!isExplicitlyInScope(baseUrlObj.hostname, hosts)) {
                 answer(403, { ok: false, code: 'SCOPE_DENIED', error: 'host no longer in explicit scopeHosts', instanceId }); return;
               }
-              const reHash = canonicalRequestHash({ method: finalMethod, url: finalUrl, headers: finalHeaders, body: finalBody });
+              const reHash = canonicalRequestHash({ method: finalMethod, url: applied.url, headers: outgoingHeaders, body: applied.body });
               if (reHash !== approvedHash || (conf.confirmHash && conf.confirmHash !== approvedHash)) {
                 answer(403, { ok: false, code: 'CONFIRM_REQUEST_MODIFIED', error: 'request changed after human confirmation', instanceId }); return;
               }
             }
-            const credsRes = await runExtAction({ op: 'session-creds-for-host', host: baseUrlObj.hostname, tabId: body.tabId, slot }, actionTimeoutMs, slot);
-            if (!credsRes || !credsRes.ok) {
-              answer(403, { ok: false, code: (credsRes && credsRes.code) || 'CREDS_UNAVAILABLE', error: (credsRes && credsRes.error) || 'cannot read session credentials', instanceId });
-              return;
-            }
-            const authHeaders = slot === 'B' ? (credsRes.B || {}) : (credsRes.A || {});
-            const template = buildRequestTemplate(
-              { method: finalMethod, url: finalUrl, headers: origReqHeaders, body: finalBody },
-              credsRes.A || null
-            );
-            const applied = applyTemplateForSlot(template, slot, authHeaders);
-            if (!applied.ok) {
-              answer(403, {
-                ok: false,
-                code: 'CREDENTIALS_INCOMPLETE',
-                missingCredentials: applied.missingCredentials,
-                missingHeaders: applied.missingCredentials.filter((m) => m.startsWith('header:')).map((m) => m.slice(7)),
-                error: `session ${slot} is missing required credentials: ${applied.missingCredentials.join(', ')}`,
-                instanceId,
-              });
-              return;
-            }
-            const forbiddenSecrets = slot === 'B'
-              ? template.sourceSecretValues.filter((v) => String(v || '').trim().length >= 6)
-              : [];
-            const knownSecrets = [...new Set([...collectCredentialValues({ A: credsRes.A, B: credsRes.B }), ...template.sourceSecretValues])];
             if (paused) { answer(403, { ok: false, code: 'PAUSED', error: 'STOP active before send', instanceId }); return; }
             const sendRes = await sendScopedRequest({
               method: finalMethod,
@@ -2157,20 +2238,125 @@ export async function startStandaloneBridge({
           }
 
           // op === 'authz-diff'
-          const credsRes = await runExtAction({ op: 'session-creds-for-host', host: baseUrlObj.hostname, tabId: body.tabId }, actionTimeoutMs);
+          // A1: validate identityUrl exact same origin BEFORE creds fetch or confirm cards.
+          const idUrlRaw = typeof body.identityUrl === 'string' ? body.identityUrl.trim() : '';
+          if (idUrlRaw) {
+            let idOrigin = '';
+            try { idOrigin = new URL(idUrlRaw, finalUrl).origin; } catch {
+              answer(400, { ok: false, code: 'INVALID_IDENTITY_URL', error: 'identityUrl is invalid', instanceId });
+              return;
+            }
+            if (idOrigin !== baseUrlObj.origin) {
+              answer(403, { ok: false, code: 'IDENTITY_ORIGIN_MISMATCH', error: 'identityUrl must share the exact same origin as target request', instanceId });
+              return;
+            }
+          }
+          const credsRes = await runExtAction({ op: 'session-creds-for-host', host: baseUrlObj.hostname, origin: baseUrlObj.origin, tabId: body.tabId }, actionTimeoutMs);
           if (!credsRes || !credsRes.ok) {
             answer(403, { ok: false, code: (credsRes && credsRes.code) || 'CREDS_UNAVAILABLE', error: (credsRes && credsRes.error) || 'cannot read session credentials', instanceId });
             return;
           }
           const sessionCreds = { A: credsRes.A || {}, B: credsRes.B || {} };
+
+          // A6: pre-confirm credential completeness check -- NEVER show confirm cards when B is missing creds or same-session!
+          const diffTemplate = buildRequestTemplate(
+            { method: finalMethod, url: finalUrl, headers: origReqHeaders, body: finalBody },
+            sessionCreds.A,
+            { allowOrigAFallback: !crossOriginOverride }
+          );
+          const diffKnownSet = new Set([...collectCredentialValues(sessionCreds), ...diffTemplate.sourceSecretValues]);
+          const preBase = {
+            ok: true,
+            instanceId,
+            isCandidate: false,
+            label: 'not-candidate',
+            notice: AUTHZ_DIFF_NOTICE,
+            request: { method: finalMethod, url: scrubKnownSecrets(redactUrlSecrets(finalUrl), [...diffKnownSet]) },
+            dynamicFieldsIgnored: [],
+            matchedFields: [],
+            privateMatchedFields: [],
+            publicMatchedFields: [],
+            differingFields: [],
+            identityHeadersFromA: diffTemplate.identityHeadersFromA,
+            identityVerified: false,
+            sessions: {},
+          };
+          if (!hasRawAnyCreds(sessionCreds.B)) {
+            answer(200, { ...preBase, classification: 'session-missing' });
+            return;
+          }
+          let preCredsA = sessionCreds.A;
+          let preCredsB = sessionCreds.B;
+          let preCsrf = null;
+          if (csrfCfg.enabled) {
+            const slotASecretsBase = diffTemplate.sourceSecretValues.filter((v) => String(v || '').trim().length >= 6);
+            const fA = await fetchCsrfForSlot({
+              csrfCfg, slotCreds: preCredsA, forbiddenSecrets: [],
+              getScopeHosts: () => hosts, allowedLocalHosts, rateLimiter: faz4Limiter,
+              maxBodyBytes: faz4MaxBodyBytes, isPaused: () => paused, deadlineMs: Date.now() + 30_000,
+              activeRequests: faz4ActiveRequests,
+            });
+            if (!fA.ok) { answer(403, { ok: false, code: fA.code, error: fA.error, session: 'A', instanceId }); return; }
+            const fB = await fetchCsrfForSlot({
+              csrfCfg, slotCreds: preCredsB, forbiddenSecrets: computeForbiddenSecretsForB(slotASecretsBase, preCredsB),
+              getScopeHosts: () => hosts, allowedLocalHosts, rateLimiter: faz4Limiter,
+              maxBodyBytes: faz4MaxBodyBytes, isPaused: () => paused, deadlineMs: Date.now() + 30_000,
+              activeRequests: faz4ActiveRequests,
+            });
+            if (!fB.ok) { answer(403, { ok: false, code: fB.code, error: fB.error, session: 'B', instanceId }); return; }
+            preCsrf = { A: fA.token, B: fB.token };
+            diffKnownSet.add(fA.token);
+            diffKnownSet.add(fB.token);
+            preCredsA = injectCsrfIntoSlotCreds(diffTemplate, preCredsA, fA.token);
+            preCredsB = injectCsrfIntoSlotCreds(diffTemplate, preCredsB, fB.token);
+          }
+          const preB = applyTemplateForSlot(diffTemplate, 'B', preCredsB);
+          if (!preB.ok) {
+            answer(200, {
+              ...preBase,
+              classification: 'credentials-incomplete',
+              missingCredentials: preB.missingCredentials,
+              missingHeaders: preB.missingCredentials.filter((m) => m.startsWith('header:')).map((m) => m.slice(7)),
+            });
+            return;
+          }
+          if (!hasAnyCreds(preCredsB)) {
+            answer(200, { ...preBase, classification: 'credentials-incomplete', missingCredentials: ['auth-session'] });
+            return;
+          }
+          if (hasAnyCreds(preCredsA) && credsFingerprint(preCredsA) === credsFingerprint(preCredsB)) {
+            answer(200, { ...preBase, classification: 'same-session' });
+            return;
+          }
+          const preA = applyTemplateForSlot(diffTemplate, 'A', preCredsA);
+          if (crossOriginOverride && !preA.ok) {
+            answer(200, {
+              ...preBase,
+              classification: 'credentials-incomplete',
+              missingCredentials: preA.missingCredentials,
+              missingHeaders: preA.missingCredentials.filter((m) => m.startsWith('header:')).map((m) => m.slice(7)),
+            });
+            return;
+          }
+          const preAnon = applyTemplateForSlot(diffTemplate, 'Anon', {});
+          const appliedBySlot = {
+            A: preA.ok ? preA : { url: diffTemplate.cleanUrl, headers: diffTemplate.cleanHeaders, body: diffTemplate.cleanBody },
+            B: preB,
+            Anon: preAnon,
+          };
+          const diffKnownList = [...diffKnownSet];
+
           if (needsConfirm) {
             for (const sLabel of ['A', 'B', 'Anon']) {
+              const slotReq = appliedBySlot[sLabel];
+              const slotOutgoingHeaders = mergePreviewHeaders(slotReq.headers, slotReq.authHeaders);
+              const slotHash = canonicalRequestHash({ method: finalMethod, url: slotReq.url, headers: slotOutgoingHeaders, body: slotReq.body });
               const preview = buildRequestPreview({
                 method: finalMethod,
                 effectiveMethod: effMethod,
-                url: finalUrl,
-                headers: finalHeaders,
-                body: finalBody,
+                url: scrubKnownSecrets(slotReq.url, diffKnownList),
+                headers: slotOutgoingHeaders,
+                body: scrubKnownSecrets(slotReq.body, diffKnownList),
                 sessionSlot: sLabel,
                 reason: destructiveGet ? 'destructive-get-diff' : (methodOverride ? 'method-override' : 'mutating-authz-diff'),
                 destructiveGet,
@@ -2180,7 +2366,7 @@ export async function startStandaloneBridge({
               const conf = await runExtAction({
                 op: 'confirm-request',
                 summary: preview,
-                confirmHash: approvedHash,
+                confirmHash: slotHash,
               }, confirmTimeoutMs);
               if (!conf || !conf.ok || !conf.approved) {
                 answer(403, { ok: false, code: (conf && conf.code) || 'CONFIRM_DENIED', deniedSession: sLabel, error: `human denied ${sLabel} session in authz-diff`, instanceId });
@@ -2189,14 +2375,22 @@ export async function startStandaloneBridge({
               if (paused || !isExplicitlyInScope(baseUrlObj.hostname, hosts)) {
                 answer(403, { ok: false, code: paused ? 'PAUSED' : 'SCOPE_DENIED', instanceId }); return;
               }
+              const reHash = canonicalRequestHash({ method: finalMethod, url: slotReq.url, headers: slotOutgoingHeaders, body: slotReq.body });
+              if (reHash !== slotHash || (conf.confirmHash && conf.confirmHash !== slotHash)) {
+                answer(403, { ok: false, code: 'CONFIRM_REQUEST_MODIFIED', deniedSession: sLabel, error: 'request changed after human confirmation', instanceId });
+                return;
+              }
             }
           }
           const diffRes = await runAuthzDiff({
             request: { method: finalMethod, url: finalUrl, headers: origReqHeaders, body: finalBody },
             creds: sessionCreds,
             fields: Array.isArray(body.fields) ? body.fields : [],
-            identityUrl: typeof body.identityUrl === 'string' ? body.identityUrl : '',
+            identityUrl: idUrlRaw,
             identityField: typeof body.identityField === 'string' ? body.identityField : '',
+            csrfSource: csrfCfg.enabled ? body.csrfSource : null,
+            preResolvedCsrf: preCsrf,
+            allowOrigAFallback: !crossOriginOverride,
             getScopeHosts: () => hosts,
             allowedLocalHosts,
             rateLimiter: faz4Limiter,
