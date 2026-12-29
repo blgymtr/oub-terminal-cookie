@@ -1,0 +1,568 @@
+{
+  "schemaVersion": 1,
+  "description": "Frozen hand-labeled ground truth for Faz 6 browser_recon endpoints & sourceMappingURL evaluation.",
+  "files": [
+    {
+      "file": "01-app.js",
+      "minified": false,
+      "description": "Modern Fetch API client with GET/PATCH/POST calls, query params, template literal path, and sourceMappingURL.",
+      "sourceMappingURL": "01-app.js.map",
+      "endpoints": [
+        {
+          "path": "/api/v1/users/me",
+          "raw": "/api/v1/users/me",
+          "method": "GET",
+          "params": [],
+          "line": 16,
+          "col": 28
+        },
+        {
+          "path": "/api/v1/users/profile",
+          "raw": "/api/v1/users/profile?include=roles&expand=org",
+          "method": "PATCH",
+          "params": ["include", "expand"],
+          "line": 24,
+          "col": 28
+        },
+        {
+          "path": "/api/v1/sessions/revoke",
+          "raw": "/api/v1/sessions/revoke",
+          "method": "POST",
+          "params": [],
+          "line": 33,
+          "col": 28
+        },
+        {
+          "path": "/api/v1/billing/invoices/${invoiceId}/download",
+          "raw": "/api/v1/billing/invoices/${invoiceId}/download",
+          "method": "GET",
+          "params": ["invoiceId"],
+          "line": 45,
+          "col": 17
+        }
+      ],
+      "decoys": [
+        { "value": "application/json", "kind": "mime-type", "line": 5, "col": 20 },
+        { "value": "text/html", "kind": "mime-type", "line": 6, "col": 14 },
+        { "value": "application/xhtml+xml", "kind": "mime-type", "line": 6, "col": 25 },
+        { "value": "application/pdf", "kind": "mime-type", "line": 47, "col": 25 },
+        { "value": "2026/12/29", "kind": "date", "line": 9, "col": 21 },
+        { "value": "/assets/icons/logo.svg", "kind": "static-asset", "line": 10, "col": 21 },
+        { "value": "./styles/main.css", "kind": "static-asset", "line": 11, "col": 19 },
+        { "value": "/a\\/b/g", "kind": "regex-literal", "line": 12, "col": 19 },
+        { "value": "/^\\/?([a-z0-9_-]+)\\/([0-9]+)$/i", "kind": "regex-literal", "line": 13, "col": 17 }
+      ]
+    },
+    {
+      "file": "02-axios-client.js",
+      "minified": false,
+      "description": "Axios-style REST service covering GET, POST, PUT, DELETE, PATCH and XML/MIME/asset decoys.",
+      "sourceMappingURL": null,
+      "endpoints": [
+        {
+          "path": "/api/v2/projects",
+          "raw": "/api/v2/projects?page=1&limit=20&status=active",
+          "method": "GET",
+          "params": ["page", "limit", "status"],
+          "line": 14,
+          "col": 23
+        },
+        {
+          "path": "/api/v2/projects/export",
+          "raw": "/api/v2/projects/export",
+          "method": "POST",
+          "params": [],
+          "line": 21,
+          "col": 24
+        },
+        {
+          "path": "/api/v2/projects/settings",
+          "raw": "/api/v2/projects/settings",
+          "method": "PUT",
+          "params": [],
+          "line": 27,
+          "col": 23
+        },
+        {
+          "path": "/api/v2/projects/archive",
+          "raw": "/api/v2/projects/archive?force=true",
+          "method": "DELETE",
+          "params": ["force"],
+          "line": 33,
+          "col": 26
+        },
+        {
+          "path": "/api/v2/members/role",
+          "raw": "/api/v2/members/role",
+          "method": "PATCH",
+          "params": [],
+          "line": 39,
+          "col": 15
+        }
+      ],
+      "decoys": [
+        { "value": "http://www.w3.org/2000/svg", "kind": "xml-namespace", "line": 4, "col": 17 },
+        { "value": "application/x-www-form-urlencoded", "kind": "mime-type", "line": 5, "col": 20 },
+        { "value": "multipart/form-data", "kind": "mime-type", "line": 6, "col": 22 },
+        { "value": "image/png", "kind": "mime-type", "line": 7, "col": 23 },
+        { "value": "2025/04/15", "kind": "date", "line": 8, "col": 22 },
+        { "value": "../images/banner.webp", "kind": "static-asset", "line": 9, "col": 21 }
+      ]
+    },
+    {
+      "file": "03-graphql-ws.js",
+      "minified": false,
+      "description": "GraphQL, batch GraphQL, WebSocket wss://, EventSource SSE, and CDN sourceMappingURL.",
+      "sourceMappingURL": "https://cdn.acme.example/maps/03-graphql-ws.js.map",
+      "endpoints": [
+        {
+          "path": "/graphql",
+          "raw": "/graphql",
+          "method": "POST",
+          "params": [],
+          "line": 11,
+          "col": 28
+        },
+        {
+          "path": "/api/v2/graphql/batch",
+          "raw": "/api/v2/graphql/batch",
+          "method": "POST",
+          "params": [],
+          "line": 20,
+          "col": 28
+        },
+        {
+          "path": "wss://stream.acme.example/ws/v1/notifications",
+          "pathname": "/ws/v1/notifications",
+          "raw": "wss://stream.acme.example/ws/v1/notifications?channel=alerts",
+          "method": "WS",
+          "params": ["channel"],
+          "line": 30,
+          "col": 25
+        },
+        {
+          "path": "/api/v1/events/stream",
+          "raw": "/api/v1/events/stream?topic=audit",
+          "method": "GET",
+          "params": ["topic"],
+          "line": 34,
+          "col": 27
+        }
+      ],
+      "decoys": [
+        { "value": "application/graphql+json", "kind": "mime-type", "line": 4, "col": 19 },
+        { "value": "text/event-stream", "kind": "mime-type", "line": 5, "col": 19 },
+        { "value": "font/woff2", "kind": "mime-type", "line": 6, "col": 20 },
+        { "value": "http://www.w3.org/1999/xhtml", "kind": "xml-namespace", "line": 7, "col": 19 },
+        { "value": "/[a-z]+\\/[0-9]+/gi", "kind": "regex-literal", "line": 8, "col": 17 },
+        { "value": "application/json", "kind": "mime-type", "line": 22, "col": 33 }
+      ]
+    },
+    {
+      "file": "04-router-spa.js",
+      "minified": false,
+      "description": "SPA auth/account route map object with OAuth callback, internal admin logs, and comment/CSS decoys.",
+      "sourceMappingURL": null,
+      "endpoints": [
+        {
+          "path": "/auth/v1/login",
+          "raw": "/auth/v1/login",
+          "method": "POST",
+          "params": [],
+          "line": 13,
+          "col": 16
+        },
+        {
+          "path": "/auth/v1/token/refresh",
+          "raw": "/auth/v1/token/refresh",
+          "method": "POST",
+          "params": [],
+          "line": 14,
+          "col": 18
+        },
+        {
+          "path": "/auth/v1/logout",
+          "raw": "/auth/v1/logout",
+          "method": "POST",
+          "params": [],
+          "line": 15,
+          "col": 17
+        },
+        {
+          "path": "/oauth2/callback",
+          "raw": "/oauth2/callback?code=sample&state=nonce",
+          "method": "GET",
+          "params": ["code", "state"],
+          "line": 16,
+          "col": 20
+        },
+        {
+          "path": "/internal/admin/audit-logs",
+          "raw": "/internal/admin/audit-logs?from=2026-01-01&to=2026-12-29&actor=system",
+          "method": "GET",
+          "params": ["from", "to", "actor"],
+          "line": 17,
+          "col": 17
+        },
+        {
+          "path": "/api/v1/account/api-keys",
+          "raw": "/api/v1/account/api-keys",
+          "method": "GET",
+          "params": [],
+          "line": 18,
+          "col": 19
+        }
+      ],
+      "decoys": [
+        { "value": "2026/01/15", "kind": "date", "line": 4, "col": 4 },
+        { "value": "text/plain; charset=utf-8", "kind": "mime-type", "line": 5, "col": 20 },
+        { "value": "application/octet-stream", "kind": "mime-type", "line": 6, "col": 19 },
+        { "value": "http://schemas.xmlsoap.org/soap/envelope/", "kind": "xml-namespace", "line": 7, "col": 18 },
+        { "value": "/static/css/theme.min.css", "kind": "static-asset", "line": 8, "col": 20 },
+        { "value": "/favicon.ico", "kind": "static-asset", "line": 9, "col": 23 },
+        { "value": "/foo\\/bar\\/baz/g", "kind": "regex-literal", "line": 10, "col": 23 },
+        { "value": "application/json", "kind": "mime-type", "line": 24, "col": 33 }
+      ]
+    },
+    {
+      "file": "05-xhr-legacy.js",
+      "minified": false,
+      "description": "Legacy XMLHttpRequest, jQuery $.ajax, navigator.sendBeacon, and block-comment sourceMappingURL.",
+      "sourceMappingURL": "05-xhr-legacy.js.map",
+      "endpoints": [
+        {
+          "path": "/api/legacy/v1/attachments/upload",
+          "raw": "/api/legacy/v1/attachments/upload?bucket=docs",
+          "method": "POST",
+          "params": ["bucket"],
+          "line": 14,
+          "col": 21
+        },
+        {
+          "path": "/api/legacy/v1/reports/summary",
+          "raw": "/api/legacy/v1/reports/summary?year=2026&format=csv",
+          "method": "GET",
+          "params": ["year", "format"],
+          "line": 22,
+          "col": 20
+        },
+        {
+          "path": "/api/legacy/v1/tickets/assign",
+          "raw": "/api/legacy/v1/tickets/assign",
+          "method": "PUT",
+          "params": [],
+          "line": 31,
+          "col": 11
+        },
+        {
+          "path": "/telemetry/v1/ingest",
+          "raw": "/telemetry/v1/ingest",
+          "method": "POST",
+          "params": [],
+          "line": 39,
+          "col": 32
+        }
+      ],
+      "decoys": [
+        { "value": "application/pdf", "kind": "mime-type", "line": 4, "col": 19 },
+        { "value": "text/csv", "kind": "mime-type", "line": 5, "col": 19 },
+        { "value": "application/vnd.ms-excel", "kind": "mime-type", "line": 6, "col": 19 },
+        { "value": "http://www.w3.org/1999/xlink", "kind": "xml-namespace", "line": 7, "col": 19 },
+        { "value": "2026/12/29", "kind": "date", "line": 8, "col": 21 },
+        { "value": "assets/spinner.gif", "kind": "static-asset", "line": 9, "col": 22 },
+        { "value": "/^(\\d{4})\\/(\\d{2})\\/(\\d{2})$/", "kind": "regex-literal", "line": 10, "col": 17 },
+        { "value": "application/json", "kind": "mime-type", "line": 38, "col": 61 }
+      ]
+    },
+    {
+      "file": "06-sdk-urls.js",
+      "minified": false,
+      "description": "Full HTTPS endpoint URLs across payments, uploads, webhooks, and OIDC discovery.",
+      "sourceMappingURL": null,
+      "endpoints": [
+        {
+          "path": "https://api.acme.example/v3/payments/checkout",
+          "pathname": "/v3/payments/checkout",
+          "raw": "https://api.acme.example/v3/payments/checkout",
+          "method": "POST",
+          "params": [],
+          "line": 13,
+          "col": 28
+        },
+        {
+          "path": "https://api.acme.example/v3/payments/methods",
+          "pathname": "/v3/payments/methods",
+          "raw": "https://api.acme.example/v3/payments/methods?currency=USD",
+          "method": "GET",
+          "params": ["currency"],
+          "line": 22,
+          "col": 28
+        },
+        {
+          "path": "https://api.acme.example/v3/webhooks/endpoints",
+          "pathname": "/v3/webhooks/endpoints",
+          "raw": "https://api.acme.example/v3/webhooks/endpoints",
+          "method": "POST",
+          "params": [],
+          "line": 29,
+          "col": 28
+        },
+        {
+          "path": "https://uploads.acme.example/v1/presign",
+          "pathname": "/v1/presign",
+          "raw": "https://uploads.acme.example/v1/presign?filename=report.pdf&contentType=pdf",
+          "method": "POST",
+          "params": ["filename", "contentType"],
+          "line": 37,
+          "col": 28
+        },
+        {
+          "path": "https://auth.acme.example/.well-known/openid-configuration",
+          "pathname": "/.well-known/openid-configuration",
+          "raw": "https://auth.acme.example/.well-known/openid-configuration",
+          "method": "GET",
+          "params": [],
+          "line": 45,
+          "col": 16
+        }
+      ],
+      "decoys": [
+        { "value": "http://www.w3.org/2001/XMLSchema-instance", "kind": "xml-namespace", "line": 4, "col": 17 },
+        { "value": "application/javascript", "kind": "mime-type", "line": 5, "col": 18 },
+        { "value": "audio/mpeg", "kind": "mime-type", "line": 6, "col": 21 },
+        { "value": "video/mp4", "kind": "mime-type", "line": 7, "col": 21 },
+        { "value": "./fonts/inter-var.woff2", "kind": "static-asset", "line": 8, "col": 21 },
+        { "value": "2024/11/03", "kind": "date", "line": 9, "col": 23 },
+        { "value": "/https?:\\/\\/[^/]+\\//i", "kind": "regex-literal", "line": 10, "col": 19 },
+        { "value": "application/json", "kind": "mime-type", "line": 15, "col": 33 }
+      ]
+    },
+    {
+      "file": "07-admin-panel.js",
+      "minified": false,
+      "description": "Privileged admin/internal routes with template literals, CSV export API, and regex path decoy.",
+      "sourceMappingURL": "07-admin-panel.js.map",
+      "endpoints": [
+        {
+          "path": "/api/admin/v1/tenants/${tenantId}/impersonate",
+          "raw": "/api/admin/v1/tenants/${tenantId}/impersonate",
+          "method": "POST",
+          "params": ["tenantId"],
+          "line": 13,
+          "col": 28
+        },
+        {
+          "path": "/api/admin/v1/users/${userId}/permissions",
+          "raw": "/api/admin/v1/users/${userId}/permissions?scope=global",
+          "method": "PUT",
+          "params": ["userId", "scope"],
+          "line": 21,
+          "col": 28
+        },
+        {
+          "path": "/api/internal/feature-flags/override",
+          "raw": "/api/internal/feature-flags/override",
+          "method": "POST",
+          "params": [],
+          "line": 30,
+          "col": 28
+        },
+        {
+          "path": "/api/internal/health/diagnostics",
+          "raw": "/api/internal/health/diagnostics?verbose=1",
+          "method": "GET",
+          "params": ["verbose"],
+          "line": 40,
+          "col": 28
+        },
+        {
+          "path": "/api/v1/export/customers.csv",
+          "raw": "/api/v1/export/customers.csv?region=eu",
+          "method": "GET",
+          "params": ["region"],
+          "line": 47,
+          "col": 17
+        }
+      ],
+      "decoys": [
+        { "value": "text/javascript", "kind": "mime-type", "line": 4, "col": 22 },
+        { "value": "application/xml", "kind": "mime-type", "line": 5, "col": 19 },
+        { "value": "image/jpeg", "kind": "mime-type", "line": 6, "col": 20 },
+        { "value": "http://www.w3.org/2000/xmlns/", "kind": "xml-namespace", "line": 7, "col": 20 },
+        { "value": "../static/img/avatar-default.png", "kind": "static-asset", "line": 8, "col": 21 },
+        { "value": "1999/12/31", "kind": "date", "line": 9, "col": 22 },
+        { "value": "/\\/admin\\/disabled\\//g", "kind": "regex-literal", "line": 10, "col": 21 },
+        { "value": "application/json", "kind": "mime-type", "line": 15, "col": 33 }
+      ]
+    },
+    {
+      "file": "08-vite-vendor.min.js",
+      "minified": true,
+      "description": "Minified Vite/Rollup-style bundle with mangled vars, 4 API calls, decoys, and sourceMappingURL.",
+      "sourceMappingURL": "08-vite-vendor.min.js.map",
+      "endpoints": [
+        {
+          "path": "/api/v2/catalog/search",
+          "raw": "/api/v2/catalog/search?q=all&sort=price",
+          "method": "GET",
+          "params": ["q", "sort"],
+          "line": 1,
+          "col": 502
+        },
+        {
+          "path": "/api/v2/cart/items",
+          "raw": "/api/v2/cart/items",
+          "method": "POST",
+          "params": [],
+          "line": 1,
+          "col": 629
+        },
+        {
+          "path": "/api/v2/cart/checkout",
+          "raw": "/api/v2/cart/checkout",
+          "method": "POST",
+          "params": [],
+          "line": 1,
+          "col": 769
+        },
+        {
+          "path": "/api/v2/orders/history",
+          "raw": "/api/v2/orders/history?limit=25",
+          "method": "GET",
+          "params": ["limit"],
+          "line": 1,
+          "col": 887
+        }
+      ],
+      "decoys": [
+        { "value": "application/json", "kind": "mime-type", "line": 1, "col": 36 },
+        { "value": "image/svg+xml", "kind": "mime-type", "line": 1, "col": 57 },
+        { "value": "text/css", "kind": "mime-type", "line": 1, "col": 75 },
+        { "value": "2026/12/29", "kind": "date", "line": 1, "col": 88 },
+        { "value": "http://www.w3.org/2000/svg", "kind": "xml-namespace", "line": 1, "col": 103 },
+        { "value": "/assets/hero-8f3c2a.png", "kind": "static-asset", "line": 1, "col": 134 },
+        { "value": "/assets/app-1b4e9d.css", "kind": "static-asset", "line": 1, "col": 162 },
+        { "value": "/a\\/b/g", "kind": "regex-literal", "line": 1, "col": 188 },
+        { "value": "/\\d{4}\\/\\d{2}\\/\\d{2}/", "kind": "regex-literal", "line": 1, "col": 198 }
+      ]
+    },
+    {
+      "file": "09-webpack-app.min.js",
+      "minified": true,
+      "description": "Single-line Webpack chunk bundle with module factories, 5 API calls, and no sourceMappingURL.",
+      "sourceMappingURL": null,
+      "endpoints": [
+        {
+          "path": "/api/v1/workspaces/members",
+          "raw": "/api/v1/workspaces/members?role=owner",
+          "method": "GET",
+          "params": ["role"],
+          "line": 1,
+          "col": 528
+        },
+        {
+          "path": "/api/v1/workspaces/invites",
+          "raw": "/api/v1/workspaces/invites",
+          "method": "POST",
+          "params": [],
+          "line": 1,
+          "col": 617
+        },
+        {
+          "path": "/api/v1/integrations/webhooks/test",
+          "raw": "/api/v1/integrations/webhooks/test",
+          "method": "POST",
+          "params": [],
+          "line": 1,
+          "col": 720
+        },
+        {
+          "path": "/api/v1/billing/subscription/cancel",
+          "raw": "/api/v1/billing/subscription/cancel",
+          "method": "DELETE",
+          "params": [],
+          "line": 1,
+          "col": 847
+        },
+        {
+          "path": "/api/v1/sso/saml/metadata",
+          "raw": "/api/v1/sso/saml/metadata",
+          "method": "GET",
+          "params": [],
+          "line": 1,
+          "col": 937
+        }
+      ],
+      "decoys": [
+        { "value": "application/ld+json", "kind": "mime-type", "line": 1, "col": 135 },
+        { "value": "application/problem+json", "kind": "mime-type", "line": 1, "col": 159 },
+        { "value": "text/xml", "kind": "mime-type", "line": 1, "col": 188 },
+        { "value": "http://www.w3.org/1998/Math/MathML", "kind": "xml-namespace", "line": 1, "col": 201 },
+        { "value": "2026/07/04", "kind": "date", "line": 1, "col": 240 },
+        { "value": "./chunks/icons.4c91a.svg", "kind": "static-asset", "line": 1, "col": 255 },
+        { "value": "/static/fonts/mono.woff2", "kind": "static-asset", "line": 1, "col": 284 },
+        { "value": "/[a-z]+\\/[a-z]+/i", "kind": "regex-literal", "line": 1, "col": 312 }
+      ]
+    },
+    {
+      "file": "10-chunk.min.js",
+      "minified": true,
+      "description": "Minified ESBuild/Terser async chunk with AI/audit/WS endpoints, decoys, and sourceMappingURL.",
+      "sourceMappingURL": "10-chunk.min.js.map",
+      "endpoints": [
+        {
+          "path": "/api/v3/ai/completions",
+          "raw": "/api/v3/ai/completions",
+          "method": "POST",
+          "params": [],
+          "line": 1,
+          "col": 379
+        },
+        {
+          "path": "/api/v3/ai/documents/index",
+          "raw": "/api/v3/ai/documents/index?namespace=default",
+          "method": "POST",
+          "params": ["namespace"],
+          "line": 1,
+          "col": 443
+        },
+        {
+          "path": "/api/v3/keys/rotate",
+          "raw": "/api/v3/keys/rotate",
+          "method": "POST",
+          "params": [],
+          "line": 1,
+          "col": 529
+        },
+        {
+          "path": "/api/v3/audit/export",
+          "raw": "/api/v3/audit/export?since=2026-01-01&format=jsonl",
+          "method": "GET",
+          "params": ["since", "format"],
+          "line": 1,
+          "col": 593
+        },
+        {
+          "path": "wss://realtime.acme.example/ws/v2/chat",
+          "pathname": "/ws/v2/chat",
+          "raw": "wss://realtime.acme.example/ws/v2/chat",
+          "method": "WS",
+          "params": [],
+          "line": 1,
+          "col": 689
+        }
+      ],
+      "decoys": [
+        { "value": "application/json", "kind": "mime-type", "line": 1, "col": 27 },
+        { "value": "text/markdown", "kind": "mime-type", "line": 1, "col": 48 },
+        { "value": "image/webp", "kind": "mime-type", "line": 1, "col": 66 },
+        { "value": "application/wasm", "kind": "mime-type", "line": 1, "col": 81 },
+        { "value": "2026/12/29", "kind": "date", "line": 1, "col": 102 },
+        { "value": "http://www.w3.org/2000/svg", "kind": "xml-namespace", "line": 1, "col": 117 },
+        { "value": "/assets/logo-dark.png", "kind": "static-asset", "line": 1, "col": 148 },
+        { "value": "/static/print.css", "kind": "static-asset", "line": 1, "col": 174 },
+        { "value": "/^v\\d+\\/\\w+$/", "kind": "regex-literal", "line": 1, "col": 195 }
+      ]
+    }
+  ]
+}

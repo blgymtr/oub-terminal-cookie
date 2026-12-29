@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "algorithm": "sha256",
+  "lineEndingNormalization": "lf",
+  "note": "Frozen Faz 6 browser_recon quality exam integrity manifest. Do not modify after Commit 2.",
+  "fileCount": 13,
+  "corpusHash": "8e288aef1ab92e711b17b97ffc6974627b8cfa9691ee2bda194fe7eb2ce41f98",
+  "files": {
+    "endpoints-corpus/01-app.js": "57ca47b2d2929b1992c510d7652dc9cf7ab6c891721f4671a13b9b1a6c5adbe4",
+    "endpoints-corpus/02-axios-client.js": "3a84eccd1869ead4455f6b592ecd242eafbbede1942714af45fc4e4f524a6e0a",
+    "endpoints-corpus/03-graphql-ws.js": "67bdb8e17ea8415fb13b14f9db92ed3cda8d5cbe9e251723fec2d64057de2338",
+    "endpoints-corpus/04-router-spa.js": "2c11d98247d8f9b6b9e413675cbb75a961d31ad85f0022c89a61720254bf2011",
+    "endpoints-corpus/05-xhr-legacy.js": "9c7d77f58b753a7ad3089b0c44045d242240be3d850dd5fc7cfa207cea41acbc",
+    "endpoints-corpus/06-sdk-urls.js": "d92f6bc926b2c2c9cfa581a7733c911c6bcd57ad773b49d8413bb7f06be7d7bf",
+    "endpoints-corpus/07-admin-panel.js": "2a7f4bf276c1c073f40be984b57089c99af3cbd7363c195a2c9a66a6396ab247",
+    "endpoints-corpus/08-vite-vendor.min.js": "9743f4fa17fc828bf02db80c0aa11233ef6c3ecd0fceb5ff7411e4d897cb128a",
+    "endpoints-corpus/09-webpack-app.min.js": "0be79e301c068758f51e0ba2c28201ac3ccc908ff6e77a77d59657e0420cce12",
+    "endpoints-corpus/10-chunk.min.js": "742a6c49e1ab7d0c92410508e68f087483796bf1a9f5c71c7970b0adf6cf213d",
+    "endpoints-manifest.json": "3dcfd397caa5d6ecccf00a849f99eacf15f45ca0c98ce9eeb20c096325c36cae",
+    "run-eval.js": "c2f36d2c903a3757ba47acbc7ec9ad50f7f951510e0545ecc69c3185c74a4bbe",
+    "secrets-corpus.js": "9fdd834e9f97f182d08bd94f97ec205c66f54a15299a3ee345da8e295d741bc6"
+  }
+}
