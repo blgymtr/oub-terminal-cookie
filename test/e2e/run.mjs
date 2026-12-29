@@ -271,8 +271,8 @@ async function main() {
       }
       return tools.length;
     });
-    if (toolCount !== 25) {
-      throw new Error(`Startup failed at step "mcpInit": Expected 25 MCP tools from stdio server, got ${toolCount}`);
+    if (toolCount !== 26) {
+      throw new Error(`Startup failed at step "mcpInit": Expected 26 MCP tools from stdio server, got ${toolCount}`);
     }
 
     const args = [

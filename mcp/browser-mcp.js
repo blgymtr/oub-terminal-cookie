@@ -11,6 +11,7 @@
 // - 128 KiB per-result text budget (prevents LLM context blowup)
 // - instance_id pinning (fails closed if Hub restarts/changes instance)
 // - Never prints tokens, cookies, or secrets to stdout/stderr
+import { createBrowserLauncher } from './launch.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import http from 'node:http';
@@ -865,6 +866,7 @@ export function createMcpEngine({
   faz4RateLimit = DEFAULT_RATE_LIMIT_PER_10S,
   callTimeoutMs = CALL_HUB_TIMEOUT_MS,
   cliCeiling = undefined,
+  launcher = null,
 } = {}) {
   const cliPermission = MCP_MODES.includes(permission) ? permission : 'balanced';
   // When cliCeiling is explicitly null (--permission omitted), defer live mode gating to the bridge.
@@ -873,9 +875,11 @@ export function createMcpEngine({
   const cliRank = effectiveCeiling ? PERM_RANK[effectiveCeiling] : PERM_RANK.auto;
   let pinnedInstanceId = null;
   let activeStandalone = standaloneBridge || null;
+  let sharedConn = null; // bridge owned by another MCP process of the same person (same state file)
 
   function resolveConn() {
     if (activeStandalone) return activeStandalone.conn();
+    if (launcher) return sharedConn;
     const envUrl = process.env.OUB_HUB_URL || hubUrl;
     const envTok = process.env.QMUX_TOKEN || token;
     if (envUrl && envTok) return { hubUrl: envUrl.replace(/\/+$/, ''), token: envTok };
@@ -910,6 +914,13 @@ export function createMcpEngine({
       return { ok: true, fatal: false };
     } catch (e) {
       const msg = redactText(String((e && e.message) || e)).slice(0, 240);
+      if (launcher && e && e.code === 'EADDRINUSE') {
+        const st = loadStandaloneState(stateFile);
+        if (st && st.mcpToken) {
+          sharedConn = { hubUrl: `http://127.0.0.1:${standalonePort}`, token: st.mcpToken };
+          return { ok: true, fatal: false };
+        }
+      }
       const isStateErr = e && e.code === 'STATE_FILE_ERROR';
       if (isStateErr) {
         process.stderr.write(`[oub-browser-mcp] standalone state error: ${msg}\n`);
@@ -918,7 +929,33 @@ export function createMcpEngine({
     }
   }
 
+  // --launch-browser: open the dedicated browser on the first call that needs one, and wait until its extension is connected.
+  let launching = null;
+  async function ensureBrowser() {
+    const connected = async () => {
+      const st = await callHub({ op: 'status' });
+      return Boolean(st && Array.isArray(st.extensions) && st.extensions.length);
+    };
+    if (await connected()) return null;
+    if (!activeStandalone) return { ok: false, code: 'NO_BROWSER', error: 'The browser belongs to another running session and is closed. Reopen it there or end that session.' };
+    if (!launcher.alive()) {
+      const { extToken, policyToken } = activeStandalone.tokens;
+      try { launcher.start({ hubUrl: activeStandalone.conn().hubUrl, extToken, policyToken }); }
+      catch (e) { return { ok: false, code: 'NO_BROWSER', error: String((e && e.message) || e).slice(0, 200) }; }
+    }
+    for (const end = Date.now() + 25_000; Date.now() < end;) {
+      if (await connected()) return null;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return { ok: false, code: 'NO_BROWSER', error: 'Browser started but its extension did not connect within 25 s.' };
+  }
+
   async function callHub(body) {
+    if (launcher && body.op !== 'status' && body.op !== 'target') {
+      if (!launching) launching = ensureBrowser().finally(() => { launching = null; });
+      const err = await launching;
+      if (err) return err;
+    }
     let conn = resolveConn();
     if (!conn || !conn.token) {
       const fb = await ensureFallbackStandalone();
@@ -1124,7 +1161,11 @@ export function createMcpEngine({
     }
 
     if (name === 'browser_act') {
-      const r = await callHub({ op: 'drive', params: { ...args, op: String(args.op || '') } });
+      let r = await callHub({ op: 'drive', params: { ...args, op: String(args.op || '') } });
+      // Fresh browser with no web page open yet: navigate means "open it".
+      if (r && !r.ok && args.op === 'navigate' && !args.tabId && /No active http/.test(String(r.error || ''))) {
+        r = await callHub({ op: 'drive', params: { op: 'tab-new', url: args.url, slot: args.slot } });
+      }
       const opLow = String(args.op || '').toLowerCase();
       const base = slimDriveResult(r);
       const out = base && (opLow === 'text' || opLow === 'read' || base.dialogOpened) ? markUntrusted(base) : base;
@@ -2676,7 +2717,7 @@ export function printClientConfig(client, scriptPath) {
         servers: {
           'oub-browser': {
             type: 'local',
-            command: ['node', sp, '--permission', 'balanced'],
+            command: ['node', sp, '--launch-browser', '--permission', 'balanced'],
           },
         },
       },
@@ -2686,7 +2727,7 @@ export function printClientConfig(client, scriptPath) {
     mcpServers: {
       'oub-browser': {
         command: 'node',
-        args: [sp, '--permission', 'balanced'],
+        args: [sp, '--launch-browser', '--permission', 'balanced'],
       },
     },
   }, null, 2);
@@ -2758,7 +2799,7 @@ function attachStdio(engine) {
 }
 
 function parseCliArgs(argv) {
-  const out = { permission: 'balanced', permissionExplicit: false, allowContent: false, allowedDir: '', extIds: [], hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, pair: false, stateFile: '', stateDir: '', port: 7788, scope: [], scopeExplicit: false, allowedLocalHosts: {}, faz4RateLimit: DEFAULT_RATE_LIMIT_PER_10S, printConfig: '' };
+  const out = { permission: 'balanced', permissionExplicit: false, allowContent: false, allowedDir: '', extIds: [], hubUrl: '', runDir: '', standalone: false, autoStandalone: false, freeBrowse: false, pair: false, stateFile: '', stateDir: '', port: 7788, scope: [], scopeExplicit: false, allowedLocalHosts: {}, faz4RateLimit: DEFAULT_RATE_LIMIT_PER_10S, printConfig: '', launchBrowser: false, headless: false, browserPath: '', browserArgs: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--permission' && argv[i + 1]) {
@@ -2786,6 +2827,10 @@ function parseCliArgs(argv) {
     else if (a === '--standalone') out.standalone = true;
     else if (a === '--auto-standalone') out.autoStandalone = true;
     else if (a === '--free-browse') out.freeBrowse = true;
+    else if (a === '--launch-browser') { out.launchBrowser = true; out.autoStandalone = true; }
+    else if (a === '--headless') out.headless = true;
+    else if (a === '--browser-path' && argv[i + 1]) out.browserPath = argv[++i];
+    else if (a === '--browser-arg' && argv[i + 1]) out.browserArgs.push(argv[++i]);
     else if (a === '--pair') out.pair = true;
     else if (a === '--state-file' && i + 1 < argv.length) out.stateFile = argv[++i];
     else if (a === '--state-dir' && i + 1 < argv.length) out.stateDir = argv[++i];
@@ -2872,7 +2917,17 @@ if (isMain) {
       );
     }
     const effectivePermission = standaloneBridge ? standaloneBridge.getState().mode : opts.permission;
+    const launcher = opts.launchBrowser
+      ? createBrowserLauncher({ dir: path.join(path.dirname(stateFile), 'browser'), executable: opts.browserPath, headless: opts.headless, extraArgs: opts.browserArgs })
+      : null;
+    if (launcher) {
+      const bye = () => { launcher.stop().finally(() => process.exit(0)); };
+      process.stdin.on('end', bye);
+      process.on('SIGTERM', bye);
+      process.on('SIGINT', bye);
+    }
     const engine = createMcpEngine({
+      launcher,
       hubUrl: opts.hubUrl,
       runDir: opts.runDir,
       permission: effectivePermission,

@@ -357,12 +357,21 @@ async function loadAutoConfig() {
         hubUrl: typeof j.hubUrl === 'string' && j.hubUrl ? j.hubUrl : 'http://127.0.0.1:7777',
         token: j.token,
       };
+      if (j.managed === true && typeof j.policyToken === 'string') patch.policyToken = j.policyToken;
       await chrome.storage.local.set(patch);
       return patch;
     }
   } catch { /* auto-config.json not present yet */ }
   return null;
 }
+
+// A browser started by --launch-browser gets its pairing from this file on every start; a manual pairing is never replaced.
+const managedPairing = (async () => {
+  try {
+    const res = await fetch(chrome.runtime.getURL('auto-config.json'));
+    if (res && res.ok && (await res.json()).managed === true) await loadAutoConfig();
+  } catch { /* not a managed browser */ }
+})();
 
 async function getCfg() {
   const data = await chrome.storage.local.get(DEFAULT_CFG);
@@ -893,6 +902,7 @@ function scheduleExtWsReconnect() {
 }
 
 async function connectExtWs(cfgIn) {
+  await managedPairing;
   const cfg = cfgIn || await getCfg();
   if (!cfg || !cfg.token) return;
   const base = String(cfg.hubUrl || 'http://127.0.0.1:7777').replace(/\/+$/, '');
