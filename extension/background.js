@@ -5,8 +5,9 @@
 // - Live auto-sync on cookie rotation (chrome.cookies.onChanged, 1.5s debounce + fingerprint diff)
 // - Host-mapped cross-domain Authorization Bearer following (e.g. app.target.com -> api.target.com)
 // - Simultaneous Normal (Account A) + Incognito (Account B) cookie jar isolation ("incognito": "spanning")
-importScripts('guards.js');
+importScripts('guards.js', 'recon.js');
 const OubG = self.OubGuards;
+const getOubRecon = () => self.OubRecon || null;
 
 const DEFAULT_CFG = {
   hubUrl: 'http://127.0.0.1:7777',
@@ -225,6 +226,18 @@ enforceTrustedStorageAccess();
 
 // Validate runtime.onMessage senders for privileged extension-only handlers.
 const CONTENT_SCRIPT_MSG_TYPES = new Set(['oub-net-live', 'oub-console-live', 'oub-event', 'oub-auth-rotated']);
+const PRIVILEGED_MSG_TYPES = new Set([
+  'oub-confirm-reply', 'oub-approval-reply', 'oub-save-mcp', 'oub-mcp-policy-set',
+  'oub-set-paused', 'oub-status', 'oub-panel-snapshot', 'oub-local-drive',
+  'oub-activity', 'oub-findings', 'oub-ext-status', 'oub-prompt', 'oub-tabs',
+  'oub-mail-tab', 'oub-site-profile', 'oub-live-hunts', 'oub-skills',
+  'oub-vault-save', 'oub-vault-switch', 'oub-sync-session', 'oub-switch-account',
+  'oub-clear-session', 'oub-capture-prelogin', 'oub-save-auth-plan',
+  'oub-restore-history', 'oub-fill-email-tab', 'oub-check-invalidation',
+  'oub-export-auth', 'oub-inspect-jwt', 'oub-live-cookies', 'oub-cookie-set',
+  'oub-cookie-delete', 'oub-heartbeat-now', 'oub-wipe-all',
+  'oub-recon-panel', 'oub-recon-reveal',
+]);
 function isTrustedExtensionSender(sender) {
   if (!sender || typeof sender !== 'object') return false;
   if (!chrome || !chrome.runtime || !chrome.runtime.id) return false;
@@ -253,6 +266,9 @@ function clearBridgeStateInMemory() {
   autoLastFp.clear();
   __netRing.length = 0;
   __consoleRing.length = 0;
+  if (typeof __tabDocNavTs !== 'undefined') __tabDocNavTs.clear();
+  if (typeof __cdpScripts !== 'undefined') __cdpScripts.clear();
+  if (typeof __ephemeralReconRaw !== 'undefined') __ephemeralReconRaw.clear();
   for (const [id, rec] of [...__pendingConfirms.entries()]) {
     clearTimeout(rec.timer);
     __pendingConfirms.delete(id);
@@ -846,6 +862,7 @@ async function applyHubStatePayload(cfg, r, host, isIncognito) {
     updates.paused = false;
   }
   await chrome.storage.local.set(updates);
+  __cachedScopeHosts = Array.isArray(updates.scopeHosts) ? updates.scopeHosts.slice() : [];
   const merged = { ...cfg, ...updates };
   updateActionBadge(merged, Boolean(isIncognito));
   broadcastPanel({
@@ -1067,8 +1084,16 @@ if (chrome.runtime && chrome.runtime.onStartup) {
 if (chrome.runtime && chrome.runtime.onInstalled) {
   chrome.runtime.onInstalled.addListener(() => { enforceTrustedStorageAccess(); ensureKeepaliveAlarm(); sendHeartbeat(); connectExtWs().catch(() => {}); openPanelOnActionClick(); });
 }
+if (chrome.storage && chrome.storage.onChanged) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes && changes.scopeHosts) {
+      __cachedScopeHosts = Array.isArray(changes.scopeHosts.newValue) ? changes.scopeHosts.newValue.slice() : [];
+    }
+  });
+}
 if (chrome.tabs && chrome.tabs.onActivated) {
   chrome.tabs.onActivated.addListener((info) => {
+    clearEphemeralReconForTab(null);
     (async () => {
       try {
         const tab = await chrome.tabs.get(info.tabId);
@@ -1127,10 +1152,470 @@ const __dialogWaiters = new Map();   // tabId -> Set(fn)
 const __dragWaiters = new Map();     // tabId -> Set(fn)
 const __cdpNetRing = [];             // max 200 CDP network entries (explicit scope only, ignores freeBrowse!)
 const __cdpNetInFlight = new Map();  // `${tabId}|${sessionId}|${requestId}` -> draft entry
+const __tabDocNavTs = new Map();     // tabId -> ts of latest top-level in-scope Document request
+const __cdpScripts = new Map();      // tabId -> Map(`${sessionId}:${scriptId}` -> { scriptId, url, host, sessionId, length, startLine, startColumn })
+const MAX_CDP_SCRIPTS_PER_TAB = 250;
+const __ephemeralReconRaw = new Map(); // findingId -> { raw, tabId, host, at } (RAM ONLY; NEVER persisted or returned in bulk!)
+const MAX_EPHEMERAL_RECON_RAW = 500;
 const MAX_CDP_NET_RING = 200;
 const MAX_CDP_BODY_BYTES = 64 * 1024;
 let __cdpNetSeq = 0;
 let __cachedScopeHosts = [];
+function clearEphemeralReconForTab(tabId) {
+  if (tabId === null || tabId === undefined) {
+    __ephemeralReconRaw.clear();
+    return;
+  }
+  for (const [k, rec] of [...__ephemeralReconRaw.entries()]) {
+    if (!rec || rec.tabId === tabId) __ephemeralReconRaw.delete(k);
+  }
+}
+function parseCookieNamesFromHeader(rawVal, isSetCookie) {
+  const out = [];
+  const s = String(rawVal || '');
+  if (!s) return out;
+  if (isSetCookie) {
+    const lines = s.split(/\r?\n/);
+    for (const ln of lines) {
+      const firstSeg = ln.split(';')[0] || '';
+      const eq = firstSeg.indexOf('=');
+      if (eq <= 0) continue;
+      const name = firstSeg.slice(0, eq).trim();
+      if (name && name.length <= 128 && /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+        out.push(name);
+      }
+    }
+  } else {
+    const parts = s.split(';');
+    for (const p of parts) {
+      const eq = p.indexOf('=');
+      if (eq <= 0) continue;
+      const name = p.slice(0, eq).trim();
+      if (name && name.length <= 128 && /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+        out.push(name);
+      }
+    }
+  }
+  return out;
+}
+function extractTailSourceMap(text) {
+  const s = String(text || '');
+  if (!s) return null;
+  const tail = s.length > 512 ? s.slice(s.length - 512) : s;
+  const m = /\/\/[#@]\s*sourceMappingURL=(\S+)|\/\*[#@]\s*sourceMappingURL=(\S+)\s*\*\//.exec(tail);
+  return m ? (m[1] || m[2] || null) : null;
+}
+function isTextLikeNetEntry(entry) {
+  if (!entry || typeof entry.respBody !== 'string' || !entry.respBody) return false;
+  if (entry.respBody.startsWith('[base64 ')) return false;
+  const rt = String(entry.resourceType || '').toLowerCase();
+  // Skip Document HTML here because in-scope frames are parsed cleanly via oub-recon-dom (avoiding iframe/script tag leakage).
+  if (rt === 'document') return false;
+  if (rt === 'script' || rt === 'xhr' || rt === 'fetch') return true;
+  const hdrs = entry.respHeaders && typeof entry.respHeaders === 'object' ? entry.respHeaders : {};
+  for (const [k, v] of Object.entries(hdrs)) {
+    if (String(k).toLowerCase() === 'content-type') {
+      const ct = String(v || '').toLowerCase();
+      if (ct.includes('text/html')) return false;
+      return ct.includes('javascript') || ct.includes('ecmascript') || ct.includes('json') || ct.includes('text/') || ct.includes('xml');
+    }
+  }
+  return false;
+}
+function buildDomHtmlSource(domRes) {
+  if (!domRes || typeof domRes !== 'object') return '';
+  const parts = ['<!doctype html><html><body>'];
+  const escAttr = (v) => String(v || '').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  for (const href of Array.isArray(domRes.links) ? domRes.links : []) {
+    parts.push('<a href="' + escAttr(href) + '">link</a>');
+  }
+  for (const f of Array.isArray(domRes.forms) ? domRes.forms : []) {
+    if (!f || typeof f !== 'object') continue;
+    parts.push('<form action="' + escAttr(f.action || '') + '" method="' + escAttr(f.method || 'GET') + '">');
+    for (const nm of Array.isArray(f.inputs) ? f.inputs : []) {
+      parts.push('<input name="' + escAttr(nm) + '">');
+    }
+    parts.push('</form>');
+  }
+  for (const hx of Array.isArray(domRes.hxAttrs) ? domRes.hxAttrs : []) {
+    if (!hx || !hx.attr || !hx.value) continue;
+    if (/^(?:hx-(?:get|post|put|patch|delete)|data-(?:url|endpoint|api))$/.test(hx.attr)) {
+      parts.push('<button ' + hx.attr + '="' + escAttr(hx.value) + '">hx</button>');
+    }
+  }
+  parts.push('</body></html>');
+  return parts.length > 2 ? parts.join('\n') : '';
+}
+function scrubReconString(str, reconApi) {
+  let s = String(str == null ? '' : str);
+  if (!s) return '';
+  s = OubG.redactSecrets(s, Math.max(4096, s.length));
+  if (reconApi && typeof reconApi.scanSecrets === 'function') {
+    const probe = reconApi.scanSecrets(s, { filename: 'scrub', maxBytes: 65536, maxMs: 25, includeEphemeralRaw: true });
+    if (probe && probe.ephemeralRawById) {
+      for (const rawVal of Object.values(probe.ephemeralRawById)) {
+        if (typeof rawVal !== 'string' || rawVal.length < 8) continue;
+        if (s.includes(rawVal)) s = s.split(rawVal).join('[REDACTED]');
+        try {
+          const enc = encodeURIComponent(rawVal);
+          if (enc && enc !== rawVal && s.includes(enc)) s = s.split(enc).join('[REDACTED]');
+        } catch { /* ignore */ }
+        try {
+          if (typeof btoa === 'function') {
+            const b64 = btoa(rawVal);
+            if (b64 && b64.length >= 12 && s.includes(b64)) s = s.split(b64).join('[REDACTED]');
+          }
+        } catch { /* ignore */ }
+      }
+    }
+  }
+  return s;
+}
+function sanitizeReconReportNonSecrets(report, reconApi) {
+  if (!report || typeof report !== 'object') return report;
+  report.url = scrubReconString(redactUrlSecrets(report.url || ''), reconApi);
+  for (const ep of Array.isArray(report.endpoints) ? report.endpoints : []) {
+    ep.path = scrubReconString(ep.path || '', reconApi);
+    ep.url = scrubReconString(ep.url || '', reconApi);
+    ep.source = scrubReconString(ep.source || '', reconApi);
+  }
+  for (const sm of Array.isArray(report.sourceMaps) ? report.sourceMaps : []) {
+    sm.source = scrubReconString(sm.source || '', reconApi);
+    sm.sourceMappingURL = scrubReconString(sm.sourceMappingURL || '', reconApi);
+  }
+  for (const b of Array.isArray(report.buckets) ? report.buckets : []) {
+    b.url = scrubReconString(b.url || '', reconApi);
+    b.source = scrubReconString(b.source || '', reconApi);
+    if (Array.isArray(b.sources)) b.sources = b.sources.map((x) => scrubReconString(x, reconApi));
+  }
+  for (const t of Array.isArray(report.technologies) ? report.technologies : []) {
+    if (Array.isArray(t.evidence)) {
+      for (const ev of t.evidence) {
+        ev.detail = scrubReconString(ev.detail || '', reconApi);
+      }
+    }
+  }
+  for (const sec of Array.isArray(report.secrets) ? report.secrets : []) {
+    sec.source = scrubReconString(sec.source || '', reconApi);
+  }
+  for (const pub of Array.isArray(report.publicByDesign) ? report.publicByDesign : []) {
+    pub.source = scrubReconString(pub.source || '', reconApi);
+  }
+  return report;
+}
+function formatCompactReconLine(item) {
+  if (!item || typeof item !== 'object') return '';
+  const sec = String(item.section || '').toLowerCase();
+  if (sec === 'secret') {
+    return `[secret] ${item.type || 'unknown'} prefix=${item.prefix || ''} len=${item.length || 0} enc=${item.encoding || 'raw'} conf=${item.confidence || ''} @ ${item.source || ''}`;
+  }
+  if (sec === 'public-by-design') {
+    return `[public-by-design] ${item.type || 'unknown'} prefix=${item.prefix || ''} len=${item.length || 0} @ ${item.source || ''}`;
+  }
+  if (sec === 'endpoint') {
+    const pStr = Array.isArray(item.params) && item.params.length ? ` params=${item.params.join(',')}` : '';
+    return `[endpoint] ${item.method || 'UNKNOWN'} ${item.path || ''}${pStr} (${item.confidence || ''}) @ ${item.source || ''}`;
+  }
+  if (sec === 'bucket') {
+    return `[bucket] ${item.provider || ''} ${item.url || item.bucket || ''} (report-only) @ ${item.source || ''}`;
+  }
+  if (sec === 'tech') {
+    const ver = item.version ? ' ' + item.version : '';
+    const ev = Array.isArray(item.evidence) ? item.evidence.map((e) => `${e.source}:${e.detail}`).join('; ').slice(0, 140) : '';
+    return `[tech] ${item.name || ''}${ver} [${item.category || ''}] (${ev})`;
+  }
+  if (sec === 'sourcemap') {
+    return `[sourcemap] ${item.sourceMappingURL || ''} (not downloaded) @ ${item.source || ''}`;
+  }
+  return JSON.stringify(item).slice(0, 220);
+}
+async function runPassiveRecon(cfg, tab, opts = {}) {
+  const t0 = Date.now();
+  if (!cfg || cfg.paused === true) {
+    return { ok: false, code: 'PAUSED', error: 'Paused (STOP is active)' };
+  }
+  if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) {
+    return { ok: false, code: 'NO_TAB', error: 'No active http(s) tab matching target/slot' };
+  }
+  let u;
+  try { u = new URL(tab.url); } catch {
+    return { ok: false, code: 'INVALID_URL', error: 'Invalid tab URL' };
+  }
+  const scopeHosts = Array.isArray(cfg.scopeHosts) ? cfg.scopeHosts : [];
+  // STRICT EXPLICIT SCOPE ONLY (NEVER falls back to freeBrowse, blocks PROTECTED_HOSTS & platforms!)
+  if (!isExplicitInScopeHost(u.hostname, scopeHosts)) {
+    return {
+      ok: false,
+      code: isProtectedHost(u.hostname) ? 'PROTECTED_HOST' : 'SCOPE_DENIED',
+      error: scopeGuardError(u.hostname, scopeHosts),
+    };
+  }
+  const reconApi = getOubRecon();
+  if (!reconApi || typeof reconApi.buildReconReport !== 'function') {
+    return { ok: false, code: 'RECON_UNAVAILABLE', error: 'Recon engine is not loaded' };
+  }
+  __cachedScopeHosts = scopeHosts.slice();
+
+  const maxBytesPerFile = reconApi.DEFAULTS ? reconApi.DEFAULTS.maxBytes : (512 * 1024);
+  const extraTruncationReasons = [];
+  let extraTruncated = false;
+  const pushReason = (r) => {
+    extraTruncated = true;
+    if (!extraTruncationReasons.includes(r)) extraTruncationReasons.push(r);
+  };
+
+  // Ensure CDP is attached (ZERO network requests; replays already-parsed V8 scripts via Debugger.scriptParsed).
+  if (!__cdpAttachedTabs.has(tab.id)) {
+    await cdpAttach(tab.id, 2500).catch(() => {});
+  } else {
+    const existingScripts = __cdpScripts.get(tab.id);
+    if (!existingScripts || existingScripts.size === 0) {
+      try {
+        await withTimeout(chrome.debugger.sendCommand({ tabId: tab.id }, 'Debugger.disable', {}), 1000, 'CDP Debugger.disable');
+      } catch { /* ignore */ }
+      try {
+        await withTimeout(chrome.debugger.sendCommand({ tabId: tab.id }, 'Debugger.enable', {}), 1500, 'CDP Debugger.enable');
+        await withTimeout(chrome.debugger.sendCommand({ tabId: tab.id }, 'Debugger.setSkipAllPauses', { skip: true }), 1000, 'CDP Debugger.setSkipAllPauses');
+      } catch { /* ignore */ }
+    }
+  }
+
+  const sources = [];
+  const fetchedUrls = new Set();
+  const networkUrls = [];
+  const mergedHeaders = Object.create(null);
+  const cookieNameSet = new Set();
+  const metaTags = [];
+  const scriptUrls = [];
+  const scriptUrlSet = new Set();
+  const globalNameSet = new Set();
+  const tailSourceMaps = [];
+  const tailSmSet = new Set();
+
+  // 1. Collect DOM passively from explicitly in-scope frames ONLY (never out-of-scope iframes!).
+  const ft = await collectFrameTree(tab.id, cfg, 'recon', 2000).catch(() => ({
+    frames: [{ frameId: 0, url: tab.url, inScope: true }],
+    framesById: new Map([[0, { frameId: 0, url: tab.url, inScope: true }]]),
+  }));
+  const inScopeFrameUrls = new Set([tab.url]);
+  for (const fEntry of ft.framesById.values()) {
+    if (!fEntry || !fEntry.inScope) continue;
+    let fHost = '';
+    try { fHost = OubG.normalizeHost(new URL(fEntry.url || fEntry.origin || tab.url).hostname); } catch { fHost = ''; }
+    if (!isExplicitInScopeHost(fHost, scopeHosts)) continue;
+    if (fEntry.url) inScopeFrameUrls.add(fEntry.url);
+    if (fEntry.frameId > 0) {
+      const inj = await ensureFrameScript(tab.id, fEntry.frameId, cfg, 'recon', 1500).catch(() => ({ ok: false }));
+      if (!inj || !inj.ok) continue;
+    }
+    const domRes = await sendTabMessageTimed(
+      tab.id,
+      { type: 'oub-recon-dom', maxBytesPerFile },
+      2000,
+      fEntry.frameId > 0 ? `recon-dom frame ${fEntry.frameId}` : 'recon-dom',
+      fEntry.frameId,
+    ).catch(() => null);
+    if (!domRes || !domRes.ok) continue;
+    if (domRes.truncated && Array.isArray(domRes.truncationReasons)) {
+      for (const r of domRes.truncationReasons) pushReason(r);
+    }
+    const fUrl = domRes.url || fEntry.url || tab.url;
+    const domHtml = buildDomHtmlSource(domRes);
+    if (domHtml) {
+      sources.push({ filename: redactUrlSecrets(fUrl) + '#dom', text: domHtml });
+    }
+    for (const sc of Array.isArray(domRes.inlineScripts) ? domRes.inlineScripts : []) {
+      if (!sc || typeof sc.text !== 'string' || !sc.text.trim()) continue;
+      const tailSm = extractTailSourceMap(sc.text);
+      const fname = redactUrlSecrets(fUrl) + '#inline-' + (sc.index || 1);
+      if (tailSm) {
+        const smk = fname + '->' + tailSm;
+        if (!tailSmSet.has(smk)) { tailSmSet.add(smk); tailSourceMaps.push({ source: fname, sourceMappingURL: tailSm }); }
+      }
+      sources.push({ filename: fname, text: sc.text });
+    }
+    for (const mt of Array.isArray(domRes.metaTags) ? domRes.metaTags : []) {
+      if (mt && mt.name && mt.content) metaTags.push(mt);
+    }
+    for (const g of Array.isArray(domRes.globals) ? domRes.globals : []) {
+      if (typeof g === 'string' && g) globalNameSet.add(g);
+    }
+    for (const su of Array.isArray(domRes.scriptUrls) ? domRes.scriptUrls : []) {
+      if (typeof su !== 'string' || !su) continue;
+      let suHost = '';
+      try { suHost = OubG.normalizeHost(new URL(su, fUrl).hostname); } catch { suHost = ''; }
+      // Filter out-of-scope script URLs strictly so out-of-scope hostnames never leak.
+      if (!isExplicitInScopeHost(suHost, scopeHosts)) continue;
+      const safeSu = redactUrlSecrets(su);
+      if (!scriptUrlSet.has(safeSu)) {
+        scriptUrlSet.add(safeSu);
+        scriptUrls.push(safeSu);
+      }
+    }
+  }
+
+  // 2. Collect already-parsed in-scope V8 scripts via CDP Debugger.getScriptSource (ZERO network requests!).
+  const tabScripts = __cdpScripts.get(tab.id);
+  if (tabScripts && tabScripts.size > 0 && __cdpAttachedTabs.has(tab.id)) {
+    const candidates = [];
+    for (const rec of tabScripts.values()) {
+      if (!rec || !rec.scriptId || !rec.url) continue;
+      if (!isExplicitInScopeHost(rec.host, scopeHosts)) continue;
+      if (rec.sessionId) {
+        const oop = __oopifSessions.get(rec.sessionId);
+        if (oop && oop.url) {
+          let oHost = '';
+          try { oHost = OubG.normalizeHost(new URL(oop.url).hostname); } catch { oHost = ''; }
+          if (!isExplicitInScopeHost(oHost, scopeHosts)) continue;
+        }
+      }
+      // Prefer external scripts over inline document scripts already read from DOM
+      const isDocInline = inScopeFrameUrls.has(rec.url);
+      candidates.push({ ...rec, isDocInline });
+    }
+    candidates.sort((a, b) => (a.isDocInline === b.isDocInline ? 0 : (a.isDocInline ? 1 : -1)));
+    const MAX_SCRIPTS_FETCH = 40;
+    const collectDeadline = Date.now() + 1500;
+    let fetchedCount = 0;
+    for (const rec of candidates) {
+      if (fetchedCount >= MAX_SCRIPTS_FETCH) {
+        pushReason('max_scripts_exceeded');
+        break;
+      }
+      if (Date.now() >= collectDeadline) {
+        pushReason('collection_timeout');
+        break;
+      }
+      if (rec.isDocInline && sources.some((s) => s.filename.startsWith(redactUrlSecrets(rec.url) + '#inline-'))) {
+        continue;
+      }
+      const res = await withTimeout(
+        chrome.debugger.sendCommand(cdpTarget(tab.id, rec.sessionId || null), 'Debugger.getScriptSource', { scriptId: rec.scriptId }),
+        1000,
+        'CDP Debugger.getScriptSource',
+      ).catch(() => null);
+      if (!res || typeof res.scriptSource !== 'string' || !res.scriptSource) continue;
+      fetchedCount++;
+      const safeName = redactUrlSecrets(rec.url);
+      fetchedUrls.add(rec.url);
+      const rawSrc = res.scriptSource;
+      const tailSm = extractTailSourceMap(rawSrc);
+      if (tailSm) {
+        const smk = safeName + '->' + tailSm;
+        if (!tailSmSet.has(smk)) { tailSmSet.add(smk); tailSourceMaps.push({ source: safeName, sourceMappingURL: tailSm }); }
+      }
+      // Slice oversized bundles to maxBytesPerFile + 64 so OubRecon still flags max_bytes_exceeded without extra copies
+      const bounded = rawSrc.length > maxBytesPerFile + 64 ? rawSrc.slice(0, maxBytesPerFile + 64) : rawSrc;
+      sources.push({ filename: safeName, text: bounded });
+    }
+  }
+
+  // 3. Collect already-captured in-scope CDP network records (__cdpNetRing) for the current page load:
+  //    URLs, safe response headers, cookie NAMES only, and already-captured non-Document text/JS bodies.
+  const minNavTs = __tabDocNavTs.get(tab.id) || 0;
+  for (let i = 0; i < __cdpNetRing.length; i++) {
+    const e = __cdpNetRing[i];
+    if (!e || e.tabId !== tab.id) continue;
+    if (minNavTs > 0 && (Number(e.ts) || 0) < minNavTs) continue;
+    if (!isExplicitInScopeHost(e.host, scopeHosts)) continue;
+    const safeUrl = redactUrlSecrets(e.url || '');
+    if (safeUrl) networkUrls.push({ url: safeUrl, source: 'network' });
+    if (e.respHeaders && typeof e.respHeaders === 'object') {
+      for (const [hk, hv] of Object.entries(e.respHeaders)) {
+        const kl = String(hk || '').toLowerCase();
+        if (kl === 'set-cookie') {
+          for (const cn of parseCookieNamesFromHeader(hv, true)) cookieNameSet.add(cn);
+          continue;
+        }
+        if (SENSITIVE_HEADER_SET.has(kl) || isCustomAuthHeaderName(kl)) continue;
+        if (!mergedHeaders[kl] && hv != null && String(hv).trim()) {
+          mergedHeaders[kl] = String(hv).trim().slice(0, 240);
+        }
+      }
+    }
+    if (e.reqHeaders && typeof e.reqHeaders === 'object') {
+      for (const [hk, hv] of Object.entries(e.reqHeaders)) {
+        if (String(hk || '').toLowerCase() === 'cookie') {
+          for (const cn of parseCookieNamesFromHeader(hv, false)) cookieNameSet.add(cn);
+        }
+      }
+    }
+    if (isTextLikeNetEntry(e) && !fetchedUrls.has(e.url)) {
+      const tailSm = extractTailSourceMap(e.respBody);
+      if (tailSm) {
+        const smk = safeUrl + '->' + tailSm;
+        if (!tailSmSet.has(smk)) { tailSmSet.add(smk); tailSourceMaps.push({ source: safeUrl, sourceMappingURL: tailSm }); }
+      }
+      sources.push({ filename: safeUrl || ('network-' + e.id), text: e.respBody });
+      fetchedUrls.add(e.url);
+    }
+  }
+
+  // Cookie NAMES ONLY from Chrome's local cookie jar (zero network requests, NEVER cookie values!).
+  try {
+    const storeId = await storeIdForTab(tab);
+    const jarCookies = await getScopedCookies(tab.url, u.hostname, storeId);
+    for (const c of Array.isArray(jarCookies) ? jarCookies : []) {
+      if (c && typeof c.name === 'string' && c.name.trim()) cookieNameSet.add(c.name.trim());
+    }
+  } catch { /* ignore */ }
+
+  // 4. Build strictly passive report via OubRecon.
+  const wantEphemeral = opts.includeEphemeralRaw === true;
+  const report = reconApi.buildReconReport({
+    url: tab.url,
+    sources,
+    networkUrls,
+    headers: mergedHeaders,
+    cookieNames: [...cookieNameSet],
+    metaTags,
+    scriptUrls,
+    globals: [...globalNameSet],
+  }, {
+    maxBytesPerFile,
+    maxMsPerFile: reconApi.DEFAULTS ? reconApi.DEFAULTS.maxMs : 120,
+    totalMaxMs: reconApi.DEFAULTS ? reconApi.DEFAULTS.totalMaxMs : 500,
+    includeEphemeralRaw: wantEphemeral,
+  });
+
+  // Merge tail sourceMappingURL notices discovered on truncated large bundles (never downloaded!)
+  const existingSmKeys = new Set((report.sourceMaps || []).map((x) => `${x.source}->${x.sourceMappingURL}`));
+  for (const tsm of tailSourceMaps) {
+    const k = `${tsm.source}->${tsm.sourceMappingURL}`;
+    if (!existingSmKeys.has(k)) {
+      existingSmKeys.add(k);
+      report.sourceMaps.push(tsm);
+    }
+  }
+  if (report.counts) report.counts.sourceMaps = report.sourceMaps.length;
+
+  if (extraTruncated) {
+    report.truncated = true;
+    for (const r of extraTruncationReasons) {
+      if (!report.truncationReasons.includes(r)) report.truncationReasons.push(r);
+    }
+  }
+
+  // Keep raw secret values strictly in background RAM map ONLY for Side Panel Reveal; NEVER return in bulk!
+  if (wantEphemeral) {
+    clearEphemeralReconForTab(null);
+    const rawMap = report.ephemeralRawById && typeof report.ephemeralRawById === 'object' ? report.ephemeralRawById : {};
+    let stored = 0;
+    for (const [fid, rawVal] of Object.entries(rawMap)) {
+      if (stored >= MAX_EPHEMERAL_RECON_RAW) break;
+      if (typeof rawVal === 'string' && rawVal.length > 0) {
+        __ephemeralReconRaw.set(fid, { raw: rawVal, tabId: tab.id, host: u.hostname, at: Date.now() });
+        stored++;
+      }
+    }
+  }
+  delete report.ephemeralRawById;
+
+  // Defense-in-depth: ensure NO raw/base64/URL-encoded secret leaks in any non-secret string field.
+  sanitizeReconReportNonSecrets(report, reconApi);
+  report.durationMs = Number((Date.now() - t0).toFixed(2));
+  return { ok: true, tabId: tab.id, host: u.hostname, report };
+}
 const SENSITIVE_HEADER_SET = new Set([
   'cookie', 'set-cookie', 'authorization', 'proxy-authorization',
   'x-api-key', 'x-auth-token', 'x-access-token', 'x-csrf-token',
@@ -1305,6 +1790,8 @@ function cleanupTabOopifs(tabId) {
   __frameNavState.delete(tabId);
   __extContexts.delete(tabId);
   __cdpToChromeFrame.delete(tabId);
+  __cdpScripts.delete(tabId);
+  clearEphemeralReconForTab(tabId);
   clearCdpNetForTab(tabId, null);
   for (const k of [...__observeBaselines.keys()]) {
     if (k.startsWith(`${tabId}|`)) __observeBaselines.delete(k);
@@ -1342,6 +1829,12 @@ function cleanupOopifSession(tabId, sessionId) {
   if (dlg && dlg.sessionId === sessionId) {
     __openDialogs.delete(tabId);
     pushDialogsState();
+  }
+  const sMap = __cdpScripts.get(tabId);
+  if (sMap) {
+    for (const [sk, rec] of [...sMap.entries()]) {
+      if (rec && rec.sessionId === sessionId) sMap.delete(sk);
+    }
   }
   clearCdpNetForTab(tabId, sessionId);
   for (const k of [...__observeBaselines.keys()]) {
@@ -1538,6 +2031,10 @@ async function cdpAttachChildSession(tabId, sessionId, timeoutMs = 2500) {
     } catch { /* ignore on minimal test mocks */ }
     try {
       await withTimeout(chrome.debugger.sendCommand({ tabId, sessionId }, 'Network.enable', { maxTotalBufferSize: 10485760, maxResourceBufferSize: 524288 }), Math.min(2500, timeoutMs), 'CDP child Network.enable');
+    } catch { /* ignore on minimal test mocks */ }
+    try {
+      await withTimeout(chrome.debugger.sendCommand({ tabId, sessionId }, 'Debugger.enable', {}), Math.min(2500, timeoutMs), 'CDP child Debugger.enable');
+      await withTimeout(chrome.debugger.sendCommand({ tabId, sessionId }, 'Debugger.setSkipAllPauses', { skip: true }), Math.min(2000, timeoutMs), 'CDP child Debugger.setSkipAllPauses');
     } catch { /* ignore on minimal test mocks */ }
     try {
       await withTimeout(chrome.debugger.sendCommand({ tabId, sessionId }, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }), Math.min(2500, timeoutMs), 'CDP child Target.setAutoAttach');
@@ -1966,6 +2463,10 @@ async function cdpAttach(tabId, timeoutMs = DEFAULT_OP_TIMEOUT_MS) {
       await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Network.enable', { maxTotalBufferSize: 10485760, maxResourceBufferSize: 524288 }), Math.min(3000, timeoutMs), 'CDP Network.enable');
     } catch { /* non-fatal on minimal test mocks */ }
     try {
+      await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Debugger.enable', {}), Math.min(3000, timeoutMs), 'CDP Debugger.enable');
+      await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Debugger.setSkipAllPauses', { skip: true }), Math.min(2000, timeoutMs), 'CDP Debugger.setSkipAllPauses');
+    } catch { /* non-fatal on minimal test mocks */ }
+    try {
       await withTimeout(chrome.debugger.sendCommand({ tabId }, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }), Math.min(3000, timeoutMs), 'CDP Target.setAutoAttach');
     } catch { /* non-fatal on minimal test mocks */ }
   }
@@ -2062,9 +2563,47 @@ if (chrome.debugger && chrome.debugger.onEvent) {
       if (sessionId && __oopifSessions.has(sessionId)) {
         __oopifSessions.get(sessionId).url = fUrl;
       }
+      if (!f.parentId && !sessionId) {
+        const sMap = __cdpScripts.get(tabId);
+        if (sMap) {
+          for (const [sk, rec] of [...sMap.entries()]) {
+            if (rec && !rec.sessionId) sMap.delete(sk);
+          }
+        }
+        clearEphemeralReconForTab(tabId);
+      }
       for (const k of [...__observeBaselines.keys()]) {
         if (k.startsWith(`${tabId}|`)) __observeBaselines.delete(k);
       }
+      return;
+    }
+    if (method === 'Debugger.scriptParsed' && params && params.scriptId) {
+      const scriptUrl = String(params.url || '').trim();
+      if (!/^https?:\/\//i.test(scriptUrl)) return;
+      let su;
+      try { su = new URL(scriptUrl); } catch { return; }
+      const shost = OubG.normalizeHost(su.hostname);
+      // STRICT EXPLICIT SCOPE ONLY (ignores freeBrowse!): never record out-of-scope or protected script URLs!
+      if (!isExplicitInScopeHost(shost, __cachedScopeHosts)) return;
+      const sMap = getTabMap(__cdpScripts, tabId);
+      const sKey = `${sessionId || ''}:${String(params.scriptId)}`;
+      if (!sMap.has(sKey) && sMap.size >= MAX_CDP_SCRIPTS_PER_TAB) {
+        const firstKey = sMap.keys().next().value;
+        if (firstKey !== undefined) sMap.delete(firstKey);
+      }
+      sMap.set(sKey, {
+        scriptId: String(params.scriptId),
+        url: su.href,
+        host: shost,
+        sessionId: sessionId || '',
+        length: Number.isFinite(Number(params.length)) ? Number(params.length) : 0,
+        startLine: Number(params.startLine) || 0,
+        startColumn: Number(params.startColumn) || 0,
+      });
+      return;
+    }
+    if (method === 'Debugger.paused') {
+      chrome.debugger.sendCommand(cdpTarget(tabId, sessionId || null), 'Debugger.resume', {}).catch(() => {});
       return;
     }
     if (method === 'Page.frameDetached' && params && params.frameId) {
@@ -2123,6 +2662,9 @@ if (chrome.debugger && chrome.debugger.onEvent) {
         originalBytes: reqBodyCap.originalBytes,
       };
       __cdpNetInFlight.set(key, entry);
+      if (!sessionId && String(params.type || '').toLowerCase() === 'document') {
+        __tabDocNavTs.set(tabId, entry.ts);
+      }
       pushCdpNetEntry(entry);
       return;
     }
@@ -2210,6 +2752,7 @@ if (chrome.debugger && chrome.debugger.onDetach) {
 if (chrome.tabs && chrome.tabs.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
     __tabLastHost.delete(tabId);
+    __tabDocNavTs.delete(tabId);
     clearCdpTimer(tabId);
     __cdpAttachedTabs.delete(tabId);
     cleanupTabOopifs(tabId);
@@ -3356,6 +3899,84 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
     if (op === 'read') return tagUntrusted(await sendTabMessageTimed(tab.id, { type: 'oub-read' }, opTimeoutMs, 'read'));
     if (op === 'screenshot') return await screenshotDataUrl(tab, { format: q.format, quality: q.quality, annotate: Boolean(q.annotate), limit: q.limit });
     if (op === 'sources') return await sendTabMessageTimed(tab.id, { type: 'oub-sources' }, opTimeoutMs, 'sources');
+    if (op === 'recon') {
+      const reconApi = getOubRecon();
+      const res = await runPassiveRecon(cfg, tab, { includeEphemeralRaw: false, source });
+      if (!res || !res.ok) return tagUntrusted(res || { ok: false, error: 'recon failed' });
+      const rpt = res.report;
+      const rawSec = String(q.section || 'all').trim().toLowerCase();
+      const section = ['all', 'endpoints', 'secrets', 'buckets', 'tech'].includes(rawSec) ? rawSec : 'all';
+      const limit = Math.max(1, Math.min(100, Number(q.limit) || 30));
+      const cursor = q.cursor !== undefined && q.cursor !== null ? String(q.cursor) : '';
+      const compact = q.compact !== false;
+
+      let flat = [];
+      if (section === 'endpoints') {
+        flat = (rpt.endpoints || []).map((x) => ({ section: 'endpoint', ...x }));
+      } else if (section === 'secrets') {
+        flat = (rpt.secrets || []).map((x) => ({ section: 'secret', ...x }));
+      } else if (section === 'buckets') {
+        flat = (rpt.buckets || []).map((x) => ({ section: 'bucket', ...x }));
+      } else if (section === 'tech') {
+        flat = (rpt.technologies || []).map((x) => ({ section: 'tech', ...x }));
+      } else {
+        flat = [
+          ...(rpt.secrets || []).map((x) => ({ section: 'secret', ...x })),
+          ...(rpt.publicByDesign || []).map((x) => ({ section: 'public-by-design', ...x })),
+          ...(rpt.endpoints || []).map((x) => ({ section: 'endpoint', ...x })),
+          ...(rpt.buckets || []).map((x) => ({ section: 'bucket', ...x })),
+          ...(rpt.technologies || []).map((x) => ({ section: 'tech', ...x })),
+          ...(rpt.sourceMaps || []).map((x) => ({ section: 'sourcemap', ...x })),
+        ];
+      }
+
+      const page = reconApi.formatReconPage(flat, {
+        limit,
+        cursor,
+        maxBytes: reconApi.DEFAULTS ? reconApi.DEFAULTS.pageMaxBytes : 32768,
+        formatItem: compact ? formatCompactReconLine : undefined,
+      });
+
+      const mergedReasons = [...new Set([...(rpt.truncationReasons || []), ...(page.truncationReasons || [])])];
+      const mergedTruncated = Boolean(rpt.truncated || page.truncated);
+      const base = {
+        ok: true,
+        op: 'recon',
+        passiveOnly: true,
+        section,
+        compact,
+        url: rpt.url,
+        counts: rpt.counts,
+        total: page.total,
+        count: page.count,
+        limit: page.limit,
+        cursor: cursor || '0',
+        nextCursor: page.nextCursor,
+        hasMore: page.hasMore,
+        truncated: mergedTruncated,
+        truncationReasons: mergedReasons,
+        durationMs: rpt.durationMs,
+      };
+      if (section === 'all' || section === 'endpoints') {
+        base.sourceMaps = (rpt.sourceMaps || []).slice(0, 30);
+      }
+      if (compact) {
+        base.lines = page.items;
+      } else {
+        base.items = page.items;
+        if (section === 'secrets') {
+          base.secrets = page.items.map(({ section: _s, ...rest }) => rest);
+          base.publicByDesign = (rpt.publicByDesign || []).slice(0, limit);
+        } else if (section === 'all') {
+          base.secrets = page.items.filter((x) => x.section === 'secret').map(({ section: _s, ...rest }) => rest);
+          base.publicByDesign = page.items.filter((x) => x.section === 'public-by-design').map(({ section: _s, ...rest }) => rest);
+          base.endpoints = page.items.filter((x) => x.section === 'endpoint').map(({ section: _s, ...rest }) => rest);
+          base.buckets = page.items.filter((x) => x.section === 'bucket').map(({ section: _s, ...rest }) => rest);
+          base.technologies = page.items.filter((x) => x.section === 'tech').map(({ section: _s, ...rest }) => rest);
+        }
+      }
+      return tagUntrusted(base);
+    }
     if (op === 'wait') {
       const waitLimit = Math.min(20_000, (Number(q.timeoutMs) || 5000) + 3000);
       const waitReq = sendTabMessageTimed(tab.id, {
@@ -4056,6 +4677,7 @@ function activityText(op, p) {
   if (op === 'lineage') return 'lineage (' + (q.limit || 25) + ')';
   if (op === 'console') return 'console (' + (q.limit || 30) + ')';
   if (op === 'sources') return 'sources';
+  if (op === 'recon') return 'recon (' + String(q.section || 'all') + ')';
   if (op === 'tabs-list') return 'tabs list';
   if (op === 'tab-new') return 'tab new ' + String(q.url || '').slice(0, 60);
   if (op === 'tab-select') return 'tab select #' + String(q.tabId || '');
@@ -4363,7 +4985,7 @@ async function executeHubAction(cfg, act, viaWs = false) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return false;
-  if (!CONTENT_SCRIPT_MSG_TYPES.has(msg.type)) {
+  if (PRIVILEGED_MSG_TYPES.has(msg.type) || !CONTENT_SCRIPT_MSG_TYPES.has(msg.type)) {
     if (!isTrustedExtensionSender(sender)) {
       sendResponse({ ok: false, code: 'FORBIDDEN_SENDER', error: 'Forbidden sender: privileged extension message requires a trusted extension page' });
       return false;
@@ -5368,6 +5990,58 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         await chrome.cookies.remove({ url, name, storeId });
         sendResponse({ ok: true, name });
+      } catch (e) {
+        sendResponse({ ok: false, error: String((e && e.message) || e) });
+      }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-recon-panel') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        const tab = await resolveTargetTab(msg);
+        const res = await runPassiveRecon(cfg, tab, { includeEphemeralRaw: true, source: 'panel' });
+        if (!res || !res.ok) {
+          sendResponse(tagUntrusted(res || { ok: false, error: 'Passive recon failed' }));
+          return;
+        }
+        const rpt = res.report;
+        logActivity('recon', `passive scan: ${rpt.counts.endpoints} ep, ${rpt.counts.secrets} sec, ${rpt.counts.buckets} bkt, ${rpt.counts.technologies} tech`, true);
+        sendResponse(tagUntrusted({ ok: true, tabId: res.tabId, host: res.host, report: rpt }));
+      } catch (e) {
+        sendResponse({ ok: false, error: String((e && e.message) || e) });
+      }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-recon-reveal') {
+    const fid = String(msg.id || '').trim();
+    if (!fid) {
+      sendResponse({ ok: false, code: 'NOT_FOUND', error: 'Missing finding id' });
+      return false;
+    }
+    const rec = __ephemeralReconRaw.get(fid);
+    if (!rec) {
+      sendResponse({ ok: false, code: 'NOT_FOUND', error: 'Secret value not available in ephemeral RAM (rescan tab)' });
+      return false;
+    }
+    if (msg.tabId !== undefined && msg.tabId !== null && Number(msg.tabId) > 0 && Number(msg.tabId) !== rec.tabId) {
+      sendResponse({ ok: false, code: 'NOT_FOUND', error: 'Finding does not belong to requested tab' });
+      return false;
+    }
+    // Return raw value ONLY for this single finding id; NEVER log or persist to chrome.storage.
+    sendResponse({ ok: true, id: fid, value: rec.raw });
+    return false;
+  }
+  if (msg.type === 'oub-wipe-all') {
+    (async () => {
+      try {
+        clearEphemeralReconForTab(null);
+        jarHostTokens.normal = {};
+        jarHostTokens.incognito = {};
+        await chrome.storage.local.set({ vault: { A: null, B: null }, cookieFindings: [], sinks: 0, endpoints: 0 });
+        sendResponse({ ok: true });
       } catch (e) {
         sendResponse({ ok: false, error: String((e && e.message) || e) });
       }

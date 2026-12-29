@@ -441,6 +441,171 @@
     const inlineCount = document.querySelectorAll('script:not([src])').length;
     return { ok: true, url: location.href, count: out.length, inlineScripts: inlineCount, sources: out };
   }
+  const ALLOWED_TECH_GLOBALS = new Set([
+    '__NEXT_DATA__', '__NUXT__', '$nuxt', 'React', 'Vue', '__VUE__',
+    'angular', 'getAllAngularRootElements', 'ng', 'jQuery', 'Shopify', '__sveltekit',
+  ]);
+  function collectReconDomBase(maxBytesPerFile) {
+    const cap = Math.max(4096, Math.min(512 * 1024, Number(maxBytesPerFile) || (512 * 1024)));
+    const MAX_INLINE_TOTAL = 2 * 1024 * 1024;
+    let truncated = false;
+    const truncationReasons = [];
+    const pushReason = (r) => { if (!truncationReasons.includes(r)) truncationReasons.push(r); };
+
+    const links = [];
+    try {
+      const anchors = document.querySelectorAll('a[href]');
+      const lim = Math.min(anchors.length, 400);
+      if (anchors.length > 400) { truncated = true; pushReason('max_dom_links_exceeded'); }
+      for (let i = 0; i < lim; i++) {
+        const a = anchors[i];
+        const rawHref = String((a.getAttribute && a.getAttribute('href')) || '').trim();
+        if (!rawHref || rawHref.startsWith('#') || /^javascript:/i.test(rawHref)) continue;
+        links.push(rawHref.slice(0, 512));
+      }
+    } catch { /* ignore */ }
+
+    const forms = [];
+    try {
+      const fList = document.querySelectorAll('form');
+      const lim = Math.min(fList.length, 100);
+      if (fList.length > 100) { truncated = true; pushReason('max_dom_forms_exceeded'); }
+      for (let i = 0; i < lim; i++) {
+        const f = fList[i];
+        const action = String((f.getAttribute && f.getAttribute('action')) || '').trim().slice(0, 512);
+        const method = String((f.getAttribute && f.getAttribute('method')) || 'GET').trim().toUpperCase().slice(0, 12);
+        const inputs = [];
+        try {
+          const fields = f.querySelectorAll('input[name],select[name],textarea[name]');
+          for (let j = 0; j < Math.min(fields.length, 40); j++) {
+            const nm = String(fields[j].getAttribute('name') || '').trim().slice(0, 64);
+            if (nm && !inputs.includes(nm)) inputs.push(nm);
+          }
+        } catch { /* ignore */ }
+        if (action || inputs.length) forms.push({ action, method, inputs });
+      }
+    } catch { /* ignore */ }
+
+    const hxAttrs = [];
+    try {
+      const hxNodes = document.querySelectorAll('[hx-get],[hx-post],[hx-put],[hx-patch],[hx-delete],[data-url],[data-endpoint],[data-api]');
+      const lim = Math.min(hxNodes.length, 200);
+      for (let i = 0; i < lim; i++) {
+        const el = hxNodes[i];
+        for (const attr of ['hx-get', 'hx-post', 'hx-put', 'hx-patch', 'hx-delete', 'data-url', 'data-endpoint', 'data-api']) {
+          const v = el.getAttribute && el.getAttribute(attr);
+          if (v && v.trim()) hxAttrs.push({ attr, value: v.trim().slice(0, 512) });
+        }
+      }
+    } catch { /* ignore */ }
+
+    const metaTags = [];
+    try {
+      const metas = document.querySelectorAll('meta');
+      for (let i = 0; i < Math.min(metas.length, 100); i++) {
+        const m = metas[i];
+        const name = String(m.getAttribute('name') || m.getAttribute('property') || m.getAttribute('http-equiv') || '').trim().toLowerCase().slice(0, 80);
+        const content = String(m.getAttribute('content') || '').trim().slice(0, 300);
+        if (name && content) metaTags.push({ name, content });
+      }
+    } catch { /* ignore */ }
+
+    const scriptUrls = [];
+    const seenScriptUrls = new Set();
+    try {
+      const scripts = document.querySelectorAll('script[src]');
+      for (let i = 0; i < Math.min(scripts.length, 200); i++) {
+        const sc = scripts[i];
+        const src = String(sc.src || (sc.getAttribute && sc.getAttribute('src')) || '').trim();
+        if (!src || seenScriptUrls.has(src)) continue;
+        seenScriptUrls.add(src);
+        scriptUrls.push(src.slice(0, 512));
+      }
+    } catch { /* ignore */ }
+
+    const inlineScripts = [];
+    let inlineTotalBytes = 0;
+    try {
+      const inlines = document.querySelectorAll('script:not([src])');
+      const lim = Math.min(inlines.length, 80);
+      if (inlines.length > 80) { truncated = true; pushReason('max_inline_scripts_exceeded'); }
+      for (let i = 0; i < lim; i++) {
+        const sc = inlines[i];
+        const rawText = String(sc.textContent || '');
+        if (!rawText.trim()) continue;
+        if (inlineTotalBytes >= MAX_INLINE_TOTAL) {
+          truncated = true;
+          pushReason('max_inline_total_bytes_exceeded');
+          break;
+        }
+        let text = rawText;
+        let scriptTruncated = false;
+        const allowed = Math.min(cap + 64, MAX_INLINE_TOTAL - inlineTotalBytes);
+        if (text.length > allowed) {
+          text = text.slice(0, allowed);
+          scriptTruncated = true;
+          truncated = true;
+          pushReason('max_bytes_exceeded');
+        }
+        inlineTotalBytes += text.length;
+        inlineScripts.push({
+          index: i + 1,
+          id: String(sc.id || '').slice(0, 64),
+          type: String(sc.type || '').slice(0, 64),
+          text,
+          originalLength: rawText.length,
+          truncated: scriptTruncated,
+        });
+      }
+    } catch { /* ignore */ }
+
+    const domGlobals = [];
+    try {
+      if (document.getElementById('__NEXT_DATA__')) domGlobals.push('__NEXT_DATA__');
+      if (document.getElementById('__NUXT_DATA__') || document.getElementById('__nuxt')) domGlobals.push('__NUXT__');
+    } catch { /* ignore */ }
+
+    return {
+      ok: true,
+      url: location.href,
+      title: String(document.title || '').slice(0, 200),
+      links,
+      forms,
+      hxAttrs,
+      metaTags,
+      scriptUrls,
+      inlineScripts,
+      globals: domGlobals,
+      truncated,
+      truncationReasons,
+    };
+  }
+  function collectReconDom(msg, cb) {
+    const base = collectReconDomBase(msg && msg.maxBytesPerFile);
+    const reqId = Math.random().toString(36).slice(2, 10);
+    let done = false;
+    const finish = (mainGlobals) => {
+      if (done) return;
+      done = true;
+      window.removeEventListener('message', onReply);
+      clearTimeout(timer);
+      const merged = new Set(base.globals);
+      if (Array.isArray(mainGlobals)) {
+        for (const g of mainGlobals) {
+          if (typeof g === 'string' && ALLOWED_TECH_GLOBALS.has(g)) merged.add(g);
+        }
+      }
+      base.globals = [...merged];
+      cb(base);
+    };
+    const onReply = (ev) => {
+      if (ev.source !== window || !ev.data || ev.data.__OUB_TECH_GLOBALS_REPLY__ !== true || ev.data.reqId !== reqId) return;
+      finish(ev.data.globals);
+    };
+    window.addEventListener('message', onReply);
+    const timer = setTimeout(() => finish([]), 120);
+    try { window.postMessage({ __OUB_GET_TECH_GLOBALS__: true, reqId }, '*'); } catch { finish([]); }
+  }
   const __activeWaits = new Map();
   let __batchAbortCode = '';
   async function waitForCondition(msg) {
@@ -1612,6 +1777,7 @@
     if (msg.type === 'oub-snapshot') { sendResponse(buildSnapshot(msg)); return false; }
     if (msg.type === 'oub-read') { sendResponse(buildRead()); return false; }
     if (msg.type === 'oub-sources') { sendResponse(collectSources()); return false; }
+    if (msg.type === 'oub-recon-dom') { collectReconDom(msg, (r) => sendResponse(r)); return true; }
     if (msg.type === 'oub-som-show') { sendResponse(showSomOverlay(msg.limit)); return false; }
     if (msg.type === 'oub-som-hide') { hideSomOverlay(); sendResponse({ ok: true }); return false; }
     if (msg.type === 'oub-wait') { waitForCondition(msg).then((r) => sendResponse(r)); return true; }

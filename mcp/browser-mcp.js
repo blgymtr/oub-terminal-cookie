@@ -575,6 +575,23 @@ export const TOOL_DEFS = Object.freeze([
     },
   },
   {
+    name: 'browser_recon',
+    side: 'read',
+    description: 'Strictly passive, read-only client-side reconnaissance on the active explicitly in-scope tab (zero network requests): extracts endpoints/params/sourceMappingURL notices, masked secrets (prefix <= 4 chars + length only, zero raw values), public-by-design client keys, cloud storage buckets (report-only), and evidence-backed technology stack. Returns untrusted-page-data with cursor pagination.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        section: { type: 'string', enum: ['all', 'endpoints', 'secrets', 'buckets', 'tech'], description: 'Section to return (default all).' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Max items/lines per call (default 30, max 100).' },
+        cursor: { type: 'string', description: 'Pagination cursor from previous browser_recon nextCursor.' },
+        compact: { type: 'boolean', description: 'Default true (1 compact line per finding). Set false for structured objects.' },
+        tabId: { type: 'integer', description: 'Optional explicit tab id from browser_tabs.' },
+        slot: { type: 'string', enum: ['A', 'B'], description: 'Target browser slot: A (normal) or B (incognito).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'session_vault',
     side: 'mixed',
     description: 'Inspect or operate the local Account A/B/C multi-account session vault (status, save, switch, logout) without ever exposing raw cookies or tokens.',
@@ -660,7 +677,7 @@ export function capJsonPayload(obj, maxBytes = MAX_RESULT_BYTES) {
     hint: 'Result exceeded 128 KiB MCP budget; narrow filter or lower limit.',
   };
   if (obj && typeof obj === 'object') {
-    for (const k of ['op', 'compact', 'frameId', 'url', 'title', 'activeTarget', 'instanceId', 'total', 'count', 'nextOffset', 'cursor', 'nextCursor', 'hasMore', 'diff', 'diffBaseline', 'untrustedPageContent', 'contentTrust', 'securityNotice', 'error', 'code']) {
+    for (const k of ['op', 'passiveOnly', 'section', 'compact', 'frameId', 'url', 'title', 'activeTarget', 'instanceId', 'counts', 'total', 'count', 'limit', 'nextOffset', 'cursor', 'nextCursor', 'hasMore', 'truncationReasons', 'durationMs', 'diff', 'diffBaseline', 'untrustedPageContent', 'contentTrust', 'securityNotice', 'error', 'code']) {
       if (obj[k] !== undefined) slim[k] = obj[k];
     }
     if (Array.isArray(obj.frames)) slim.frames = obj.frames.slice(0, 40);
@@ -668,6 +685,12 @@ export function capJsonPayload(obj, maxBytes = MAX_RESULT_BYTES) {
     if (Array.isArray(obj.items)) slim.items = obj.items.slice(0, 35);
     if (Array.isArray(obj.entries)) slim.entries = obj.entries.slice(0, 20);
     if (Array.isArray(obj.sources)) slim.sources = obj.sources.slice(0, 40);
+    if (Array.isArray(obj.sourceMaps)) slim.sourceMaps = obj.sourceMaps.slice(0, 20);
+    if (Array.isArray(obj.secrets)) slim.secrets = obj.secrets.slice(0, 25);
+    if (Array.isArray(obj.publicByDesign)) slim.publicByDesign = obj.publicByDesign.slice(0, 25);
+    if (Array.isArray(obj.endpoints)) slim.endpoints = obj.endpoints.slice(0, 25);
+    if (Array.isArray(obj.buckets)) slim.buckets = obj.buckets.slice(0, 25);
+    if (Array.isArray(obj.technologies)) slim.technologies = obj.technologies.slice(0, 25);
     if (Array.isArray(obj.tabs)) slim.tabs = obj.tabs.slice(0, 25);
   }
   const s2 = JSON.stringify(slim);
@@ -1227,6 +1250,24 @@ export function createMcpEngine({
     if (name === 'browser_sources') {
       const r = await callHub({ op: 'drive', params: { op: 'sources', slot: args.slot, tabId: args.tabId } });
       return toolResultJson(slimDriveResult(r), !r || !r.ok);
+    }
+
+    if (name === 'browser_recon') {
+      const r = await callHub({
+        op: 'drive',
+        params: {
+          op: 'recon',
+          section: typeof args.section === 'string' ? args.section : 'all',
+          limit: args.limit,
+          cursor: typeof args.cursor === 'string' ? args.cursor : undefined,
+          compact: typeof args.compact === 'boolean' ? args.compact : true,
+          tabId: args.tabId,
+          slot: args.slot,
+        },
+      });
+      const out = markUntrusted(slimDriveResult(r));
+      if (out && typeof out === 'object') out.untrustedPageContent = true;
+      return toolResultJson(out, !r || !r.ok);
     }
 
     if (name === 'session_vault') {

@@ -93,6 +93,9 @@
   let liveNet = [];
   let liveCon = [];
   let liveSrc = [];
+  let lastReconReport = null;
+  let lastReconTabId = 0;
+  let lastReconHost = '';
   let pendingConfirms = [];
   let activeConfirmId = null;
   let expandedConfirmId = null;
@@ -301,6 +304,300 @@
     }
   }
 
+  function renderReconEmpty(box, msg) {
+    clearNode(box);
+    const m = document.createElement('div');
+    m.className = 'muted';
+    m.textContent = msg;
+    box.appendChild(m);
+  }
+
+  function renderRecon() {
+    const sumBox = $('reconSummary');
+    const truncBanner = $('reconTruncBanner');
+    const secBox = $('reconSecretsList');
+    const pubBox = $('reconPublicList');
+    const smBox = $('reconSourceMapsList');
+    const epBox = $('reconEndpointsList');
+    const bktBox = $('reconBucketsList');
+    const techBox = $('reconTechList');
+    const csvBtn = $('btn-recon-csv');
+    if (!sumBox || !secBox || !pubBox || !epBox || !bktBox || !techBox) return;
+
+    const rpt = lastReconReport;
+    if (!rpt) {
+      if (csvBtn) csvBtn.disabled = true;
+      if (truncBanner) { truncBanner.textContent = ''; truncBanner.classList.remove('show'); }
+      clearNode(sumBox);
+      const hint = document.createElement('span');
+      hint.className = 'muted';
+      hint.textContent = 'Click Scan Tab (Passive) on an explicitly in-scope tab. Zero network requests are sent.';
+      sumBox.appendChild(hint);
+      if ($('reconSecretsCount')) $('reconSecretsCount').textContent = '0';
+      if ($('reconPublicCount')) $('reconPublicCount').textContent = '0';
+      if ($('reconEndpointsCount')) $('reconEndpointsCount').textContent = '0';
+      if ($('reconBucketsCount')) $('reconBucketsCount').textContent = '0';
+      if ($('reconTechCount')) $('reconTechCount').textContent = '0';
+      if (smBox) clearNode(smBox);
+      renderReconEmpty(secBox, 'No secrets scanned yet. Raw values stay in RAM only until human clicks Reveal.');
+      renderReconEmpty(pubBox, 'Publishable client keys and site keys appear here, separated from Secrets.');
+      renderReconEmpty(epBox, 'Discovered routes, API paths, forms, and sourceMappingURL notices (never downloaded).');
+      renderReconEmpty(bktBox, 'Cloud storage references (AWS S3, GCS, Azure Blob) reported passively without probing.');
+      renderReconEmpty(techBox, 'Observed technologies with concrete evidence and zero guessed versions.');
+      return;
+    }
+
+    if (csvBtn) csvBtn.disabled = false;
+    const q = ($('reconFilter') ? $('reconFilter').value : '').trim().toLowerCase();
+    const counts = rpt.counts || {};
+
+    clearNode(sumBox);
+    sumBox.appendChild(makeTag('EP:' + (counts.endpoints | 0), 'acc'));
+    sumBox.appendChild(makeTag('SEC:' + (counts.secrets | 0), (counts.secrets | 0) > 0 ? 'bad' : ''));
+    sumBox.appendChild(makeTag('PUB:' + (counts.publicByDesign | 0), 'ok'));
+    sumBox.appendChild(makeTag('BKT:' + (counts.buckets | 0), (counts.buckets | 0) > 0 ? 'warn' : ''));
+    sumBox.appendChild(makeTag('TECH:' + (counts.technologies | 0), 'acc'));
+    if ((counts.sourceMaps | 0) > 0) sumBox.appendChild(makeTag('SMAP:' + (counts.sourceMaps | 0), 'warn'));
+    if (typeof rpt.durationMs === 'number') sumBox.appendChild(makeTag(String(Math.round(rpt.durationMs)) + 'ms'));
+
+    if (truncBanner) {
+      if (rpt.truncated) {
+        const reasons = Array.isArray(rpt.truncationReasons) && rpt.truncationReasons.length
+          ? rpt.truncationReasons.join(', ')
+          : 'budget_limit';
+        truncBanner.textContent = 'TRUNCATED: passive scan hit safety limits (' + reasons + '). Showing bounded results.';
+        truncBanner.classList.add('show');
+      } else {
+        truncBanner.textContent = '';
+        truncBanner.classList.remove('show');
+      }
+    }
+
+    // 1. Secrets (masked; human-click-only Reveal displays raw value transiently in DOM ONLY)
+    const secrets = (Array.isArray(rpt.secrets) ? rpt.secrets : []).filter((s) => {
+      if (!q) return true;
+      return (String(s.type || '') + ' ' + String(s.prefix || '') + ' ' + String(s.source || '') + ' ' + String(s.encoding || '')).toLowerCase().includes(q);
+    });
+    if ($('reconSecretsCount')) $('reconSecretsCount').textContent = String(secrets.length);
+    if (!secrets.length) {
+      renderReconEmpty(secBox, 'No secrets detected.');
+    } else {
+      clearNode(secBox);
+      for (const s of secrets.slice(0, 100)) {
+        const row = document.createElement('div');
+        row.className = 'acct-row recon-secret-row';
+        row.dataset.secretId = String(s.id || '');
+
+        const top = document.createElement('div');
+        top.className = 'acct-top';
+        const leftTags = document.createElement('div');
+        leftTags.className = 'tags';
+        leftTags.appendChild(makeTag(s.type || 'secret', 'bad'));
+        leftTags.appendChild(makeTag(s.confidence || 'medium', s.confidence === 'high' ? 'warn' : ''));
+        if (s.encoding && s.encoding !== 'raw') leftTags.appendChild(makeTag(s.encoding, 'acc'));
+
+        const revBtn = document.createElement('button');
+        revBtn.type = 'button';
+        revBtn.className = 'btn warn btn-recon-reveal';
+        revBtn.dataset.secretId = String(s.id || '');
+        revBtn.textContent = 'Reveal';
+
+        top.appendChild(leftTags);
+        top.appendChild(revBtn);
+
+        const maskedLine = document.createElement('div');
+        maskedLine.className = 'recon-val';
+        maskedLine.textContent = String(s.prefix || '').slice(0, 4) + '... (len=' + String(s.length | 0) + ')';
+
+        const srcLine = document.createElement('div');
+        srcLine.className = 'recon-meta';
+        srcLine.textContent = 'source: ' + String(s.source || '');
+
+        const rawHolder = document.createElement('div');
+        rawHolder.className = 'recon-raw-holder';
+
+        revBtn.addEventListener('click', async () => {
+          if (rawHolder.firstChild) {
+            clearNode(rawHolder);
+            revBtn.textContent = 'Reveal';
+            return;
+          }
+          const res = await send({ type: 'oub-recon-reveal', id: s.id, tabId: lastReconTabId });
+          if (!res || !res.ok || typeof res.value !== 'string') {
+            setStatus((res && res.error) || 'Secret no longer in RAM (rescan tab)');
+            return;
+          }
+          clearNode(rawHolder);
+          const box = document.createElement('div');
+          box.className = 'recon-raw-box';
+          const note = document.createElement('span');
+          note.className = 'recon-raw-note';
+          note.textContent = 'TRANSIENT DOM REVEAL (NOT SAVED TO STORAGE OR CSV)';
+          const code = document.createElement('code');
+          code.className = 'recon-raw-val';
+          code.textContent = res.value;
+          box.appendChild(note);
+          box.appendChild(code);
+          rawHolder.appendChild(box);
+          revBtn.textContent = 'Hide';
+        });
+
+        row.appendChild(top);
+        row.appendChild(maskedLine);
+        row.appendChild(srcLine);
+        row.appendChild(rawHolder);
+        secBox.appendChild(row);
+      }
+    }
+
+    // 2. Public-by-Design Keys (strictly separate section & badge, never mixed into Secrets)
+    const pubs = (Array.isArray(rpt.publicByDesign) ? rpt.publicByDesign : []).filter((p) => {
+      if (!q) return true;
+      return (String(p.type || '') + ' ' + String(p.prefix || '') + ' ' + String(p.source || '')).toLowerCase().includes(q);
+    });
+    if ($('reconPublicCount')) $('reconPublicCount').textContent = String(pubs.length);
+    if (!pubs.length) {
+      renderReconEmpty(pubBox, 'No public-by-design keys detected.');
+    } else {
+      clearNode(pubBox);
+      for (const p of pubs.slice(0, 100)) {
+        const row = document.createElement('div');
+        row.className = 'acct-row recon-public-row';
+        const top = document.createElement('div');
+        top.className = 'acct-top';
+        const tags = document.createElement('div');
+        tags.className = 'tags';
+        tags.appendChild(makeTag('PUBLIC-BY-DESIGN', 'ok'));
+        tags.appendChild(makeTag(p.type || 'client-key', 'acc'));
+        top.appendChild(tags);
+        const val = document.createElement('div');
+        val.className = 'recon-val';
+        val.textContent = String(p.prefix || '').slice(0, 4) + '... (len=' + String(p.length | 0) + ')';
+        const src = document.createElement('div');
+        src.className = 'recon-meta';
+        src.textContent = 'source: ' + String(p.source || '');
+        row.appendChild(top);
+        row.appendChild(val);
+        row.appendChild(src);
+        pubBox.appendChild(row);
+      }
+    }
+
+    // 3. Source Map Notices (notice only -- never downloaded) & Endpoints
+    const smaps = Array.isArray(rpt.sourceMaps) ? rpt.sourceMaps : [];
+    if (smBox) {
+      clearNode(smBox);
+      for (const sm of smaps.slice(0, 20)) {
+        const n = document.createElement('div');
+        n.className = 'recon-sm-notice';
+        n.textContent = 'sourceMappingURL (notice only, NOT downloaded): ' + String(sm.sourceMappingURL || '') + ' @ ' + String(sm.source || '');
+        smBox.appendChild(n);
+      }
+    }
+    const eps = (Array.isArray(rpt.endpoints) ? rpt.endpoints : []).filter((e) => {
+      if (!q) return true;
+      return (String(e.method || '') + ' ' + String(e.path || '') + ' ' + String(e.source || '') + ' ' + (Array.isArray(e.params) ? e.params.join(' ') : '')).toLowerCase().includes(q);
+    });
+    if ($('reconEndpointsCount')) $('reconEndpointsCount').textContent = String(eps.length);
+    if (!eps.length) {
+      renderReconEmpty(epBox, 'No endpoints detected.');
+    } else {
+      clearNode(epBox);
+      for (const e of eps.slice(0, 120)) {
+        const row = document.createElement('div');
+        row.className = 'acct-row recon-endpoint-row';
+        const top = document.createElement('div');
+        top.className = 'acct-top';
+        const tags = document.createElement('div');
+        tags.className = 'tags';
+        tags.appendChild(makeTag(e.method || 'UNKNOWN', e.method === 'DELETE' ? 'bad' : (e.method === 'POST' || e.method === 'PUT' || e.method === 'PATCH' ? 'warn' : 'ok')));
+        tags.appendChild(makeTag(e.confidence || 'low'));
+        if (e.kind) tags.appendChild(makeTag(e.kind, 'acc'));
+        top.appendChild(tags);
+        const pathEl = document.createElement('div');
+        pathEl.className = 'recon-val';
+        pathEl.textContent = String(e.path || e.url || '');
+        const meta = document.createElement('div');
+        meta.className = 'recon-meta';
+        const pList = Array.isArray(e.params) && e.params.length ? 'params: ' + e.params.join(', ') + ' | ' : '';
+        meta.textContent = pList + 'source: ' + String(e.source || '');
+        row.appendChild(top);
+        row.appendChild(pathEl);
+        row.appendChild(meta);
+        epBox.appendChild(row);
+      }
+    }
+
+    // 4. Cloud Storage Buckets (report-only)
+    const buckets = (Array.isArray(rpt.buckets) ? rpt.buckets : []).filter((b) => {
+      if (!q) return true;
+      return (String(b.provider || '') + ' ' + String(b.bucket || '') + ' ' + String(b.url || '') + ' ' + String(b.source || '')).toLowerCase().includes(q);
+    });
+    if ($('reconBucketsCount')) $('reconBucketsCount').textContent = String(buckets.length);
+    if (!buckets.length) {
+      renderReconEmpty(bktBox, 'No cloud storage bucket references detected.');
+    } else {
+      clearNode(bktBox);
+      for (const b of buckets.slice(0, 80)) {
+        const row = document.createElement('div');
+        row.className = 'acct-row recon-bucket-row';
+        const top = document.createElement('div');
+        top.className = 'acct-top';
+        const tags = document.createElement('div');
+        tags.className = 'tags';
+        tags.appendChild(makeTag(b.provider || 'bucket', 'warn'));
+        tags.appendChild(makeTag('REPORT-ONLY', 'acc'));
+        top.appendChild(tags);
+        const urlEl = document.createElement('div');
+        urlEl.className = 'recon-val';
+        urlEl.textContent = String(b.url || b.bucket || '');
+        const meta = document.createElement('div');
+        meta.className = 'recon-meta';
+        meta.textContent = 'bucket: ' + String(b.bucket || '') + ' | source: ' + String(b.source || '');
+        row.appendChild(top);
+        row.appendChild(urlEl);
+        row.appendChild(meta);
+        bktBox.appendChild(row);
+      }
+    }
+
+    // 5. Technologies (evidence-backed, no guessed version)
+    const techs = (Array.isArray(rpt.technologies) ? rpt.technologies : []).filter((t) => {
+      if (!q) return true;
+      const evStr = Array.isArray(t.evidence) ? t.evidence.map((x) => x.detail).join(' ') : '';
+      return (String(t.name || '') + ' ' + String(t.category || '') + ' ' + String(t.version || '') + ' ' + evStr).toLowerCase().includes(q);
+    });
+    if ($('reconTechCount')) $('reconTechCount').textContent = String(techs.length);
+    if (!techs.length) {
+      renderReconEmpty(techBox, 'No technology fingerprints observed.');
+    } else {
+      clearNode(techBox);
+      for (const t of techs.slice(0, 80)) {
+        const row = document.createElement('div');
+        row.className = 'acct-row recon-tech-row';
+        const top = document.createElement('div');
+        top.className = 'acct-top';
+        const tags = document.createElement('div');
+        tags.className = 'tags';
+        tags.appendChild(makeTag(t.name || 'tech', 'acc'));
+        if (t.version) tags.appendChild(makeTag('v' + t.version, 'ok'));
+        if (t.category) tags.appendChild(makeTag(t.category));
+        top.appendChild(tags);
+        row.appendChild(top);
+        const evWrap = document.createElement('div');
+        evWrap.className = 'recon-ev-list';
+        for (const ev of Array.isArray(t.evidence) ? t.evidence.slice(0, 6) : []) {
+          const line = document.createElement('div');
+          line.className = 'recon-meta';
+          line.textContent = '[' + String(ev.source || 'obs') + '] ' + String(ev.detail || '');
+          evWrap.appendChild(line);
+        }
+        row.appendChild(evWrap);
+        techBox.appendChild(row);
+      }
+    }
+  }
+
   // Tab switching
   for (const btn of document.querySelectorAll('.tab')) {
     btn.addEventListener('click', () => {
@@ -309,6 +606,7 @@
       for (const p of document.querySelectorAll('.panel')) p.classList.toggle('active', p.id === 'tab-' + tab);
       if (tab === 'audit') refreshAudit();
       if (tab === 'vault') refreshStatus();
+      if (tab === 'recon') renderRecon();
       if (tab === 'inspect') { renderInspect(); if (inspSub === 'src' && !liveSrc.length) send({ type: 'oub-local-drive', op: 'sources' }).then((r) => { if (r && Array.isArray(r.sources)) { liveSrc = r.sources; renderInspect(); } }); }
     });
   }
@@ -646,6 +944,45 @@
     refreshStatus();
   });
 
+  if ($('btn-recon-scan')) $('btn-recon-scan').addEventListener('click', async () => {
+    setStatus('Scanning active in-scope tab passively...');
+    const r = await send({ type: 'oub-recon-panel' });
+    if (!r || !r.ok || !r.report) {
+      lastReconReport = null;
+      lastReconTabId = 0;
+      lastReconHost = '';
+      renderRecon();
+      setStatus((r && r.error) || 'Passive recon blocked or failed');
+      return;
+    }
+    lastReconReport = r.report;
+    lastReconTabId = Number(r.tabId) || 0;
+    lastReconHost = String(r.host || '');
+    renderRecon();
+    const c = r.report.counts || {};
+    setStatus('Passive recon done (' + String(Math.round(r.report.durationMs || 0)) + 'ms): ' + (c.endpoints | 0) + ' ep, ' + (c.secrets | 0) + ' sec, ' + (c.publicByDesign | 0) + ' pub, ' + (c.buckets | 0) + ' bkt, ' + (c.technologies | 0) + ' tech');
+    refreshStatus();
+  });
+  if ($('reconFilter')) $('reconFilter').addEventListener('input', renderRecon);
+  if ($('btn-recon-csv')) $('btn-recon-csv').addEventListener('click', () => {
+    if (!lastReconReport) { setStatus('Run Scan Tab (Passive) first'); return; }
+    const api = globalThis.OubRecon;
+    if (!api || typeof api.exportReconCsv !== 'function') { setStatus('Recon CSV exporter unavailable'); return; }
+    const csv = api.exportReconCsv(lastReconReport);
+    const safeHost = (lastReconHost || 'tab').replace(/[^a-zA-Z0-9.-]/g, '_').slice(0, 48);
+    const fname = 'oub-recon-' + safeHost + '-' + Date.now() + '.csv';
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }, 1500);
+    setStatus('Exported CSV (' + fname + ') -- formula-safe, 0 raw secrets');
+  });
+
   // Inspect sub-tabs
   for (const s of document.querySelectorAll('#inspSegs .seg')) {
     s.addEventListener('click', () => {
@@ -758,7 +1095,7 @@
   });
   $('btn-wipe').addEventListener('click', async () => {
     const r = await send({ type: 'oub-wipe-all' });
-    if (r && r.ok) { setStatus('Wiped all local vault data & findings'); refreshStatus(); refreshAudit(); }
+    if (r && r.ok) { lastReconReport = null; lastReconTabId = 0; lastReconHost = ''; renderRecon(); setStatus('Wiped all local vault data & findings'); refreshStatus(); refreshAudit(); }
   });
   $('btn-refresh-audit').addEventListener('click', refreshAudit);
 

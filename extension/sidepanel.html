@@ -46,6 +46,7 @@
 
   <div class="tabs">
     <button class="tab active" data-tab="hunt" type="button">Hunt</button>
+    <button class="tab" data-tab="recon" type="button">Recon</button>
     <button class="tab" data-tab="inspect" type="button">Inspect</button>
     <button class="tab" data-tab="vault" type="button">Vault</button>
     <button class="tab" data-tab="audit" type="button">Audit</button>
@@ -71,6 +72,78 @@
       <div class="composer">
         <input id="prompt" placeholder="Ask AI, or run /observe, /som, /click o1, /fill o1 text, /lineage, /sources" autocomplete="off" />
         <button class="btn primary" id="btn-send" type="button">Run</button>
+      </div>
+    </section>
+
+    <!-- RECON TAB (STRICTLY PASSIVE CLIENT RECON) -->
+    <section class="panel" id="tab-recon">
+      <div class="scroll">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Passive Client Recon</span>
+            <span class="tag ok">PASSIVE / 0 NET</span>
+          </div>
+          <div class="ctrls">
+            <button class="btn primary" id="btn-recon-scan" type="button">Scan Tab (Passive)</button>
+            <button class="btn warn" id="btn-recon-csv" type="button" disabled>Export CSV</button>
+          </div>
+          <div id="reconSummary" class="tags">
+            <span class="muted">Click Scan Tab (Passive) on an explicitly in-scope tab. Zero network requests are sent.</span>
+          </div>
+          <div id="reconTruncBanner" class="recon-trunc-banner"></div>
+          <input id="reconFilter" placeholder="filter endpoints, secrets, buckets, tech..." autocomplete="off" />
+        </div>
+
+        <div class="card" id="reconSecretsCard">
+          <div class="card-hdr">
+            <span class="card-title">Secrets (Masked)</span>
+            <span id="reconSecretsCount" class="tag bad">0</span>
+          </div>
+          <div id="reconSecretsList" class="recon-list">
+            <div class="muted">No secrets scanned yet. Raw values stay in RAM only until human clicks Reveal.</div>
+          </div>
+        </div>
+
+        <div class="card" id="reconPublicCard">
+          <div class="card-hdr">
+            <span class="card-title">Public-by-Design Keys</span>
+            <span id="reconPublicCount" class="tag ok">0</span>
+          </div>
+          <div id="reconPublicList" class="recon-list">
+            <div class="muted">Publishable client keys and site keys appear here, separated from Secrets.</div>
+          </div>
+        </div>
+
+        <div class="card" id="reconEndpointsCard">
+          <div class="card-hdr">
+            <span class="card-title">Endpoints</span>
+            <span id="reconEndpointsCount" class="tag acc">0</span>
+          </div>
+          <div id="reconSourceMapsList" class="recon-list"></div>
+          <div id="reconEndpointsList" class="recon-list">
+            <div class="muted">Discovered routes, API paths, forms, and sourceMappingURL notices (never downloaded).</div>
+          </div>
+        </div>
+
+        <div class="card" id="reconBucketsCard">
+          <div class="card-hdr">
+            <span class="card-title">Buckets (Report-Only)</span>
+            <span id="reconBucketsCount" class="tag warn">0</span>
+          </div>
+          <div id="reconBucketsList" class="recon-list">
+            <div class="muted">Cloud storage references (AWS S3, GCS, Azure Blob) reported passively without probing.</div>
+          </div>
+        </div>
+
+        <div class="card" id="reconTechCard">
+          <div class="card-hdr">
+            <span class="card-title">Tech (Evidence-Backed)</span>
+            <span id="reconTechCount" class="tag acc">0</span>
+          </div>
+          <div id="reconTechList" class="recon-list">
+            <div class="muted">Observed technologies with concrete evidence and zero guessed versions.</div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -221,6 +294,7 @@
   </main>
 
   <div class="status-bar" id="statusBar">Ready -- 100% local, zero telemetry, zero gradients.</div>
+  <script src="recon.js"></script>
   <script src="sidepanel.js"></script>
 </body>
 </html>

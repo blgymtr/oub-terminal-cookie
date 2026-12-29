@@ -57,8 +57,10 @@
 
   const DRIVE_READ_OPS = new Set([
     'observe', 'snapshot', 'read', 'text', 'screenshot', 'wait',
-    'network', 'network-get', 'confirm-request', 'lineage', 'console', 'sources', 'jwt', 'tabs-list', 'tab-select',
+    'network', 'network-get', 'confirm-request', 'lineage', 'console', 'sources', 'jwt', 'tabs-list', 'tab-select', 'recon',
   ]);
+
+  const EXPLICIT_SCOPE_ONLY_OPS = new Set(['recon']);
 
   const DRIVE_WRITE_OPS = new Set([
     'click', 'type', 'fill', 'select', 'press', 'drag', 'rightclick', 'navigate',
@@ -438,17 +440,18 @@
     };
 
     const needsUrlCheck = op !== 'tabs-list' && op !== 'set-account';
+    const requireExplicitScope = isSessionOp || EXPLICIT_SCOPE_ONLY_OPS.has(op);
     let hostForConfirm = '';
     if (needsUrlCheck) {
       const rawUrl = req.url || '';
       if (rawUrl) {
         const nav = validateNavUrl(rawUrl);
         if (!nav.ok) return deny('INVALID_URL', nav.error);
-        const chk = checkHostAllowed(nav.host, isSessionOp);
+        const chk = checkHostAllowed(nav.host, requireExplicitScope);
         if (!chk.ok) return deny(chk.code, chk.reason);
         hostForConfirm = chk.host;
       } else if (req.host) {
-        const chk = checkHostAllowed(req.host, isSessionOp);
+        const chk = checkHostAllowed(req.host, requireExplicitScope);
         if (!chk.ok) return deny(chk.code, chk.reason);
         hostForConfirm = chk.host;
       } else {
@@ -458,7 +461,7 @@
       if (req.frameUrl) {
         const fn = validateNavUrl(req.frameUrl);
         if (!fn.ok) return deny('INVALID_FRAME_URL', 'Invalid frameUrl: ' + fn.error);
-        const fchk = checkHostAllowed(fn.host, isSessionOp);
+        const fchk = checkHostAllowed(fn.host, requireExplicitScope);
         if (!fchk.ok) return deny(fchk.code, 'Frame blocked: ' + fchk.reason);
       }
 

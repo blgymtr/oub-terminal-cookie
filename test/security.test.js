@@ -150,6 +150,7 @@ test('Standalone MCP server enforces read-only ceiling, 128 KiB cap, and starts 
     'browser_lineage',
     'browser_console',
     'browser_sources',
+    'browser_recon',
     'session_vault',
     'security_intel',
     'browser_mail_otp',

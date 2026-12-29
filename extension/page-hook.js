@@ -427,8 +427,32 @@
     }
     return '';
   }
+  const TECH_GLOBAL_NAMES = [
+    '__NEXT_DATA__', '__NUXT__', '$nuxt', 'React', 'Vue', '__VUE__',
+    'angular', 'getAllAngularRootElements', 'ng', 'jQuery', 'Shopify', '__sveltekit',
+  ];
   window.addEventListener('message', (ev) => {
-    if (ev.source !== window || !ev.data || ev.data.__OUB_GET_AUTH__ !== true) return;
+    if (ev.source !== window || !ev.data) return;
+    if (ev.data.__OUB_GET_TECH_GLOBALS__ === true) {
+      try {
+        const present = [];
+        for (let i = 0; i < TECH_GLOBAL_NAMES.length; i++) {
+          const name = TECH_GLOBAL_NAMES[i];
+          const desc = Object.getOwnPropertyDescriptor(window, name);
+          if (desc) {
+            // Never invoke getters; only check non-undefined data properties or presence of accessor.
+            if ('value' in desc) {
+              if (desc.value !== undefined && desc.value !== null) present.push(name);
+            } else {
+              present.push(name);
+            }
+          }
+        }
+        window.postMessage({ __OUB_TECH_GLOBALS_REPLY__: true, reqId: ev.data.reqId, globals: present }, '*');
+      } catch { /* ignore */ }
+      return;
+    }
+    if (ev.data.__OUB_GET_AUTH__ !== true) return;
     try {
       const auth = lastAuth.authorization || findStorageJwt();
       window.postMessage({

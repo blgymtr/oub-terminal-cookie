@@ -9,7 +9,7 @@
 // 7. Secret & PII redaction (headers, URL query, JSON/form body, JWT, email, phone, card)
 // 8. A/B/Anon authz diff engine (idor-candidate, protected, public-content ignoring dynamic fields)
 // 9. Evidence pack writer (manifest SHA-256, redacted secrets/PII, screenshotRedactionWarning, PATH_DENIED, no-overwrite)
-// 10. TOOL_DEFS (24 tools), browser_network upgrade, .gitignore oob-files/, package.json test:e2e:faz4
+// 10. TOOL_DEFS (25 tools incl. browser_recon), browser_network upgrade, .gitignore oob-files/, package.json test:e2e:faz4
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -295,10 +295,10 @@ test('FAZ4-6: writeEvidencePack writes SHA-256 manifest, redacts secrets/PII, bl
   }
 });
 
-test('FAZ4-7: TOOL_DEFS has 24 tools, browser_network upgraded, .gitignore has oob-files/, package.json has test:e2e:faz4', async () => {
+test('FAZ4-7: TOOL_DEFS has 25 tools incl. browser_recon, browser_network upgraded, .gitignore has oob-files/, package.json has test:e2e:faz4', async () => {
   const names = TOOL_DEFS.map((t) => t.name);
-  assert.equal(names.length, 24);
-  for (const t of ['browser_replay', 'browser_authz_diff', 'browser_evidence_pack']) {
+  assert.equal(names.length, 25);
+  for (const t of ['browser_replay', 'browser_authz_diff', 'browser_evidence_pack', 'browser_recon']) {
     assert.equal(names.includes(t), true, `missing ${t}`);
   }
   const net = TOOL_DEFS.find((t) => t.name === 'browser_network');
