@@ -24,7 +24,7 @@ Reading a page is one call: `browser_read` opens the URL, waits until it has ren
 
 | Capability | OUB Cookie MCP v2.1 |
 | :--- | :--- |
-| **Cheap page reading** | `browser_read`: open + wait + text in one call, `find` returns only matching sections, `offset` pages through long documents. Navigation is left out; so is text hidden with common CSS tricks (its size is reported) and anything typed into form fields. |
+| **Cheap page reading** | `browser_read`: open + wait + text in one call, `find` returns only matching sections, `offset` pages through long documents. Navigation and footer are left out (`find` still searches them); so is text hidden with common CSS tricks (its size is reported) and anything typed into form fields. |
 | **No setup** | `--launch-browser` opens a dedicated Chromium with the extension already installed and paired, in its own profile. It starts on the first call that needs it. |
 | **Element Grounding** | `browser_observe` returns stable element IDs (`o1..oN`) with `[x,y,w,h]` bounding boxes, pagination (`limit`/`cursor`), and optional **Set-of-Marks (`annotate: true`)** JPEG screenshots. |
 | **Bug Bounty Tools (26 MCP Tools Total)** | Upgraded CDP **`browser_network`** capture (explicit scope only, default-redacted), **`browser_replay`** (monotonic method-override guard, manual redirects, cross-origin credential stripping, per-host rate limit), **`browser_authz_diff`** (A/A_control/B/Anon diff, `privateMatchedFields` vs `publicMatchedFields`, optional `csrfSource` and same-origin `identityUrl`), and **`browser_evidence_pack`** (SHA-256 manifest, redacted text + `screenshot.png`). |

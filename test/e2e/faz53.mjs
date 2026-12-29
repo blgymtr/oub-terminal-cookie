@@ -191,6 +191,10 @@ async function main() {
       '/articles': `<title>A</title>${['one', 'two', 'three'].map((n) => `<article><h2>Article ${n}</h2><p>${(n + ' words ').repeat(80)}</p></article>`).join('')}`,
       '/footer-only': '<title>F</title><main><p>' + 'body text '.repeat(60) + '</p></main><footer><p>FOOTER_RULE applies</p></footer>',
       '/row': '<title>R</title><div role="row">ROWTEXT <span>a</span><span>b</span></div>',
+      '/inner-scroll': `<title>S</title><div id="box" style="height:300px;overflow:auto">${Array.from({ length: 60 }, (_, i) => `<p>Rule ${i + 1}.</p>`).join('')}</div><div id="wide" style="width:200px;overflow:auto;white-space:nowrap"><span style="display:inline-block;width:900px">WIDE_FIRST</span><span style="display:inline-block;width:900px">WIDE_LAST</span></div><div dir="rtl" style="width:200px;overflow:auto;white-space:nowrap"><span style="display:inline-block;width:900px">RTL_FIRST</span><span style="display:inline-block;width:900px">RTL_LAST</span></div><p style="position:absolute;top:-9999px">HID1</p>`,
+      '/app-shell': '<title>App</title><style>body{margin:0;overflow:hidden}</style><div style="position:fixed;inset:0;overflow:auto"><h1>Shell</h1><p>FIXED_TEXT</p></div>',
+      '/zero-box': '<title>Z</title><div style="height:0;overflow:hidden">HID1<div style="position:absolute;top:20px">ESCAPES_ABS</div><div style="position:relative">HID2<div style="position:absolute;top:5px">HID3</div><div style="position:fixed;top:60px">ESCAPES_FIXED</div></div></div><div style="position:relative;height:0;overflow:hidden"><div style="position:absolute;top:5px">HID4</div></div>',
+      '/terms': '<title>T</title><main><h2>Rate limit</h2><p>' + 'slow down please '.repeat(40) + '</p></main><footer><h2>Out of scope</h2><p>FOOT_OOS</p></footer>',
       '/short': '<title>Short</title><p id="a">Short page</p>',
     };
     const server = http.createServer((req, res) => {
@@ -274,6 +278,23 @@ async function main() {
       const all = r.text + JSON.stringify(r.meta) + s.text;
       return { ok: r.text === 'SEEN' && s.meta.matches === 0 && s.meta.hiddenChars > 30 && r.meta.hiddenChars > 30 && !/HID\d|FORM\d/.test(all) && f.text.includes('HID6') && !/FORM\d/.test(f.text), detail: `${JSON.stringify(r.text)} hiddenChars=${r.meta.hiddenChars}` };
     });
+    await runCase('visible text stays: scrolled inner boxes, right-to-left scrollers, full-screen app shells, boxes escaping a zero-size parent', async () => {
+      const a = await read({ url: at('/inner-scroll') });
+      const pg = context.pages().find((p) => p.url().endsWith('/inner-scroll'));
+      await pg.evaluate(() => { document.getElementById('box').scrollTop = 99999; document.getElementById('wide').scrollLeft = 99999; });
+      const b = await read({ tabId: a.meta.tabId });
+      const f = await read({ tabId: a.meta.tabId, find: 'rule 3.' });
+      const shell = await read({ url: at('/app-shell') });
+      const z = await read({ url: at('/zero-box') });
+      const ok = b.text === a.text && ['Rule 1.', 'Rule 60.', 'WIDE_FIRST', 'WIDE_LAST', 'RTL_FIRST', 'RTL_LAST'].every((t) => b.text.includes(t)) && !b.text.includes('HID') && f.meta.matches === 1
+        && shell.text.includes('FIXED_TEXT') && !shell.meta.hiddenChars && z.text === 'ESCAPES_ABS\nESCAPES_FIXED' && z.meta.hiddenChars === 16;
+      return { ok, detail: `same=${b.text === a.text} find=${f.meta.matches} hidden=${b.meta.hiddenChars} shell=${JSON.stringify(shell.text)} zero=${JSON.stringify(z.text)}/${z.meta.hiddenChars}` };
+    });
+    await runCase('find looks for every alternative, not just the first one that matches', async () => {
+      const r = await read({ url: at('/terms'), find: 'out of scope|rate limit' });
+      return { ok: r.text.includes('FOOT_OOS') && r.text.includes('Rate limit'), detail: `matches=${r.meta.matches}` };
+    });
+    await sleep(10_500);
     await runCase('find also searches outside <main>; a plain read says that text was omitted', async () => {
       const f = await read({ url: at('/outside'), find: 'out of scope' });
       const r = await read({ tabId: f.meta.tabId });
