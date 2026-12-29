@@ -1,60 +1,50 @@
-# Benchmark: OUB Cookie MCP v2.1 vs `@playwright/mcp` 0.0.88
+# Fair Benchmark: OUB Cookie MCP v2.1 vs `@playwright/mcp` 0.0.88
 
-Measured on commit `8ffccaf` (base before docs/bench) with zero tool-code modifications (`mcp/*` and `extension/*` untouched during benchmarking).
-Raw JSON data: [`bench/results/benchmark-2026-12-27.json`](../bench/results/benchmark-2026-12-27.json).
-
----
-
-## Losses and Ties First (Honest Summary)
-
-### 1. Success-Rate Losses (OUB `0/10` vs `@playwright/mcp` `10/10`)
-- **`js-dialog` (`0/10` vs `10/10`):** OUB returned `NO_DIALOG` on all 10 reps. The benchmark fired `browser_handle_dialog` 250ms after `browser_act(click)` without waiting for CDP `Page.javascriptDialogOpening`, whereas `@playwright/mcp` tracks dialogs directly inside `browser_click`.
-- **`same-origin-iframe` (`0/10` vs `10/10`):** OUB returned `FOCUS_MOVED (actualFrameId: 0)` on all 10 reps when filling `SO Input` by observed `id` inside a same-origin iframe (strict focus-verification guard tripped inside the harness flow), whereas `@playwright/mcp` typed and clicked cleanly (`10/10`, p50 `1148 ms`).
-
-### 2. Output-Size / Approx-Token Losses (OUB emitted MORE bytes than `@playwright/mcp`)
-OUB's structured JSON envelopes (plus untrusted-content security notices and per-entry headers) cost more LLM tokens on **10 of 21** jointly supported tasks:
-
-| Task | OUB Avg Bytes (~Tokens) | `@playwright/mcp` Avg Bytes (~Tokens) | Ratio (OUB / PW) | Root Cause |
-| :--- | ---: | ---: | ---: | :--- |
-| `network-read` | 20,408 B (~5,102) | 793 B (~199) | **25.7x** | Full structured CDP JSON entries vs compact 1-line summaries |
-| `console-read` | 2,196 B (~549) | 247 B (~62) | **8.9x** | JSON envelope + security notice vs plain text lines |
-| `stale-ref-recovery` | 3,078 B (~770) | 1,266 B (~317) | **2.4x** | Two full `browser_observe` JSON payloads + error envelope |
-| `open-shadow-dom` | 1,584 B (~396) | 715 B (~179) | **2.2x** | JSON element objects with `[x,y,w,h]` rects vs YAML refs |
-| `same-origin-iframe` | 2,114 B (~529) | 980 B (~245) | **2.2x** | JSON element objects + `FOCUS_MOVED` error payload |
-| `oopif-cross-origin` | 1,857 B (~465) | 982 B (~246) | **1.9x** | JSON element objects with frame metadata |
-| `nested-iframe` | 2,174 B (~544) | 1,262 B (~316) | **1.7x** | JSON element objects with frame metadata |
-| `js-dialog` | 965 B (~242) | 690 B (~173) | **1.4x** | Error envelope + policy metadata |
-| `select-option` | 810 B (~203) | 610 B (~153) | **1.3x** | Structured response metadata |
-
-### 3. MCP Call-Count Losses
-- **`long-page-snapshot` (`3` calls vs `1` call):** OUB paginates `browser_observe` at `limit: 80` to cap single-call context size, requiring 3 calls (30,323 B total) to reach row 200. `@playwright/mcp` returns the entire 200-row table in 1 call (47,279 B total -- larger bytes, fewer calls).
-
-### 4. Ties
-- **Success rate:** Both tools scored `10/10` on **19 of 21** jointly supported tasks.
-- **MCP call count:** Tied on `same-origin-iframe` (3c), `oopif-cross-origin` (3c), `nested-iframe` (3c), `open-shadow-dom` (3c), `console-read` (1c), `screenshot` (1c), and `stale-ref-recovery` (5c).
-
-### 5. Important Measurement Caveats
-- **Playwright settle wait:** On actions that emit a `navigator.sendBeacon` ground-truth event, `@playwright/mcp@0.0.88`'s default `browser_click` completion/settle loop waits ~`500 ms` to `1.1 s` per click (`586 ms` measured on a plain button without any beacon). On non-beacon tasks (`react-controlled` 38 vs 63 ms, `contenteditable` 35 vs 61 ms, `select-option` 27 vs 66 ms, `long-page-snapshot` 62 vs 105 ms, `console-read` 127 vs 147 ms, `screenshot` 43 vs 58 ms), OUB's latency lead is **1.2x-2.4x**, not 10x-20x.
-- **Earlier beacon distortion avoided:** An initial smoke check using `fetch(..., { keepalive: true })` caused `@playwright/mcp` `browser_click` to wait `~6,109 ms` per click; it was replaced with `navigator.sendBeacon` (`text/plain`, `Connection: close`) before collecting the official 10-rep run.
-- **Real Chrome support:** `@playwright/mcp` supports `--extension` mode to attach to a real Chrome profile; this benchmark tests both tools in `--headless=new` for a controlled same-binary comparison.
-- **Human confirmation latency:** On `file-upload`, OUB's `76 ms` p50 reflects an automated Playwright click on `#confirmYes` in the Side Panel. Real human review time is excluded from the `76 ms` figure.
-- **No `<15 ms` interactive browser claim:** No interactive browser task completed under `15 ms` p50 (fastest was `select-option` at `27 ms` p50). Only local loopback HTTP tools (`browser_replay` at `8 ms` p50 and `browser_authz_diff` at `13 ms`) ran under `15 ms`.
-- **`allowContent` sync note:** In the raw JSON error metadata, `mcpPolicy.allowContent` appeared `false` during the run (`panel.check('#mcpAllowContent')` ran before `#btn-save-mcp` finished syncing); `network-read` and `console-read` still passed `10/10` with redacted/non-body metadata.
+Measured on commit `64ea65d` (after FAZ 5.1 same-origin/nested/srcdoc iframe focus fix and default compact `browser_network` / `browser_console` mode).
+Raw JSON data: [`bench/results/benchmark-2026-12-29.json`](../bench/results/benchmark-2026-12-29.json).
 
 ---
 
-## Environment & Reproduction
+## Losses, Ties, and Caveats First (Honest Summary)
 
-- **Commit:** `8ffccaf` (branch `feat/mcp-v21-hardening`)
-- **Platform:** `win32-x64`
-- **Node.js:** `v24.22.3`
+### 1. Output-Size / Approx-Token Losses (OUB emits MORE bytes than `@playwright/mcp`)
+Even with default compact `browser_network` and `browser_console` (which cut `network-read` from `20,408 B` down to `2,310 B` in selector mode / `3,440 B` in ref mode, and `console-read` from `2,196 B` down to `781 B` / `1,325 B`), OUB still emits larger JSON payloads than `@playwright/mcp`'s compact text/YAML snapshots on most tasks:
+- **Ref suite (23 tasks):** OUB emitted more bytes on **21 of 23** tasks (only `long-page-snapshot` `30,323 B` vs `47,763 B` and `screenshot` `13,633 B` vs `13,884 B` were smaller on OUB).
+- **Selector suite (17 tasks):** OUB emitted more bytes on **10 of 17** tasks (largest ratio: `network-read` `2,310 B` vs `483 B` = **4.8x**, `console-read` `781 B` vs `247 B` = **3.2x**, `select-option` `810 B` vs `286 B` = **2.8x**).
+- **`network-read` vs 2 KB target:** On a clean tab (`faz51.mjs`), compact `browser_network` is `625 B` (well under 2 KB). Inside the multi-task benchmark tab, `limit: 20` returns up to 20 accumulated requests from prior fixture pages, totaling `2,310 B` across 2 calls (`click` + `browser_network`) in selector mode (`3,440 B` across 3 calls including `browser_observe` in ref mode).
+
+### 2. MCP Call-Count Losses
+- **`long-page-snapshot` (`3` calls vs `1` call):** OUB paginates `browser_observe` at `limit: 80` (`30,323 B` total across 3 calls), whereas `@playwright/mcp` returns all 200 rows in 1 call (`47,763 B`).
+
+### 3. Ties (100% Success Rate on Both Tools)
+- **Selector suite (17 tasks x 10 reps):** OUB `170/170` (**100%**) vs `@playwright/mcp` `170/170` (**100%**).
+- **Ref suite (23 tasks x 10 reps):** OUB `230/230` (**100%**) vs `@playwright/mcp` `230/230` (**100%**).
+- **Zero unsupported tasks:** `@playwright/mcp` completed `history-back-forward` (`10/10`) using `browser_navigate_back` + `browser_evaluate(() => history.forward())`, and `infinite-scroll` (`10/10`) using `browser_press_key("End")`.
+- **Previous `js-dialog` and `same-origin-iframe` losses resolved:**
+  - `js-dialog` was a harness bug: the attached Playwright page (`oubPage`) auto-dismissed JS dialogs because no `page.on('dialog', () => {})` listener was registered. Adding the listener restored `10/10`.
+  - `same-origin-iframe` was a real OUB bug (`getFocusedState()` and `cdpDescribeFocusedIframe()` descended into `contentDocument` instead of stopping at the `IFRAME` node, causing `FOCUS_MOVED actualFrameId=0`). Fixed in `64ea65d` -> `10/10`.
+
+### 4. Critical Latency Disclosure (Playwright Built-In 500 ms Post-Action Wait)
+**Any "faster" latency figure for OUB on click/dialog/drag/press tasks MUST be read with this caveat:**
+- `@playwright/mcp` `0.0.88` executes a built-in **`500 ms` post-action settle wait** (`timeouts.settle ?? 500` in `playwright-core/lib/coreBundle.js:waitForCompletion`) after every `browser_click`, `browser_handle_dialog`, `browser_drag`, and navigation-capable action.
+- Consequently, the 500-2,000 ms latency gap on click-heavy tasks (`checkbox-toggle`, `hover-menu`, `drag-and-drop`, `js-dialog`, `same-origin-iframe`, etc.) is dominated by Playwright's intentional `500 ms` settle wait, NOT raw CDP speed.
+- On actions without the 500 ms settle wait (`react-controlled` 27 vs 42 ms, `contenteditable` 26 vs 42 ms, `select-option` 20 vs 44 ms, `console-read` 120 vs 133 ms, `screenshot` 33 vs 51 ms, `long-page-snapshot` 44 vs 80 ms), OUB's raw lead is **1.1x-2.2x**.
+- No interactive browser task ran under `15 ms` p50 (fastest: `select-option` at `20 ms`). Only local loopback HTTP tools (`browser_replay` `6 ms` p50, `browser_authz_diff` `10 ms`) ran under `15 ms`.
+- On `file-upload`, OUB's `64 ms` / `71 ms` p50 excludes real human review time (an automated Playwright click confirmed `#confirmYes`).
+
+---
+
+## Environment, TCP Canary & Reproduction
+
+- **Commit:** `64ea65d` (branch `feat/mcp-v21-hardening`)
+- **Platform:** `win32-x64`, **Node.js:** `v24.22.3`
 - **Chromium:** `<LOCALAPPDATA>\ms-playwright\chromium-1260\chrome-win64\chrome.exe` (shared by both tools)
-- **`@playwright/mcp`:** `0.0.88` (isolated in `bench/package.json`)
-- **Viewport / Mode:** `1280x800`, `--headless=new`, local fixture server (`bench/server.mjs`), zero external network
-- **Protocol:** Both driven strictly over stdio JSON-RPC MCP
-- **Design:** 23 shared tasks x 10 repetitions = 460 task executions; alternating order every round (even: `oub -> playwright`, odd: `playwright -> oub`); 0 task retries; ground truth from server state / `sendBeacon` events / artifact checks.
-- **Reproduce in one command:**
-
+- **`@playwright/mcp`:** `0.0.88` (isolated in `bench/package.json`; root `dependencies: {}`)
+- **Viewport / Mode:** `1280x800`, `--headless=new`, local fixture server (`bench/server.mjs`), zero external network, alternating order every round, 0 task retries.
+- **Local TCP Health Canary (every 100 ms during every round):**
+  - Selector suite: `1,650` probes, `0` TCP errors, `0` invalid rounds (`10/10` valid).
+  - Ref suite: `2,387` probes, `0` TCP errors, `0` invalid rounds (`10/10` valid).
+- **Reproduce:**
 ```bash
 cd bench && npm ci && cd ..
 node bench/run.mjs --reps 10
@@ -62,55 +52,68 @@ node bench/run.mjs --reps 10
 
 ---
 
-## Full 23-Task Comparison Table
+## Table A: Direct CSS Selector Comparison (17 Tasks x 10 Reps)
 
-`approxTokens = Math.ceil(avgBytes / 4)`. Unsupported tasks are excluded from latency averages.
+Both OUB (`selector`) and `@playwright/mcp 0.0.88` (`target: "#..."`) act directly using ready CSS selectors without a preceding observe/snapshot call. Remember Playwright's built-in `500 ms` post-action settle wait on click/drag/dialog actions.
 
 | # | Task | OUB ok | OUB p50/p95 (ms) | OUB Calls | OUB Bytes (~tok) | PW ok | PW p50/p95 (ms) | PW Calls | PW Bytes (~tok) |
 | ---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1 | `form-fill-submit` | 10/10 | 106 / 134 | 3 | 620 (~155) | 10/10 | 625 / 1112 | 4 | 860 (~215) |
-| 2 | `react-controlled` | 10/10 | 38 / 41 | 1 | 222 (~56) | 10/10 | 63 / 69 | 2 | 385 (~97) |
-| 3 | `contenteditable` | 10/10 | 35 / 341 | 1 | 222 (~56) | 10/10 | 61 / 3567 | 2 | 332 (~83) |
-| 4 | `select-option` | 10/10 | 27 / 1296 | 1 | 810 (~203) | 10/10 | 66 / 2487 | 2 | 610 (~153) |
-| 5 | `checkbox-toggle` | 10/10 | 57 / 654 | 2 | 457 (~115) | 10/10 | 2124 / 2432 | 3 | 866 (~217) |
-| 6 | `file-upload` | 10/10 | 76 / 936 | 1 | 196 (~49) | 10/10 | 1098 / 1381 | 3 | 965 (~242) |
-| 7 | `drag-and-drop` | 10/10 | 64 / 974 | 1 | 195 (~49) | 10/10 | 1120 / 2006 | 2 | 593 (~149) |
-| 8 | `keyboard-combos` | 10/10 | 60 / 68 | 4 | 704 (~176) | 10/10 | 586 / 1183 | 5 | 940 (~235) |
-| 9 | `hover-menu` | 10/10 | 49 / 55 | 2 | 369 (~93) | 10/10 | 1117 / 1127 | 4 | 1044 (~261) |
-| 10 | `js-dialog` | **0/10** | - | 2 | 965 (~242) | 10/10 | 1085 / 1096 | 3 | 690 (~173) |
-| 11 | `new-tab-popup` | 10/10 | 271 / 282 | 4 | 1221 (~306) | 10/10 | 1854 / 1877 | 7 | 2048 (~512) |
-| 12 | `history-back-forward` | 10/10 | 218 / 237 | 3 | 1578 (~395) | unsupported | - | - | - |
-| 13 | `delayed-element` | 10/10 | 696 / 704 | 2 | 442 (~111) | 10/10 | 1909 / 1926 | 3 | 837 (~210) |
-| 14 | `infinite-scroll` | 10/10 | 42 / 139 | 3 | 1033 (~259) | unsupported | - | - | - |
-| 15 | `same-origin-iframe` | **0/10** | - | 3 | 2114 (~529) | 10/10 | 1148 / 1177 | 3 | 980 (~245) |
-| 16 | `oopif-cross-origin` | 10/10 | 308 / 339 | 3 | 1857 (~465) | 10/10 | 1379 / 1389 | 3 | 982 (~246) |
-| 17 | `nested-iframe` | 10/10 | 390 / 406 | 3 | 2174 (~544) | 10/10 | 1474 / 1497 | 3 | 1262 (~316) |
-| 18 | `open-shadow-dom` | 10/10 | 56 / 66 | 3 | 1584 (~396) | 10/10 | 1108 / 1122 | 3 | 715 (~179) |
-| 19 | `long-page-snapshot` | 10/10 | 62 / 66 | 3 | 30323 (~7581) | 10/10 | 105 / 123 | 1 | 47279 (~11820) |
-| 20 | `network-read` | 10/10 | 239 / 243 | 2 | 20408 (~5102) | 10/10 | 1283 / 1299 | 3 | 793 (~199) |
-| 21 | `console-read` | 10/10 | 127 / 130 | 1 | 2196 (~549) | 10/10 | 147 / 152 | 1 | 247 (~62) |
-| 22 | `screenshot` | 10/10 | 43 / 50 | 1 | 13633 (~3409) | 10/10 | 58 / 86 | 1 | 13884 (~3471) |
-| 23 | `stale-ref-recovery` | 10/10 | 61 / 74 | 5 | 3078 (~770) | 10/10 | 1616 / 1637 | 5 | 1266 (~317) |
-
-### Unsupported Notes (`@playwright/mcp` 0.0.88)
-- `history-back-forward`: exposes `browser_navigate_back`, no `browser_navigate_forward` tool.
-- `infinite-scroll`: exposes no dedicated scroll tool (requires `browser_evaluate` or `browser_run_code_unsafe`).
+| 1 | `form-fill-submit` | 10/10 | 97 / 107 | 3 | 620 (~155) | 10/10 | 594 / 974 | 3 | 481 (~121) |
+| 2 | `react-controlled` | 10/10 | 27 / 31 | 1 | 222 (~56) | 10/10 | 42 / 49 | 1 | 110 (~28) |
+| 3 | `contenteditable` | 10/10 | 26 / 28 | 1 | 222 (~56) | 10/10 | 42 / 48 | 1 | 110 (~28) |
+| 4 | `select-option` | 10/10 | 20 / 25 | 1 | 810 (~203) | 10/10 | 44 / 55 | 1 | 286 (~72) |
+| 5 | `checkbox-toggle` | 10/10 | 45 / 48 | 2 | 457 (~115) | 10/10 | 2095 / 2113 | 2 | 551 (~138) |
+| 6 | `file-upload` | 10/10 | 64 / 77 | 1 | 196 (~49) | 10/10 | 1070 / 1090 | 2 | 688 (~172) |
+| 7 | `drag-and-drop` | 10/10 | 53 / 56 | 1 | 195 (~49) | 10/10 | 1087 / 1098 | 1 | 329 (~83) |
+| 8 | `keyboard-combos` | 10/10 | 47 / 55 | 4 | 704 (~176) | 10/10 | 564 / 577 | 4 | 626 (~157) |
+| 9 | `hover-menu` | 10/10 | 46 / 47 | 2 | 369 (~93) | 10/10 | 1085 / 1104 | 2 | 541 (~136) |
+| 10 | `js-dialog` | 10/10 | 224 / 274 | 2 | 1138 (~285) | 10/10 | 1062 / 1077 | 2 | 476 (~119) |
+| 11 | `new-tab-popup` | 10/10 | 246 / 249 | 4 | 1221 (~306) | 10/10 | 1803 / 1815 | 5 | 1365 (~342) |
+| 12 | `history-back-forward` | 10/10 | 185 / 202 | 3 | 1578 (~395) | 10/10 | 1121 / 1142 | 3 | 787 (~197) |
+| 13 | `delayed-element` | 10/10 | 681 / 710 | 2 | 442 (~111) | 10/10 | 1869 / 1907 | 2 | 625 (~157) |
+| 14 | `infinite-scroll` | 10/10 | 122 / 130 | 3 | 1034 (~259) | 10/10 | 1259 / 1281 | 3 | 744 (~186) |
+| 15 | `network-read` | 10/10 | 220 / 232 | 2 | 2310 (~578) | 10/10 | 1251 / 1258 | 2 | 483 (~121) |
+| 16 | `console-read` | 10/10 | 120 / 132 | 1 | 781 (~196) | 10/10 | 133 / 142 | 1 | 247 (~62) |
+| 17 | `screenshot` | 10/10 | 33 / 42 | 1 | 13633 (~3409) | 10/10 | 51 / 57 | 1 | 13884 (~3471) |
 
 ---
 
-## Separate OUB-Only Tools (Not in Shared Score)
+## Table B: Observe/Snapshot-Then-Ref Comparison (23 Tasks x 10 Reps)
 
-Measured against local loopback `bench/server.mjs` with `allowedLocalHosts` test mapping:
+Both OUB (`browser_observe` -> `id`) and `@playwright/mcp 0.0.88` (`browser_snapshot` -> `ref`) read the page first and act using the returned element ref/id. Remember Playwright's built-in `500 ms` post-action settle wait on click/drag/dialog actions.
 
-| Tool | Result | Samples (ms) | Notes |
-| :--- | :--- | :--- | :--- |
-| `browser_replay` | `ok: true` | `[22, 8, 7]` (p50 `8 ms`) | Scoped loopback GET replay with A session cookies |
-| `browser_authz_diff` | `ok: true` (`idor-candidate`) | `[13]` | A / A_control / B / Anon diff (4 loopback requests) |
-| `browser_evidence_pack` | `ok: true` (`files: 3`) | `[32]` | Redacted `requests.json`, `steps.md`, `screenshot.png`, SHA-256 `manifest.json` |
+| # | Task | OUB ok | OUB p50/p95 (ms) | OUB Calls | OUB Bytes (~tok) | PW ok | PW p50/p95 (ms) | PW Calls | PW Bytes (~tok) |
+| ---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | `form-fill-submit` | 10/10 | 97 / 100 | 4 | 1946 (~487) | 10/10 | 614 / 630 | 4 | 860 (~215) |
+| 2 | `react-controlled` | 10/10 | 30 / 36 | 2 | 1289 (~323) | 10/10 | 56 / 61 | 2 | 386 (~97) |
+| 3 | `contenteditable` | 10/10 | 28 / 33 | 2 | 1281 (~321) | 10/10 | 54 / 71 | 2 | 333 (~84) |
+| 4 | `select-option` | 10/10 | 24 / 28 | 2 | 1913 (~479) | 10/10 | 56 / 62 | 2 | 612 (~153) |
+| 5 | `checkbox-toggle` | 10/10 | 47 / 49 | 3 | 1539 (~385) | 10/10 | 2103 / 2121 | 3 | 868 (~217) |
+| 6 | `file-upload` | 10/10 | 71 / 77 | 2 | 1284 (~321) | 10/10 | 1076 / 1094 | 3 | 967 (~242) |
+| 7 | `drag-and-drop` | 10/10 | 55 / 63 | 2 | 1253 (~314) | 10/10 | 1098 / 1120 | 2 | 595 (~149) |
+| 8 | `keyboard-combos` | 10/10 | 48 / 94 | 5 | 1899 (~475) | 10/10 | 577 / 585 | 5 | 942 (~236) |
+| 9 | `hover-menu` | 10/10 | 47 / 53 | 4 | 2644 (~661) | 10/10 | 1093 / 1107 | 4 | 1047 (~262) |
+| 10 | `js-dialog` | 10/10 | 271 / 280 | 3 | 2210 (~553) | 10/10 | 1071 / 1085 | 3 | 691 (~173) |
+| 11 | `new-tab-popup` | 10/10 | 253 / 256 | 6 | 3394 (~849) | 10/10 | 1816 / 1837 | 7 | 2049 (~513) |
+| 12 | `history-back-forward` | 10/10 | 192 / 206 | 4 | 2648 (~662) | 10/10 | 1138 / 1150 | 4 | 1136 (~284) |
+| 13 | `delayed-element` | 10/10 | 688 / 723 | 3 | 1514 (~379) | 10/10 | 1886 / 1907 | 3 | 838 (~210) |
+| 14 | `infinite-scroll` | 10/10 | 126 / 138 | 4 | 2132 (~533) | 10/10 | 1267 / 1292 | 4 | 1038 (~260) |
+| 15 | `same-origin-iframe` | 10/10 | 55 / 70 | 3 | 2100 (~525) | 10/10 | 1130 / 1143 | 3 | 983 (~246) |
+| 16 | `oopif-cross-origin` | 10/10 | 275 / 282 | 3 | 1858 (~465) | 10/10 | 1348 / 1362 | 3 | 985 (~247) |
+| 17 | `nested-iframe` | 10/10 | 350 / 371 | 3 | 2175 (~544) | 10/10 | 1425 / 1437 | 3 | 1266 (~317) |
+| 18 | `open-shadow-dom` | 10/10 | 41 / 44 | 3 | 1584 (~396) | 10/10 | 1084 / 1106 | 3 | 717 (~180) |
+| 19 | `long-page-snapshot` | 10/10 | 44 / 53 | 3 | 30323 (~7581) | 10/10 | 80 / 99 | 1 | 47763 (~11941) |
+| 20 | `network-read` | 10/10 | 231 / 240 | 3 | 3440 (~860) | 10/10 | 1262 / 1282 | 3 | 795 (~199) |
+| 21 | `console-read` | 10/10 | 120 / 127 | 1 | 1325 (~332) | 10/10 | 135 / 151 | 1 | 247 (~62) |
+| 22 | `screenshot` | 10/10 | 34 / 42 | 1 | 13633 (~3409) | 10/10 | 55 / 57 | 1 | 13884 (~3471) |
+| 23 | `stale-ref-recovery` | 10/10 | 55 / 56 | 5 | 3078 (~770) | 10/10 | 1594 / 1622 | 5 | 1269 (~318) |
 
 ---
 
-## Security Overhead Observations
+## OUB-Only Bug Bounty Tools (Excluded from Shared Score)
 
-- Automated confirm-card round-trip (`file-upload` with `#confirmYes` clicked immediately by Playwright) completed in `76 ms` p50 (p95 `936 ms`), compared to `27-64 ms` p50 for unconfirmed `browser_act` calls (`select-option`, `contenteditable`, `react-controlled`, `checkbox-toggle`, `drag-and-drop`). Real human review adds human think time on top of that machine round-trip.
-- Focus verification and point-check guards protect against cross-origin/cross-frame spoofing, at the cost of the `FOCUS_MOVED` failure observed on `same-origin-iframe` above.
+| Tool | Result | Latency | Notes |
+| :--- | :---: | :---: | :--- |
+| `browser_replay` | `3/3` ok | `6 ms` p50 (`16, 6, 6 ms`) | Local loopback replay using compact `browser_network` request ID |
+| `browser_authz_diff` | `1/1` ok | `10 ms` | Classified local IDOR fixture as `idor-candidate` |
+| `browser_evidence_pack` | `1/1` ok | `33 ms` | Wrote 3 redacted files + SHA-256 manifest + screenshot |

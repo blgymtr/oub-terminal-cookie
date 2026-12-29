@@ -1,9 +1,16 @@
-// Reproducible headless benchmark: OUB Cookie MCP v2.1 vs @playwright/mcp (stdio JSON-RPC).
-// Fair setup: same machine, same Chromium binary, same 1280x800 viewport, same --headless=new,
-// same local fixture server (zero external network), alternating tool order every round,
-// 0 task retries, strict ground-truth verification from server/artifact state.
+// Reproducible fair headless benchmark: OUB Cookie MCP v2.1 vs @playwright/mcp 0.0.88 (stdio JSON-RPC).
+// Fair setup:
+//   - Same machine, same Chromium binary, same 1280x800 viewport, same --headless=new, same local fixture server.
+//   - Attached Playwright page registers page.on('dialog', () => {}) so Playwright does not auto-dismiss OUB dialogs.
+//   - TWO separate tables (zero mixed comparison):
+//       (a) selector: both OUB and @playwright/mcp use ready CSS selectors directly (17 tasks).
+//       (b) ref:      both OUB (browser_observe -> id) and @playwright/mcp (browser_snapshot -> ref) read first (23 tasks).
+//   - Alternating tool order every round, 0 task retries, strict ground-truth verification.
+//   - Local loopback TCP canary probes every 100 ms during each round; any canary error invalidates and repeats the round.
+//   - Note: @playwright/mcp 0.0.88 has a built-in 500 ms post-action waitForCompletion settle timeout (timeouts.settle ?? 500).
 // Single command: node bench/run.mjs [--reps 10]
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execSync } from 'node:child_process';
@@ -201,14 +208,67 @@ function findOubId(obs, pred) {
 
 async function waitTruth(fn, timeoutMs = 2000) {
   const t0 = Date.now();
-  while (Date.now() - t0 < timeoutMs) {
+  while (Date.now() < t0 + timeoutMs) {
     if (await fn()) return true;
     await sleep(40);
   }
   return Boolean(await fn());
 }
 
-function buildOubTasks(server, uploadPath, panel) {
+function startTcpCanaryServer() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer((sock) => { sock.end(); });
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      resolve({
+        port: addr.port,
+        close: () => new Promise((r) => srv.close(() => r())),
+      });
+    });
+  });
+}
+
+function startRoundCanary(port, intervalMs = 100) {
+  let probes = 0;
+  let errors = 0;
+  const errorCodes = {};
+  const inflight = new Set();
+  const probeOnce = () => {
+    probes += 1;
+    const sock = net.createConnection({ host: '127.0.0.1', port });
+    inflight.add(sock);
+    let done = false;
+    const finish = (errCode) => {
+      if (done) return;
+      done = true;
+      inflight.delete(sock);
+      if (errCode) {
+        errors += 1;
+        errorCodes[errCode] = (errorCodes[errCode] || 0) + 1;
+      }
+      try { sock.destroy(); } catch {}
+    };
+    sock.setTimeout(500);
+    sock.on('connect', () => finish(null));
+    sock.on('timeout', () => finish('TIMEOUT'));
+    sock.on('error', (e) => finish((e && e.code) || 'TCP_ERR'));
+  };
+  const timer = setInterval(probeOnce, intervalMs);
+  return {
+    stop() {
+      clearInterval(timer);
+      for (const s of inflight) { try { s.destroy(); } catch {} }
+      inflight.clear();
+      return { probes, errors, errorCodes };
+    },
+  };
+}
+
+// =====================================================================
+// MODE A: SELECTOR-DIRECT (17 tasks where both use ready CSS selectors)
+// =====================================================================
+function buildOubSelectorTasks(server, uploadPath, panel) {
   const base = server.appBaseUrl;
   const st = () => server.getState().state;
   const act = (m, tabId, args) => m.call('browser_act', { tabId, ...args });
@@ -301,7 +361,7 @@ function buildOubTasks(server, uploadPath, panel) {
       url: `${base}/bench/dialog.html`,
       run: async (m, tabId) => {
         const clickP = act(m, tabId, { op: 'click', selector: '#dlg-btn' });
-        await sleep(250);
+        await sleep(200);
         await m.call('browser_handle_dialog', { tabId, action: 'accept', promptText: 'bench-ok' });
         await clickP;
         return waitTruth(() => st().dialog === 'bench-ok');
@@ -351,6 +411,408 @@ function buildOubTasks(server, uploadPath, panel) {
         await act(m, tabId, { op: 'scroll', deltaY: 900 });
         await m.call('browser_wait', { tabId, selector: '#batch2-btn', timeoutMs: 3000 });
         await act(m, tabId, { op: 'click', selector: '#batch2-btn' });
+        return waitTruth(() => st().scroll === 'loaded-and-clicked');
+      },
+    },
+    {
+      name: 'network-read',
+      url: `${base}/bench/network.html`,
+      run: async (m, tabId) => {
+        await act(m, tabId, { op: 'click', selector: '#net-btn' });
+        await sleep(180);
+        const nr = await m.call('browser_network', { tabId, limit: 20 });
+        return nr.text.includes('BENCH_NET_42') || nr.text.includes('/api/bench/secret-item');
+      },
+    },
+    {
+      name: 'console-read',
+      url: `${base}/bench/console.html`,
+      run: async (m, tabId) => {
+        await sleep(100);
+        const cr = await m.call('browser_console', { tabId });
+        return cr.text.includes('BENCH_CONSOLE_ERR_42');
+      },
+    },
+    {
+      name: 'screenshot',
+      url: `${base}/bench/shot.html`,
+      run: async (m, tabId) => {
+        const sr = await m.call('browser_screenshot', { tabId, format: 'png' });
+        const img = sr.content.find((c) => c.type === 'image');
+        return Boolean(img && typeof img.data === 'string' && img.data.length > 500);
+      },
+    },
+  ];
+}
+
+function buildPwSelectorTasks(server, uploadPath) {
+  const base = server.appBaseUrl;
+  const st = () => server.getState().state;
+  return [
+    {
+      name: 'form-fill-submit',
+      url: `${base}/bench/form.html`,
+      run: async (m) => {
+        await m.call('browser_type', { element: 'Name', target: '#f-name', text: 'Alice' });
+        await m.call('browser_type', { element: 'Note', target: '#f-note', text: 'Hello World' });
+        await m.call('browser_click', { element: 'Submit Form', target: '#f-submit' });
+        return waitTruth(() => st().formSubmit && st().formSubmit.name === 'Alice' && st().formSubmit.note.includes('Hello'));
+      },
+    },
+    {
+      name: 'react-controlled',
+      url: `${base}/bench/react.html`,
+      run: async (m) => {
+        await m.call('browser_type', { element: 'React Input', target: '#r-inp', text: 'react-42' });
+        return waitTruth(() => st().react === 'react-42');
+      },
+    },
+    {
+      name: 'contenteditable',
+      url: `${base}/bench/ce.html`,
+      run: async (m) => {
+        await m.call('browser_type', { element: 'Rich Editor', target: '#ce-box', text: 'rich-ok' });
+        return waitTruth(() => st().ce === 'rich-ok');
+      },
+    },
+    {
+      name: 'select-option',
+      url: `${base}/bench/select.html`,
+      run: async (m) => {
+        await m.call('browser_select_option', { element: 'Role', target: '#sel', values: ['admin'] });
+        return waitTruth(() => st().select === 'admin');
+      },
+    },
+    {
+      name: 'checkbox-toggle',
+      url: `${base}/bench/checkbox.html`,
+      run: async (m) => {
+        await m.call('browser_click', { element: 'Enable Option', target: '#chk' });
+        await m.call('browser_click', { element: 'Enable Option', target: '#chk' });
+        return waitTruth(() => Array.isArray(st().checkbox) && st().checkbox[0] === true && st().checkbox[1] === false);
+      },
+    },
+    {
+      name: 'file-upload',
+      url: `${base}/bench/upload.html`,
+      run: async (m) => {
+        await m.call('browser_click', { element: 'Upload File', target: '#up' });
+        await m.call('browser_file_upload', { paths: [uploadPath] });
+        return waitTruth(() => Array.isArray(st().upload) && st().upload[0] === 'bench-upload.txt');
+      },
+    },
+    {
+      name: 'drag-and-drop',
+      url: `${base}/bench/drag.html`,
+      run: async (m) => {
+        await m.call('browser_drag', { startElement: 'Drag Me', startTarget: '#src', endElement: 'Drop Here', endTarget: '#dst' });
+        return waitTruth(() => st().drag && st().drag.drop >= 1 && st().drag.start >= 1);
+      },
+    },
+    {
+      name: 'keyboard-combos',
+      url: `${base}/bench/keys.html`,
+      run: async (m) => {
+        await m.call('browser_click', { element: 'Key Input', target: '#k1' });
+        await m.call('browser_press_key', { key: 'ArrowRight' });
+        await m.call('browser_press_key', { key: 'Backspace' });
+        await m.call('browser_press_key', { key: 'Tab' });
+        return waitTruth(() => st().keys && Array.isArray(st().keys.keys) && st().keys.keys.includes('FOCUSED_NEXT'));
+      },
+    },
+    {
+      name: 'hover-menu',
+      url: `${base}/bench/hover.html`,
+      run: async (m) => {
+        await m.call('browser_hover', { element: 'Actions Menu', target: '#trig' });
+        await m.call('browser_click', { element: 'Open Details', target: '#item' });
+        return waitTruth(() => st().hover === 'clicked');
+      },
+    },
+    {
+      name: 'js-dialog',
+      url: `${base}/bench/dialog.html`,
+      run: async (m) => {
+        await m.call('browser_click', { element: 'Open Prompt', target: '#dlg-btn' });
+        await m.call('browser_handle_dialog', { accept: true, promptText: 'bench-ok' });
+        return waitTruth(() => st().dialog === 'bench-ok');
+      },
+    },
+    {
+      name: 'new-tab-popup',
+      url: `${base}/bench/popup.html`,
+      run: async (m) => {
+        await m.call('browser_click', { element: 'Open Popup', target: '#pop-btn' });
+        await sleep(180);
+        const list = await m.call('browser_tabs', { action: 'list' });
+        const idxMatch = list.text.match(/(\d+):[^\n]*popup-target\.html/);
+        if (!idxMatch) return false;
+        const idx = Number(idxMatch[1]);
+        await m.call('browser_tabs', { action: 'select', index: idx });
+        await m.call('browser_click', { element: 'Confirm Popup', target: '#pop-ok' });
+        const ok = await waitTruth(() => st().popup === 'confirmed');
+        await m.call('browser_tabs', { action: 'close', index: idx }).catch(() => {});
+        return ok;
+      },
+    },
+    {
+      name: 'history-back-forward',
+      url: `${base}/bench/history-a.html`,
+      run: async (m) => {
+        await m.call('browser_click', { element: 'Go B', target: '#go-b' });
+        await waitTruth(() => st().hist === 'B');
+        await m.call('browser_navigate_back', {});
+        await waitTruth(() => st().hist === 'A');
+        await m.call('browser_evaluate', { function: '() => { history.forward(); return true; }' });
+        return waitTruth(() => st().hist === 'B');
+      },
+    },
+    {
+      name: 'delayed-element',
+      url: `${base}/bench/delayed.html`,
+      run: async (m) => {
+        await m.call('browser_wait_for', { text: 'Ready Now' });
+        await m.call('browser_click', { element: 'Ready Now', target: '#late-btn' });
+        return waitTruth(() => st().delayed === 'clicked');
+      },
+    },
+    {
+      name: 'infinite-scroll',
+      url: `${base}/bench/scroll.html`,
+      run: async (m) => {
+        await m.call('browser_press_key', { key: 'End' });
+        await m.call('browser_wait_for', { text: 'Batch 2 Loaded' });
+        await m.call('browser_click', { element: 'Batch 2 Loaded', target: '#batch2-btn' });
+        return waitTruth(() => st().scroll === 'loaded-and-clicked');
+      },
+    },
+    {
+      name: 'network-read',
+      url: `${base}/bench/network.html`,
+      run: async (m) => {
+        await m.call('browser_click', { element: 'Fetch Secret', target: '#net-btn' });
+        await sleep(180);
+        const nr = await m.call('browser_network_requests', {});
+        return nr.text.includes('BENCH_NET_42') || nr.text.includes('/api/bench/secret-item');
+      },
+    },
+    {
+      name: 'console-read',
+      url: `${base}/bench/console.html`,
+      run: async (m) => {
+        await sleep(100);
+        const cr = await m.call('browser_console_messages', {});
+        return cr.text.includes('BENCH_CONSOLE_ERR_42');
+      },
+    },
+    {
+      name: 'screenshot',
+      url: `${base}/bench/shot.html`,
+      run: async (m) => {
+        const sr = await m.call('browser_take_screenshot', { type: 'png' });
+        const img = sr.content.find((c) => c.type === 'image');
+        return Boolean(img && typeof img.data === 'string' && img.data.length > 500);
+      },
+    },
+  ];
+}
+
+// =====================================================================
+// MODE B: OBSERVE-THEN-REF (all 23 tasks; both read page first, then ref/id)
+// =====================================================================
+function buildOubRefTasks(server, uploadPath, panel) {
+  const base = server.appBaseUrl;
+  const st = () => server.getState().state;
+  const act = (m, tabId, args) => m.call('browser_act', { tabId, ...args });
+  return [
+    {
+      name: 'form-fill-submit',
+      url: `${base}/bench/form.html`,
+      run: async (m, tabId) => {
+        const obs = await m.call('browser_observe', { tabId });
+        const nId = findOubId(obs.json, (x) => /name/i.test(x.name || '') || x.tag === 'input');
+        const tId = findOubId(obs.json, (x) => /note/i.test(x.name || '') || x.tag === 'textarea');
+        const bId = findOubId(obs.json, (x) => /submit form/i.test(x.text || x.name || ''));
+        if (!nId || !tId || !bId) return false;
+        await act(m, tabId, { op: 'fill', id: nId, value: 'Alice' });
+        await act(m, tabId, { op: 'fill', id: tId, value: 'Hello\nWorld' });
+        await act(m, tabId, { op: 'click', id: bId });
+        return waitTruth(() => st().formSubmit && st().formSubmit.name === 'Alice' && st().formSubmit.note.includes('Hello'));
+      },
+    },
+    {
+      name: 'react-controlled',
+      url: `${base}/bench/react.html`,
+      run: async (m, tabId) => {
+        const obs = await m.call('browser_observe', { tabId });
+        const id = findOubId(obs.json, (x) => x.tag === 'input');
+        if (!id) return false;
+        await act(m, tabId, { op: 'fill', id, value: 'react-42' });
+        return waitTruth(() => st().react === 'react-42');
+      },
+    },
+    {
+      name: 'contenteditable',
+      url: `${base}/bench/ce.html`,
+      run: async (m, tabId) => {
+        const obs = await m.call('browser_observe', { tabId });
+        const id = findOubId(obs.json, (x) => /rich editor/i.test(x.name || '') || x.role === 'textbox');
+        if (!id) return false;
+        await act(m, tabId, { op: 'fill', id, value: 'rich-ok' });
+        return waitTruth(() => st().ce === 'rich-ok');
+      },
+    },
+    {
+      name: 'select-option',
+      url: `${base}/bench/select.html`,
+      run: async (m, tabId) => {
+        const obs = await m.call('browser_observe', { tabId });
+        const id = findOubId(obs.json, (x) => x.tag === 'select');
+        if (!id) return false;
+        await act(m, tabId, { op: 'select', id, value: 'admin' });
+        return waitTruth(() => st().select === 'admin');
+      },
+    },
+    {
+      name: 'checkbox-toggle',
+      url: `${base}/bench/checkbox.html`,
+      run: async (m, tabId) => {
+        const obs = await m.call('browser_observe', { tabId });
+        const id = findOubId(obs.json, (x) => x.role === 'checkbox' || x.tag === 'input');
+        if (!id) return false;
+        await act(m, tabId, { op: 'check', id });
+        await act(m, tabId, { op: 'uncheck', id });
+        return waitTruth(() => Array.isArray(st().checkbox) && st().checkbox[0] === true && st().checkbox[1] === false);
+      },
+    },
+    {
+      name: 'file-upload',
+      url: `${base}/bench/upload.html`,
+      run: async (m, tabId) => {
+        const obs = await m.call('browser_observe', { tabId });
+        const id = findOubId(obs.json, (x) => x.tag === 'input');
+        if (!id) return false;
+        await panel.bringToFront();
+        const p = m.call('browser_file_upload', { tabId, id, files: [uploadPath] }, 20000);
+        await panel.waitForSelector('#confirmBar.show', { timeout: 6000 });
+        await panel.click('#confirmYes');
+        await p;
+        return waitTruth(() => Array.isArray(st().upload) && st().upload[0] === 'bench-upload.txt');
+      },
+    },
+    {
+      name: 'drag-and-drop',
+      url: `${base}/bench/drag.html`,
+      run: async (m, tabId) => {
+        const obs = await m.call('browser_observe', { tabId });
+        const sId = findOubId(obs.json, (x) => /drag me/i.test(x.text || x.name || ''));
+        if (!sId) return false;
+        await act(m, tabId, { op: 'drag', id: sId, toSelector: '#dst' });
+        return waitTruth(() => st().drag && st().drag.drop >= 1 && st().drag.start >= 1);
+      },
+    },
+    {
+      name: 'keyboard-combos',
+      url: `${base}/bench/keys.html`,
+      run: async (m, tabId) => {
+        const obs = await m.call('browser_observe', { tabId });
+        const id = findOubId(obs.json, (x) => /key input/i.test(x.name || '') || x.tag === 'input');
+        if (!id) return false;
+        await act(m, tabId, { op: 'click', id });
+        await act(m, tabId, { op: 'press', key: 'ArrowRight' });
+        await act(m, tabId, { op: 'press', key: 'Backspace' });
+        await act(m, tabId, { op: 'press', key: 'Tab' });
+        return waitTruth(() => st().keys && Array.isArray(st().keys.keys) && st().keys.keys.includes('FOCUSED_NEXT'));
+      },
+    },
+    {
+      name: 'hover-menu',
+      url: `${base}/bench/hover.html`,
+      run: async (m, tabId) => {
+        const obs = await m.call('browser_observe', { tabId });
+        const tId = findOubId(obs.json, (x) => /actions menu/i.test(x.text || x.name || ''));
+        if (!tId) return false;
+        await act(m, tabId, { op: 'hover', id: tId });
+        const obs2 = await m.call('browser_observe', { tabId });
+        const iId = findOubId(obs2.json, (x) => /open details/i.test(x.text || x.name || ''));
+        if (!iId) return false;
+        await act(m, tabId, { op: 'click', id: iId });
+        return waitTruth(() => st().hover === 'clicked');
+      },
+    },
+    {
+      name: 'js-dialog',
+      url: `${base}/bench/dialog.html`,
+      run: async (m, tabId) => {
+        const obs = await m.call('browser_observe', { tabId });
+        const id = findOubId(obs.json, (x) => /open prompt/i.test(x.text || x.name || ''));
+        if (!id) return false;
+        const clickP = act(m, tabId, { op: 'click', id });
+        await sleep(200);
+        await m.call('browser_handle_dialog', { tabId, action: 'accept', promptText: 'bench-ok' });
+        await clickP;
+        return waitTruth(() => st().dialog === 'bench-ok');
+      },
+    },
+    {
+      name: 'new-tab-popup',
+      url: `${base}/bench/popup.html`,
+      run: async (m, tabId) => {
+        const obs = await m.call('browser_observe', { tabId });
+        const id = findOubId(obs.json, (x) => /open popup/i.test(x.text || x.name || ''));
+        if (!id) return false;
+        await act(m, tabId, { op: 'click', id });
+        await sleep(180);
+        const list = await m.call('browser_tabs', { action: 'list' });
+        const tabs = (list.json && Array.isArray(list.json.tabs)) ? list.json.tabs : [];
+        const pop = tabs.find((t) => String(t.url || '').includes('popup-target.html'));
+        if (!pop) return false;
+        const obs2 = await m.call('browser_observe', { tabId: pop.id });
+        const okId = findOubId(obs2.json, (x) => /confirm popup/i.test(x.text || x.name || ''));
+        if (!okId) return false;
+        await act(m, pop.id, { op: 'click', id: okId });
+        const ok = await waitTruth(() => st().popup === 'confirmed');
+        await m.call('browser_tabs', { action: 'close', tabId: pop.id }).catch(() => {});
+        return ok;
+      },
+    },
+    {
+      name: 'history-back-forward',
+      url: `${base}/bench/history-a.html`,
+      run: async (m, tabId) => {
+        const obs = await m.call('browser_observe', { tabId });
+        const id = findOubId(obs.json, (x) => /go b/i.test(x.text || x.name || '') || x.tag === 'a');
+        if (!id) return false;
+        await act(m, tabId, { op: 'click', id });
+        await waitTruth(() => st().hist === 'B');
+        await act(m, tabId, { op: 'back' });
+        await waitTruth(() => st().hist === 'A');
+        await act(m, tabId, { op: 'forward' });
+        return waitTruth(() => st().hist === 'B');
+      },
+    },
+    {
+      name: 'delayed-element',
+      url: `${base}/bench/delayed.html`,
+      run: async (m, tabId) => {
+        await m.call('browser_wait', { tabId, text: 'Ready Now', timeoutMs: 4000 });
+        const obs = await m.call('browser_observe', { tabId });
+        const id = findOubId(obs.json, (x) => /ready now/i.test(x.text || x.name || ''));
+        if (!id) return false;
+        await act(m, tabId, { op: 'click', id });
+        return waitTruth(() => st().delayed === 'clicked');
+      },
+    },
+    {
+      name: 'infinite-scroll',
+      url: `${base}/bench/scroll.html`,
+      run: async (m, tabId) => {
+        await act(m, tabId, { op: 'scroll', deltaY: 900 });
+        await m.call('browser_wait', { tabId, text: 'Batch 2 Loaded', timeoutMs: 3000 });
+        const obs = await m.call('browser_observe', { tabId });
+        const id = findOubId(obs.json, (x) => /batch 2 loaded/i.test(x.text || x.name || ''));
+        if (!id) return false;
+        await act(m, tabId, { op: 'click', id });
         return waitTruth(() => st().scroll === 'loaded-and-clicked');
       },
     },
@@ -427,7 +889,10 @@ function buildOubTasks(server, uploadPath, panel) {
       name: 'network-read',
       url: `${base}/bench/network.html`,
       run: async (m, tabId) => {
-        await act(m, tabId, { op: 'click', selector: '#net-btn' });
+        const obs = await m.call('browser_observe', { tabId });
+        const id = findOubId(obs.json, (x) => /fetch secret/i.test(x.text || x.name || ''));
+        if (!id) return false;
+        await act(m, tabId, { op: 'click', id });
         await sleep(180);
         const nr = await m.call('browser_network', { tabId, limit: 20 });
         return nr.text.includes('BENCH_NET_42') || nr.text.includes('/api/bench/secret-item');
@@ -472,7 +937,7 @@ function buildOubTasks(server, uploadPath, panel) {
   ];
 }
 
-function buildPwTasks(server, uploadPath) {
+function buildPwRefTasks(server, uploadPath) {
   const base = server.appBaseUrl;
   const st = () => server.getState().state;
   return [
@@ -627,7 +1092,17 @@ function buildPwTasks(server, uploadPath) {
     {
       name: 'history-back-forward',
       url: `${base}/bench/history-a.html`,
-      unsupported: '@playwright/mcp 0.0.88 exposes browser_navigate_back but no browser_navigate_forward tool',
+      run: async (m) => {
+        const snap = await m.call('browser_snapshot', {});
+        const ref = findPwRef(snap.text, /Go to B|Go B/i);
+        if (!ref) return false;
+        await m.call('browser_click', { element: 'Go B', target: ref });
+        await waitTruth(() => st().hist === 'B');
+        await m.call('browser_navigate_back', {});
+        await waitTruth(() => st().hist === 'A');
+        await m.call('browser_evaluate', { function: '() => { history.forward(); return true; }' });
+        return waitTruth(() => st().hist === 'B');
+      },
     },
     {
       name: 'delayed-element',
@@ -644,7 +1119,15 @@ function buildPwTasks(server, uploadPath) {
     {
       name: 'infinite-scroll',
       url: `${base}/bench/scroll.html`,
-      unsupported: '@playwright/mcp 0.0.88 exposes no dedicated scroll tool (requires browser_evaluate or mouse wheel via run_code_unsafe)',
+      run: async (m) => {
+        await m.call('browser_press_key', { key: 'End' });
+        await m.call('browser_wait_for', { text: 'Batch 2 Loaded' });
+        const snap = await m.call('browser_snapshot', {});
+        const ref = findPwRef(snap.text, /button "Batch 2 Loaded"/i);
+        if (!ref) return false;
+        await m.call('browser_click', { element: 'Batch 2 Loaded', target: ref });
+        return waitTruth(() => st().scroll === 'loaded-and-clicked');
+      },
     },
     {
       name: 'same-origin-iframe',
@@ -759,10 +1242,95 @@ function buildPwTasks(server, uploadPath) {
   ];
 }
 
+async function runSuite({ label, oubTasks, pwTasks, reps, server, oubPage, oubMcp, oubTabId, pwMcp, canaryPort }) {
+  const rawRuns = { oub: {}, playwright: {} };
+  for (const t of oubTasks) { rawRuns.oub[t.name] = []; rawRuns.playwright[t.name] = []; }
+
+  let validRounds = 0;
+  let invalidRounds = 0;
+  let totalProbes = 0;
+  let totalCanaryErrors = 0;
+  const maxAttempts = reps + 6;
+
+  console.log(`\n=== Suite [${label}]: ${oubTasks.length} tasks x ${reps} reps (100ms TCP canary) ===`);
+  for (let attempt = 0; attempt < maxAttempts && validRounds < reps; attempt++) {
+    const order = validRounds % 2 === 0 ? ['oub', 'playwright'] : ['playwright', 'oub'];
+    const roundBuf = { oub: {}, playwright: {} };
+    const canary = startRoundCanary(canaryPort, 100);
+    for (const taskIdx of oubTasks.keys()) {
+      const oTask = oubTasks[taskIdx];
+      const pTask = pwTasks[taskIdx];
+      for (const tool of order) {
+        server.reset();
+        const task = tool === 'oub' ? oTask : pTask;
+        if (task.unsupported) {
+          roundBuf[tool][task.name] = { status: 'unsupported', reason: task.unsupported, ms: 0, calls: 0, bytes: 0 };
+          continue;
+        }
+        const t0 = Date.now();
+        let status = 'fail';
+        let error = '';
+        let meter;
+        try {
+          if (tool === 'oub') {
+            await oubPage.bringToFront();
+            await oubPage.goto(task.url, { waitUntil: 'load' });
+            meter = makeMeter(oubMcp);
+            const ok = await task.run(meter, oubTabId);
+            status = ok ? 'pass' : 'fail';
+            if (!ok) error = 'ground_truth_false';
+          } else {
+            await pwMcp.call('browser_navigate', { url: task.url });
+            meter = makeMeter(pwMcp);
+            const ok = await task.run(meter);
+            status = ok ? 'pass' : 'fail';
+            if (!ok) error = 'ground_truth_false';
+          }
+        } catch (e) {
+          status = 'error';
+          error = String((e && e.message) || e).replace(/\s+/g, ' ').slice(0, 120);
+        }
+        const st = meter ? meter.stats() : { calls: 0, bytes: 0, lastErr: '', lastText: '' };
+        if (status !== 'pass' && (!error || error === 'ground_truth_false') && st.lastErr) error = st.lastErr;
+        if (reps === 1 && status !== 'pass') console.log(`    [DBG ${label}] ${tool} ${task.name}: ${error || st.lastText}`);
+        roundBuf[tool][task.name] = { status, ms: Date.now() - t0, calls: st.calls, bytes: st.bytes, ...(error ? { error } : {}) };
+      }
+    }
+    const cStat = canary.stop();
+    totalProbes += cStat.probes;
+    totalCanaryErrors += cStat.errors;
+    if (cStat.errors > 0) {
+      invalidRounds += 1;
+      console.log(`  [INVALID ROUND] ${label} attempt=${attempt + 1} tcpCanaryErrors=${cStat.errors} (${JSON.stringify(cStat.errorCodes)}) -- repeating round`);
+      continue;
+    }
+    for (const t of oubTasks) {
+      rawRuns.oub[t.name].push(roundBuf.oub[t.name]);
+      rawRuns.playwright[t.name].push(roundBuf.playwright[t.name]);
+    }
+    validRounds += 1;
+    console.log(`  [${label}] Round ${validRounds}/${reps} valid (order=${order.join('->')}, tcpProbes=${cStat.probes}, tcpErr=0)`);
+  }
+
+  const summary = {};
+  for (const t of oubTasks) {
+    summary[t.name] = {
+      oub: summarizeRuns(rawRuns.oub[t.name]),
+      playwright: summarizeRuns(rawRuns.playwright[t.name]),
+    };
+  }
+  return {
+    summary,
+    rawRuns,
+    tcpCanary: { intervalMs: 100, validRounds, invalidRounds, totalProbes, totalCanaryErrors },
+  };
+}
+
 async function main() {
   const playwright = loadPlaywright();
   const chromiumPath = playwright.chromium.executablePath();
   const server = await startBenchServer({ port: 0 });
+  const canarySrv = await startTcpCanaryServer();
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'oub-bench-'));
   const tmpProfile = path.join(tmpRoot, 'oub-profile');
   const tmpRunDir = path.join(tmpRoot, 'oub-run');
@@ -856,6 +1424,8 @@ async function main() {
       await sleep(250);
     }
     oubPage = oubCtx.pages().find((p) => p !== panel) || await oubCtx.newPage();
+    // Critical harness fix: prevent Playwright from auto-dismissing JS dialogs on the OUB-driven tab.
+    oubPage.on('dialog', () => {});
     await oubPage.goto(`${server.appBaseUrl}/`, { waitUntil: 'load' });
     const tabList = await oubMcp.call('browser_tabs', { action: 'list' });
     const oubTabId = (tabList.json && Array.isArray(tabList.json.tabs) ? tabList.json.tabs.find((t) => String(t.url || '').includes('app.acme.example')) : null)?.id;
@@ -864,58 +1434,33 @@ async function main() {
     pwMcp = new McpClient(PW_MCP_SCRIPT, ['--config', pwCfgPath], allowedDir);
     await pwMcp.init();
 
-    const oubTasks = buildOubTasks(server, uploadRealPath, panel);
-    const pwTasks = buildPwTasks(server, uploadRealPath);
-    const rawRuns = { oub: {}, playwright: {} };
-    for (const t of oubTasks) { rawRuns.oub[t.name] = []; rawRuns.playwright[t.name] = []; }
+    const selectorSuite = await runSuite({
+      label: 'selector',
+      oubTasks: buildOubSelectorTasks(server, uploadRealPath, panel),
+      pwTasks: buildPwSelectorTasks(server, uploadRealPath),
+      reps: REPS,
+      server,
+      oubPage,
+      oubMcp,
+      oubTabId,
+      pwMcp,
+      canaryPort: canarySrv.port,
+    });
 
-    console.log(`Running ${oubTasks.length} shared tasks x ${REPS} reps (alternating order, 0 retries)...`);
-    for (let rep = 0; rep < REPS; rep++) {
-      const order = rep % 2 === 0 ? ['oub', 'playwright'] : ['playwright', 'oub'];
-      for (const taskIdx of oubTasks.keys()) {
-        const oTask = oubTasks[taskIdx];
-        const pTask = pwTasks[taskIdx];
-        for (const tool of order) {
-          server.reset();
-          const task = tool === 'oub' ? oTask : pTask;
-          if (task.unsupported) {
-            rawRuns[tool][task.name].push({ status: 'unsupported', reason: task.unsupported, ms: 0, calls: 0, bytes: 0 });
-            continue;
-          }
-          const t0 = Date.now();
-          let status = 'fail';
-          let error = '';
-          let meter;
-          try {
-            if (tool === 'oub') {
-              await oubPage.bringToFront();
-              await oubPage.goto(task.url, { waitUntil: 'load' });
-              meter = makeMeter(oubMcp);
-              const ok = await task.run(meter, oubTabId);
-              status = ok ? 'pass' : 'fail';
-              if (!ok) error = 'ground_truth_false';
-            } else {
-              await pwMcp.call('browser_navigate', { url: task.url });
-              meter = makeMeter(pwMcp);
-              const ok = await task.run(meter);
-              status = ok ? 'pass' : 'fail';
-              if (!ok) error = 'ground_truth_false';
-            }
-          } catch (e) {
-            status = 'error';
-            error = String((e && e.message) || e).replace(/\s+/g, ' ').slice(0, 120);
-          }
-          const st = meter ? meter.stats() : { calls: 0, bytes: 0, lastErr: '', lastText: '' };
-          if (status !== 'pass' && !error && st.lastErr) error = st.lastErr;
-          if (status !== 'pass' && error === 'ground_truth_false' && st.lastErr) error = st.lastErr;
-          if (REPS === 1 && status !== 'pass') console.log(`    [DBG] ${tool} ${task.name}: ${error || st.lastText}`);
-          rawRuns[tool][task.name].push({ status, ms: Date.now() - t0, calls: st.calls, bytes: st.bytes, ...(error ? { error } : {}) });
-        }
-      }
-      console.log(`  Round ${rep + 1}/${REPS} done (order=${order.join('->')})`);
-    }
+    const refSuite = await runSuite({
+      label: 'ref',
+      oubTasks: buildOubRefTasks(server, uploadRealPath, panel),
+      pwTasks: buildPwRefTasks(server, uploadRealPath),
+      reps: REPS,
+      server,
+      oubPage,
+      oubMcp,
+      oubTabId,
+      pwMcp,
+      canaryPort: canarySrv.port,
+    });
 
-    // Separate OUB-only benchmark (replay, authz-diff, evidence-pack) + security overhead note
+    // Separate OUB-only benchmark (replay, authz-diff, evidence-pack)
     const oubOnly = {};
     await oubPage.goto(`${server.appBaseUrl}/api/bench/oub-login?user=B`, { waitUntil: 'load' });
     await panel.evaluate(() => new Promise((r) => chrome.runtime.sendMessage({ type: 'oub-vault-save', account: 'B' }, () => r(true))));
@@ -926,33 +1471,32 @@ async function main() {
     await oubMcp.call('browser_observe', { tabId: oubTabId });
     await sleep(250);
     const netList = await oubMcp.call('browser_network', { tabId: oubTabId, limit: 30 });
-    const noteEntry = (netList.json && Array.isArray(netList.json.entries)) ? netList.json.entries.find((e) => String(e.url || '').includes('oub-notes/1')) : null;
-    if (noteEntry && noteEntry.id) {
+    let noteId = '';
+    if (netList.json && Array.isArray(netList.json.lines)) {
+      const l = netList.json.lines.find((x) => String(x).includes('oub-notes/1'));
+      if (l) noteId = String(l).split(/\s+/)[0];
+    } else if (netList.json && Array.isArray(netList.json.entries)) {
+      const e = netList.json.entries.find((x) => String(x.url || '').includes('oub-notes/1'));
+      if (e) noteId = e.id;
+    }
+    if (noteId) {
       const repMs = [];
       const diffMs = [];
       const packMs = [];
       for (let i = 0; i < 3; i++) {
-        let t0 = Date.now();
-        const r = await oubMcp.call('browser_replay', { requestId: noteEntry.id, tabId: oubTabId });
+        const t0 = Date.now();
+        const r = await oubMcp.call('browser_replay', { requestId: noteId, tabId: oubTabId });
         if (!r.isError) repMs.push(Date.now() - t0);
       }
       const tD0 = Date.now();
-      const d = await oubMcp.call('browser_authz_diff', { requestId: noteEntry.id, tabId: oubTabId });
+      const d = await oubMcp.call('browser_authz_diff', { requestId: noteId, tabId: oubTabId });
       if (!d.isError) diffMs.push(Date.now() - tD0);
       const tP0 = Date.now();
-      const pk = await oubMcp.call('browser_evidence_pack', { packName: 'bench-pack', requestIds: [noteEntry.id], includeScreenshot: true, steps: ['Benchmark evidence pack'], tabId: oubTabId });
+      const pk = await oubMcp.call('browser_evidence_pack', { packName: 'bench-pack', requestIds: [noteId], includeScreenshot: true, steps: ['Benchmark evidence pack'], tabId: oubTabId });
       if (!pk.isError) packMs.push(Date.now() - tP0);
       oubOnly.browser_replay = { ok: repMs.length === 3, p50Ms: percentile(repMs, 50), samplesMs: repMs };
       oubOnly.browser_authz_diff = { ok: diffMs.length === 1, classification: d.json?.classification || null, samplesMs: diffMs };
       oubOnly.browser_evidence_pack = { ok: packMs.length === 1, files: pk.json?.manifest?.files?.length || 0, samplesMs: packMs };
-    }
-
-    const summary = {};
-    for (const t of oubTasks) {
-      summary[t.name] = {
-        oub: summarizeRuns(rawRuns.oub[t.name]),
-        playwright: summarizeRuns(rawRuns.playwright[t.name]),
-      };
     }
 
     const out = {
@@ -964,35 +1508,43 @@ async function main() {
         platform: `${process.platform}-${process.arch}`,
         chromiumExecutable: chromiumPath,
         playwrightMcpVersion: getPwMcpVersion(),
+        playwrightBuiltInPostActionSettleMs: 500,
         viewport: '1280x800',
         headless: true,
         reps: REPS,
         retries: 0,
         alternatingOrder: true,
+        dialogListenerAttached: true,
       },
-      summary,
+      suites: {
+        selector: { tcpCanary: selectorSuite.tcpCanary, summary: selectorSuite.summary, rawRuns: selectorSuite.rawRuns },
+        ref: { tcpCanary: refSuite.tcpCanary, summary: refSuite.summary, rawRuns: refSuite.rawRuns },
+      },
       oubOnly,
-      rawRuns,
     };
 
     fs.mkdirSync(RESULTS_DIR, { recursive: true });
     const outPath = path.join(RESULTS_DIR, `benchmark-${out.meta.date}.json`);
     fs.writeFileSync(outPath, JSON.stringify(out, null, 2) + '\n', 'utf8');
     console.log(`\nSaved raw results to ${outPath}`);
-    console.log('TASK                     | OUB (ok, p50, bytes, calls)          | PW (ok, p50, bytes, calls)');
-    for (const [k, v] of Object.entries(summary)) {
-      const o = v.oub;
-      const p = v.playwright;
-      const os1 = o.status === 'unsupported' ? 'unsupported' : `${o.ok}/${o.total} ${o.p50Ms ?? '-'}ms ${o.avgBytes}B ${o.avgCalls}c`;
-      const ps1 = p.status === 'unsupported' ? 'unsupported' : `${p.ok}/${p.total} ${p.p50Ms ?? '-'}ms ${p.avgBytes}B ${p.avgCalls}c`;
-      console.log(`${k.padEnd(24)} | ${os1.padEnd(36)} | ${ps1}`);
+    for (const [sname, sdata] of Object.entries(out.suites)) {
+      console.log(`\n--- TABLE [${sname}] (invalidRounds=${sdata.tcpCanary.invalidRounds}, probes=${sdata.tcpCanary.totalProbes}, tcpErr=${sdata.tcpCanary.totalCanaryErrors}) ---`);
+      console.log('TASK                     | OUB (ok, p50, bytes, calls)          | PW (ok, p50, bytes, calls)');
+      for (const [k, v] of Object.entries(sdata.summary)) {
+        const o = v.oub;
+        const p = v.playwright;
+        const os1 = o.status === 'unsupported' ? 'unsupported' : `${o.ok}/${o.total} ${o.p50Ms ?? '-'}ms ${o.avgBytes}B ${o.avgCalls}c`;
+        const ps1 = p.status === 'unsupported' ? 'unsupported' : `${p.ok}/${p.total} ${p.p50Ms ?? '-'}ms ${p.avgBytes}B ${p.avgCalls}c`;
+        console.log(`${k.padEnd(24)} | ${os1.padEnd(36)} | ${ps1}`);
+      }
     }
-    console.log('OUB-only:', JSON.stringify(oubOnly));
+    console.log('\nOUB-only:', JSON.stringify(oubOnly));
   } finally {
     if (pwMcp) await pwMcp.close().catch(() => {});
     if (oubCtx) await oubCtx.close().catch(() => {});
     if (oubMcp) await oubMcp.close().catch(() => {});
     if (bridge) await bridge.close().catch(() => {});
+    await canarySrv.close().catch(() => {});
     await server.close().catch(() => {});
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
   }
