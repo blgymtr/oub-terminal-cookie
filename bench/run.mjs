@@ -918,6 +918,22 @@ function buildOubRefTasks(server, uploadPath, panel) {
       },
     },
     {
+      name: 'open-and-read-policy',
+      url: `${base}/bench/shot.html`,
+      run: async (m, tabId) => {
+        const r = await m.call('browser_read', { url: `${base}/bench/policy.html`, tabId, find: 'out of scope' });
+        return r.text.includes('POLICY_OOS_42');
+      },
+    },
+    {
+      name: 'open-and-read-full-page',
+      url: `${base}/bench/shot.html`,
+      run: async (m, tabId) => {
+        const r = await m.call('browser_read', { url: `${base}/bench/policy.html`, tabId, maxChars: 40000 });
+        return r.text.includes('POLICY_OOS_42') && r.text.includes('Rule 39.b');
+      },
+    },
+    {
       name: 'network-read',
       url: `${base}/bench/network.html`,
       run: async (m, tabId) => {
@@ -1221,6 +1237,28 @@ function buildPwRefTasks(server, uploadPath) {
       run: async (m) => {
         const snap = await m.call('browser_snapshot', {});
         return snap.text.includes('ROW_200_END') || snap.text.includes('Inspect 200');
+      },
+    },
+    {
+      name: 'open-and-read-policy',
+      url: `${base}/bench/shot.html`,
+      run: async (m) => {
+        const nav = await m.call('browser_navigate', { url: `${base}/bench/policy.html` });
+        const seen = (t) => t.includes('POLICY_OOS_42');
+        if (seen(nav.text)) return true;
+        const snap = await m.call('browser_snapshot', {});
+        return seen(snap.text);
+      },
+    },
+    {
+      name: 'open-and-read-full-page',
+      url: `${base}/bench/shot.html`,
+      run: async (m) => {
+        const nav = await m.call('browser_navigate', { url: `${base}/bench/policy.html` });
+        const seen = (t) => t.includes('POLICY_OOS_42') && t.includes('Rule 39.b');
+        if (seen(nav.text)) return true;
+        const snap = await m.call('browser_snapshot', {});
+        return seen(snap.text);
       },
     },
     {
@@ -1538,7 +1576,7 @@ async function main() {
         oubCommit: getGitSha(),
         nodeVersion: process.version,
         platform: `${process.platform}-${process.arch}`,
-        chromiumExecutable: chromiumPath,
+        chromiumExecutable: process.env.LOCALAPPDATA ? chromiumPath.replace(process.env.LOCALAPPDATA, '<LOCALAPPDATA>') : path.basename(chromiumPath),
         playwrightMcpVersion: getPwMcpVersion(),
         playwrightBuiltInPostActionSettleMs: 500,
         viewport: '1280x800',

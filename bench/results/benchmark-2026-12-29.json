@@ -5,7 +5,7 @@
     "oubCommit": "64ea65d",
     "nodeVersion": "v24.22.3",
     "platform": "win32-x64",
-    "chromiumExecutable": "C:\\Users\\Ömer\\AppData\\Local\\ms-playwright\\chromium-1260\\chrome-win64\\chrome.exe",
+    "chromiumExecutable": "<LOCALAPPDATA>\\ms-playwright\\chromium-1260\\chrome-win64\\chrome.exe",
     "playwrightMcpVersion": "0.0.88",
     "playwrightBuiltInPostActionSettleMs": 500,
     "viewport": "1280x800",
