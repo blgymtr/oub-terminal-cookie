@@ -24,8 +24,10 @@ fs.rmSync(out, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 fs.mkdirSync(out, { recursive: true });
 fs.cpSync(src, out, { recursive: true, filter: (f) => path.basename(f) !== 'auto-config.json' });
 const pairFile = path.join(out, 'auto-config.json');
+// managed: this folder's pairing comes from this file on every start, so the panel always
+// gets the policy token it needs to push mode changes to the bridge.
 fs.writeFileSync(pairFile, JSON.stringify({
-  managed: false,
+  managed: true,
   hubUrl: `http://127.0.0.1:${port}`,
   token: state.extToken,
   policyToken: state.policyToken || '',
