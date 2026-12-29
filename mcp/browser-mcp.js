@@ -1461,6 +1461,8 @@ export function createMcpEngine({
     handleRpc,
     callTool,
     listedTools,
+    // Bind (or join) the bridge at startup, so the extension can pair before the first tool call.
+    warmUp: async () => { try { await ensureFallbackStandalone(); } catch { /* first tool call retries */ } },
     getPinnedInstanceId: () => pinnedInstanceId,
     resetPinnedInstanceId: () => { pinnedInstanceId = null; },
   };
@@ -2985,6 +2987,7 @@ if (isMain) {
       faz4RateLimit: opts.faz4RateLimit,
     });
     attachStdio(engine);
+    if (opts.autoStandalone && !opts.standalone) engine.warmUp();
   })().catch((e) => {
     process.stderr.write(`[oub-browser-mcp] startup failed: ${redactText(String((e && e.message) || e))}\n`);
     process.exit(1);

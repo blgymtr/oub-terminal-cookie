@@ -476,3 +476,48 @@ test('FAZ1.6-6c: bridge.close() resolves promptly while /ext-ws sockets are conn
     if (clientSock && !clientSock.destroyed) clientSock.destroy();
   }
 });
+
+test('FAZ1.6-1e: --auto-standalone binds the bridge at startup so an extension can pair before the first tool call', async () => {
+  const net = await import('node:net');
+  const tmpHome = makeTmpHome('oub-f16-warm-');
+  const env = homeEnv(tmpHome);
+  const emptyRunDir = path.join(tmpHome, 'no-hub-run');
+  fs.mkdirSync(emptyRunDir, { recursive: true });
+  const free = net.createServer();
+  await new Promise((r) => free.listen(0, '127.0.0.1', r));
+  const port = free.address().port;
+  await new Promise((r) => free.close(r));
+  const listening = () => new Promise((res) => {
+    const s = net.connect(port, '127.0.0.1');
+    s.on('connect', () => { s.destroy(); res(true); });
+    s.on('error', () => res(false));
+  });
+  let first = null;
+  let second = null;
+  try {
+    first = startMcpProc(['--auto-standalone', '--port', String(port), '--run-dir', emptyRunDir], env);
+    first.portPromise.catch(() => { /* no bridge banner in auto mode */ });
+    let up = false;
+    for (const end = Date.now() + 10_000; Date.now() < end;) {
+      up = await listening();
+      if (up) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(up, true, 'bridge must listen without any tool call');
+
+    // A second session on the same port shares the bridge instead of dying on EADDRINUSE.
+    second = startMcpProc(['--auto-standalone', '--port', String(port), '--run-dir', emptyRunDir], env);
+    second.portPromise.catch(() => { /* shares the first bridge */ });
+    const init = await second.rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'faz16', version: '1' } });
+    assert.ok(init && !init.error, `second session must start: ${JSON.stringify(init)}`);
+    assert.equal(second.proc.exitCode, null, 'second session must stay alive');
+  } finally {
+    for (const pr of [first, second]) {
+      if (!pr) continue;
+      try { pr.proc.stdin.end(); } catch { /* ignore */ }
+      try { pr.proc.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+    await new Promise((r) => setTimeout(r, 500));
+    try { fs.rmSync(tmpHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* ignore */ }
+  }
+});
