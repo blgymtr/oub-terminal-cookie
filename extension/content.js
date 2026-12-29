@@ -1272,6 +1272,7 @@
                 nativeSetterOnly: tag === 'input' && NATIVE_SETTER_INPUT_TYPES.has(inputType),
                 checked: Boolean(el.checked),
                 sensitive: isSensitiveField(el),
+                inSameOriginChild: Boolean(el.ownerDocument && el.ownerDocument !== document),
                 destructive: false,
               };
               if (checkEditable) {

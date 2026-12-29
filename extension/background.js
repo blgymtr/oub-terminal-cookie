@@ -3681,6 +3681,17 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       if (!prep || !prep.ok) {
         return prep || { ok: false, code: 'ELEMENT_NOT_FOUND', error: `prep failed for ${op}` };
       }
+      if (prep.inSameOriginChild === true && (op === 'fill' || op === 'clear' || op === 'type' || op === 'press')) {
+        try { await cdpAttach(tab.id, opTimeoutMs); } catch { /* handled below */ }
+        const childFocus = await resolveFocusedState(tab.id, await getCfg(), op, actionCtx, { requireEditable: op !== 'press' });
+        if (!childFocus || !childFocus.ok) return childFocus;
+        if (childFocus.frameId === targetFrameId) {
+          return { ok: false, code: 'FOCUS_MOVED', actualFrameId: childFocus.frameId, error: 'focus moved out of same-origin child iframe' };
+        }
+        targetFrameId = childFocus.frameId;
+        prep.id = childFocus.elId;
+        localId = childFocus.elId;
+      }
       if (targetFrameId > 0 && framesById && (op === 'click' || op === 'rightclick' || op === 'hover' || op === 'check' || op === 'uncheck' || op === 'drag')) {
         const trans = await translateChildCoordsAndCheck(tab.id, targetFrameId, prep.x, prep.y, framesById, Math.min(2000, opTimeoutMs));
         if (!trans.ok) return trans;
