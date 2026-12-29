@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="Version 2.1.0" src="https://img.shields.io/badge/version-2.1.0-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=facc15" />
   <img alt="Dependencies: Zero" src="https://img.shields.io/badge/npm_deps-0-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=22c55e" />
-  <img alt="MCP Tools: 24" src="https://img.shields.io/badge/MCP_Tools-24-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=ff3b5c" />
+  <img alt="MCP Tools: 26" src="https://img.shields.io/badge/MCP_Tools-26-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=ff3b5c" />
   <img alt="Zero Telemetry" src="https://img.shields.io/badge/telemetry-ZERO-0e0e11?style=for-the-badge&labelColor=f6f2e9&color=f6f2e9" />
 </p>
 
@@ -20,13 +20,14 @@
 
 ## OUB Cookie MCP vs `@playwright/mcp`
 
-`@playwright/mcp` supports `--extension` mode to connect to a real Chrome profile, scored `10/10` on **17/17** direct-selector tasks and **23/23** observe-then-ref tasks, and emits smaller output bytes on most tasks (21/23 in ref mode, 10/17 in selector mode). **OUB Cookie v2.1** also scored `10/10` on **17/17** direct-selector tasks and **23/23** observe-then-ref tasks while focusing on authorized bug bounty workflows: strict explicit `scopeHosts` guardrails, A/B/C session isolation, compact CDP network capture, scoped replay, differential authz testing, and redacted evidence packs. See [docs/BENCHMARK.md](docs/BENCHMARK.md) for the full measured two-table comparison (including OUB's output-size losses first and Playwright's built-in `500 ms` post-action settle wait disclosure).
+Reading a page is one call: `browser_read` opens the URL, waits until it has rendered and returns clean text. In the local benchmark, getting one section of a policy page took **468 bytes**; the same task through a Playwright page snapshot took 40969 bytes. All numbers, including the 5 of 25 tasks where OUB returns more, are in [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 | Capability | OUB Cookie MCP v2.1 |
 | :--- | :--- |
-| **Loopback Transport & Measured Speed** | Persistent loopback `/ext-ws` WebSocket bridge + `browser_batch` macros. In [docs/BENCHMARK.md](docs/BENCHMARK.md) (10 reps, `--headless=new`, `64ea65d`, 4,037 TCP canary probes with 0 errors), both OUB and `@playwright/mcp 0.0.88` scored `10/10` on all 17 selector tasks and all 23 ref tasks. OUB p50 was `20-688 ms` on interactive tasks (`6 ms` / `10 ms` on local `browser_replay` / `browser_authz_diff`); note that `@playwright/mcp`'s slower click/dialog p50 (`564-2103 ms`) includes its built-in `500 ms` `waitForCompletion` settle wait (`timeouts.settle ?? 500`), whereas on non-settle tasks OUB's raw lead is `1.1x-2.2x`. |
-| **Skyvern-Style Grounding** | `browser_observe` returns stable element IDs (`o1..oN`) with `[x,y,w,h]` bounding boxes, pagination (`limit`/`cursor`), and optional **Set-of-Marks (`annotate: true`)** JPEG screenshots. |
-| **Bug Bounty Tools (24 MCP Tools Total)** | Upgraded CDP **`browser_network`** capture (explicit scope only, default-redacted), **`browser_replay`** (monotonic method-override guard, manual redirects, cross-origin credential stripping, per-host rate limit), **`browser_authz_diff`** (A/A_control/B/Anon diff, `privateMatchedFields` vs `publicMatchedFields`, optional `csrfSource` and same-origin `identityUrl`), and **`browser_evidence_pack`** (SHA-256 manifest, redacted text + `screenshot.png`). |
+| **Cheap page reading** | `browser_read`: open + wait + text in one call, `find` returns only matching sections, `offset` pages through long documents. Navigation, hidden text and form values are left out. |
+| **No setup** | `--launch-browser` opens a dedicated Chromium with the extension already installed and paired, in its own profile. It starts on the first call that needs it. |
+| **Element Grounding** | `browser_observe` returns stable element IDs (`o1..oN`) with `[x,y,w,h]` bounding boxes, pagination (`limit`/`cursor`), and optional **Set-of-Marks (`annotate: true`)** JPEG screenshots. |
+| **Bug Bounty Tools (26 MCP Tools Total)** | Upgraded CDP **`browser_network`** capture (explicit scope only, default-redacted), **`browser_replay`** (monotonic method-override guard, manual redirects, cross-origin credential stripping, per-host rate limit), **`browser_authz_diff`** (A/A_control/B/Anon diff, `privateMatchedFields` vs `publicMatchedFields`, optional `csrfSource` and same-origin `identityUrl`), and **`browser_evidence_pack`** (SHA-256 manifest, redacted text + `screenshot.png`). |
 | **REB-Lite Forensics** | Live JS **Request Lineage** (`browser_lineage`: stack frame behind `fetch`/`XHR` calls), loaded JS/Wasm inventory (`browser_sources`), and `browser_console`. |
 | **4 Live Permission Modes** | Flip live between `read-only`, `ask`, `balanced` (default), and `auto` right inside the Side Panel without restarting OpenCode. `eval`, `file-upload`, mutating/destructive HTTP replay, `scope`, and `STOP` remain human-gated with scrollable expand-before-allow confirm cards. |
 | **Hard Fail-Closed Guardrails** | Strict `scopeHosts` allowlist + permanent `PROTECTED_HOSTS` + full IANA special-purpose IPv4/IPv6 blocking, `DESTRUCTIVE_CLICK_RE`, linear `O(N)` secret/PII redaction, 128 KiB MCP budget, content withholding, and instant red `STOP` (aborts active HTTP sockets). |
@@ -37,28 +38,27 @@
 
 ---
 
-## Quick Start (Standalone -- Zero OUB Hub Required)
+## Quick Start
 
-1. **Load the Chrome/Edge extension:**
-   - Open `chrome://extensions`, enable **Developer Mode**, click **Load unpacked**, and select the `extension/` folder.
-   - Click the **OUB Cookie** toolbar icon to open the full-height Comic-Ink Side Panel.
-   - Add your authorized target host in **Vault -> Scope** (e.g. `*.acme.example`).
+One command in your MCP client, nothing to install in your everyday browser:
 
-2. **Connect OpenCode or Claude Code via stdio MCP:**
-
-```bash
-# Print ready-to-paste OpenCode config (opencode.json)
-node mcp/browser-mcp.js --print-config opencode
-
-# Print ready-to-paste Claude Code / Cursor config (.mcp.json)
-node mcp/browser-mcp.js --print-config claude
-
-# Or start the standalone loopback MCP server directly
-node mcp/browser-mcp.js --pair --port 7788
-node mcp/browser-mcp.js --standalone --port 7788 --permission balanced
+```json
+{ "mcp": { "servers": { "oub-browser": { "type": "local",
+  "command": ["node", "<path>/mcp/browser-mcp.js", "--launch-browser", "--permission", "balanced", "--scope", "app.example.com,*.example.net"] } } } }
 ```
 
-3. **Run local security & MCP verification:**
+- Needs a Chromium build once: `npx playwright install chromium`. Branded Chrome ignores `--load-extension`.
+- `--scope` lists the hosts that may be opened. `--free-browse` allows every public site instead; protected hosts stay blocked.
+- Logins stay in the dedicated profile (`~/.oub-cookie/browser/profile`). `--headless` hides the window.
+- `node mcp/browser-mcp.js --print-config opencode` (or `claude`) prints the config with the right path.
+
+### Using your own Chrome or Edge instead
+
+1. Open `chrome://extensions`, enable Developer Mode, **Load unpacked**, select `extension/`.
+2. Run `node mcp/browser-mcp.js --pair` and paste the two tokens into Side Panel > MCP/AI.
+3. Use `--standalone` instead of `--launch-browser` in the config.
+
+### Verify
 
 ```bash
 npm test
