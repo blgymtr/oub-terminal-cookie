@@ -896,8 +896,14 @@
         }
       });
       out.matches = matches;
-      const idx = [...keep].sort((a, b) => a - b);
-      lines = idx.map((i, n) => (n && i !== idx[n - 1] + 1 ? '...\n' : '') + lines[i]);
+      if (matches) {
+        const idx = [...keep].sort((a, b) => a - b);
+        lines = idx.map((i, n) => (n && i !== idx[n - 1] + 1 ? '...\n' : '') + lines[i]);
+      } else {
+        // Nothing matched: the page's own headings let the caller pick the right words without reading everything.
+        lines = lines.filter((l) => /^#{1,6} /.test(l)).slice(0, 40).map((l) => l.slice(0, 120));
+        if (lines.length) out.shown = 'headings';
+      }
     }
     const all = scrubSensitiveValues(lines.join('\n'));
     let end = Math.min(all.length, offset + maxChars);
@@ -922,6 +928,11 @@
     let cancelled = null;
     __activeWaits.set(waitKey, { cancel: (code) => { cancelled = code || 'ACTION_CANCELLED'; } });
     try {
+      const scripted = () => document.readyState !== 'complete' || Boolean(document.querySelector('script'));
+      // Only menus or nothing at all: the content itself has not been rendered.
+      const isBlank = (r) => !r.chars && (!msg.find || !collectPageLines(document.body || document.documentElement, false).lines.length);
+      let triedLen = -1;
+      let nextTry = 0;
       let last = -1;
       let since = Date.now();
       while (Date.now() - t0 < budget) {
@@ -932,11 +943,24 @@
         const quiet = Date.now() - since;
         // Nothing left to render (no scripts) or loaded long ago: do not wait. Short scripted pages are often loading screens.
         const settled = document.readyState === 'complete' && (performance.now() > 5000 || !document.querySelector('script'));
-        if (!busy && quiet >= (settled ? 0 : (len >= 400 ? 350 : 1200))) break;
+        if (!busy && quiet >= (settled ? 0 : (len >= 400 ? 350 : 1200))) {
+          if (!scripted()) break;
+          // Looks finished, but an app may still be loading its content: check what would be returned before trusting it.
+          if (len !== triedLen || Date.now() >= nextTry) {
+            const b0 = Date.now();
+            const r = buildReadPage(msg);
+            triedLen = len;
+            nextTry = Date.now() + Math.max(400, 5 * (Date.now() - b0));
+            const missed = r.matches === 0 && quiet < 2500;
+            if (!missed && !isBlank(r)) return r;
+          }
+        }
         await new Promise((r) => setTimeout(r, 100));
       }
       if (cancelled) return { ok: false, code: cancelled, error: 'read cancelled' };
-      return buildReadPage(msg);
+      const r = buildReadPage(msg);
+      if (r.ok && isBlank(r)) r.hint = 'No readable text on this page yet. It may need sign-in, or more time: call browser_read again without url.';
+      return r;
     } finally {
       __activeWaits.delete(waitKey);
     }

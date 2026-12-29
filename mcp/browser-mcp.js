@@ -190,7 +190,7 @@ export const TOOL_DEFS = Object.freeze([
       type: 'object',
       properties: {
         url: { type: 'string', description: 'http(s) URL to open first.' },
-        find: { type: 'string', description: 'Return only sections/lines containing this text; alternatives with |, e.g. "out of scope|rate limit".' },
+        find: { type: 'string', description: 'Return only sections/lines containing this text; alternatives with |, e.g. "out of scope|exclusion|ineligible". No match returns the page headings.' },
         offset: { type: 'integer', minimum: 0 },
         maxChars: { type: 'integer', minimum: 200, maximum: 40000, description: 'Default 8000.' },
         full: { type: 'boolean', description: 'Also navigation, footer and text hidden by style. Use when omittedChars or hiddenChars is large.' },

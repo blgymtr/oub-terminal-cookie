@@ -198,6 +198,9 @@ async function main() {
       '/chat': `<title>C</title><div style="height:200px;overflow:auto;display:flex;flex-direction:column-reverse"><div>${Array.from({ length: 60 }, (_, i) => `<p>Msg ${i + 1}.</p>`).join('')}</div></div>`,
       '/carousel': '<title>K</title><style>body{margin:0}</style><div style="width:300px;overflow:hidden"><div style="display:flex;transform:translateX(-100%)"><div style="flex:0 0 100%">SLIDE_ONE</div><div style="flex:0 0 100%">SLIDE_TWO</div></div></div>',
       '/hidden-frame': '<title>HF</title><p>SEEN</p><iframe style="opacity:0" srcdoc="HID1"></iframe><iframe style="position:absolute;left:-9999px" srcdoc="HID2"></iframe><iframe srcdoc="FRAME_OK"></iframe>',
+      '/late': `<title>L</title><nav>Log in</nav><div id="root"></div><script>setTimeout(() => { root.innerHTML = '<h2>Scope Exclusions</h2><p>LATE_RULE</p><h2>Rewards</h2><p>none</p>'; }, 3000)</script>`,
+      '/late-section': `<title>LS</title><p>${'intro text '.repeat(60)}</p><div id="root"></div><script>setTimeout(() => { root.innerHTML = '<h2>Out of scope</h2><p>SECTION_RULE</p>'; }, 1800)</script>`,
+      '/never': '<title>N</title><nav>Log in</nav><div id="root"></div><script>window.x = 1</script>',
       '/terms': '<title>T</title><main><h2>Rate limit</h2><p>' + 'slow down please '.repeat(40) + '</p></main><footer><h2>Out of scope</h2><p>FOOT_OOS</p></footer>',
       '/short': '<title>Short</title><p id="a">Short page</p>',
     };
@@ -303,6 +306,20 @@ async function main() {
       const k = await read({ url: at('/carousel') });
       const h = await read({ url: at('/hidden-frame') });
       return { ok: moved > 0 && b.text === a.text && b.text.includes('Rule 1.') && c.text.includes('Msg 1.') && c.text.includes('Msg 60.') && k.text.includes('SLIDE_TWO') && h.text === 'SEEN\nFRAME_OK', detail: `moved=${moved} same=${b.text === a.text} chat=${c.text.length}/${c.meta.hiddenChars} carousel=${JSON.stringify(k.text)} frames=${JSON.stringify(h.text)}` };
+    });
+    await sleep(10_500);
+    await runCase('a page that renders late is read in one call, with and without find', async () => {
+      const a = await read({ url: at('/late') });
+      const b = await read({ url: at('/late-section'), find: 'out of scope' });
+      return { ok: a.text.includes('LATE_RULE') && b.text.includes('SECTION_RULE') && a.ms < 6000 && b.ms < 5000, detail: `plain=${a.text.length}/${a.ms}ms find=${b.meta.matches}/${b.ms}ms` };
+    });
+    await runCase('no match: the headings of the page come back, so the next call can pick one', async () => {
+      const r = await read({ url: at('/late'), find: 'out of scope' });
+      return { ok: r.meta.matches === 0 && r.meta.shown === 'headings' && r.text === '## Scope Exclusions\n## Rewards' && r.ms < 8000, detail: `${JSON.stringify(r.text)} ${r.ms}ms` };
+    });
+    await runCase('a page that stays empty says so instead of looking like a finished read', async () => {
+      const r = await read({ url: at('/never') });
+      return { ok: r.text === '' && /no readable text/i.test(String(r.meta.hint)) && r.ms < 11_000, detail: `${r.meta.hint} ${r.ms}ms` };
     });
     await runCase('find looks for every alternative, not just the first one that matches', async () => {
       const r = await read({ url: at('/terms'), find: 'out of scope|rate limit' });
