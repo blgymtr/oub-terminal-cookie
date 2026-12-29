@@ -1013,18 +1013,12 @@
         if (!sameDoc) {
           return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: 'focus is inside a cross-origin iframe', frameUrl: (cur.getAttribute && cur.getAttribute('src')) || '' };
         }
-        let innerHref = '';
-        try { innerHref = (sameDoc.location && sameDoc.location.href) ? String(sameDoc.location.href) : ''; } catch {
-          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: 'inaccessible iframe location' };
-        }
-        if (depth >= MAX_DEEP_DEPTH) {
-          return { ok: false, code: 'FRAME_OUT_OF_SCOPE', reason: `max frame depth exceeded (${MAX_DEEP_DEPTH})` };
-        }
-        if (innerHref) frameUrl = innerHref;
-        curDoc = sameDoc;
-        cur = sameDoc.activeElement;
-        depth++;
-        continue;
+        return {
+          ok: false,
+          code: 'FRAME_DESCENT_REQUIRED',
+          reason: 'focus is inside a same-origin iframe',
+          frameUrl: (cur.getAttribute && cur.getAttribute('src')) || '',
+        };
       }
       if (cur.shadowRoot && cur.shadowRoot.activeElement && cur.shadowRoot.activeElement !== cur) {
         cur = cur.shadowRoot.activeElement;
@@ -1494,6 +1488,18 @@
     try {
       for (const el of queryAllDeep('iframe,frame')) iframes.push(el);
     } catch { /* ignore */ }
+    const lowTarget = target.toLowerCase();
+    if (lowTarget === 'about:srcdoc') {
+      return iframes.filter((f) => Boolean(f.hasAttribute && f.hasAttribute('srcdoc')));
+    }
+    if (lowTarget === 'about:blank') {
+      return iframes.filter((f) => {
+        let s = '';
+        try { s = (f.getAttribute && f.getAttribute('src')) || ''; } catch { s = ''; }
+        const hasSrcdoc = Boolean(f.hasAttribute && f.hasAttribute('srcdoc'));
+        return (!s && !hasSrcdoc) || s.toLowerCase() === 'about:blank';
+      });
+    }
     const exact = [];
     for (const f of iframes) {
       let src = '';

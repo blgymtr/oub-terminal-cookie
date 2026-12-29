@@ -422,6 +422,7 @@ export const TOOL_DEFS = Object.freeze([
         resourceType: { type: 'string' },
         requestId: { type: 'string' },
         cursor: { type: 'string' },
+        compact: { type: 'boolean', description: 'Default true (1 line per request: id, method, status, url, type, size). Set false or pass requestId for full headers/details.' },
         includeBody: { type: 'boolean' },
         limit: { type: 'integer', minimum: 1, maximum: 80 },
         offset: { type: 'integer', minimum: 0 },
@@ -540,6 +541,7 @@ export const TOOL_DEFS = Object.freeze([
       type: 'object',
       properties: {
         level: { type: 'string', enum: ['error', 'warn', 'log', 'exception'] },
+        compact: { type: 'boolean', description: 'Default true (1 line per console entry). Set false for full structured entries.' },
         limit: { type: 'integer', minimum: 1, maximum: 80 },
         allTabs: { type: 'boolean' },
         slot: { type: 'string', enum: ['A', 'B'] },

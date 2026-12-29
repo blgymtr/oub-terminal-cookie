@@ -1537,7 +1537,7 @@ async function cdpDescribeFrameTreeById(tabId) {
   }
   return byCdpId;
 }
-async function cdpDescribeFocusedIframe(tabId, sessionId = '', timeoutMs = 1500) {
+async function cdpDescribeFocusedIframe(tabId, sessionId = '', timeoutMs = 1500, cdpFrameId = '') {
   try {
     const target = cdpTarget(tabId, sessionId || null);
     const expr = `(() => {
@@ -1551,19 +1551,36 @@ async function cdpDescribeFocusedIframe(tabId, sessionId = '', timeoutMs = 1500)
         }
         const tag = String(cur.tagName || '').toUpperCase();
         if (tag === 'IFRAME' || tag === 'FRAME') {
-          let innerDoc = null;
-          try { innerDoc = cur.contentDocument; } catch { innerDoc = null; }
-          if (!innerDoc) return cur;
-          cur = innerDoc.activeElement;
-          hops++;
-          continue;
+          return cur;
         }
         break;
       }
       return cur;
     })()`;
+    const evalParams = { expression: expr, returnByValue: false };
+    if (cdpFrameId) {
+      let ctxId = null;
+      const ctxMap = __extContexts.get(tabId);
+      if (ctxMap) {
+        for (const c of ctxMap.values()) {
+          if (c.cdpFrameId === cdpFrameId && (c.sessionId || '') === (sessionId || '')) {
+            ctxId = c.contextId;
+            break;
+          }
+        }
+      }
+      if (!ctxId) {
+        const iso = await withTimeout(
+          chrome.debugger.sendCommand(target, 'Page.createIsolatedWorld', { frameId: cdpFrameId, worldName: 'oub-focus-probe' }),
+          Math.min(1000, timeoutMs),
+          'CDP createIsolatedWorld',
+        ).catch(() => null);
+        if (iso && Number.isInteger(iso.executionContextId)) ctxId = iso.executionContextId;
+      }
+      if (ctxId) evalParams.contextId = ctxId;
+    }
     const ev = await withTimeout(
-      chrome.debugger.sendCommand(target, 'Runtime.evaluate', { expression: expr, returnByValue: false }),
+      chrome.debugger.sendCommand(target, 'Runtime.evaluate', evalParams),
       timeoutMs,
       'CDP activeElement evaluate',
     );
@@ -1574,9 +1591,9 @@ async function cdpDescribeFocusedIframe(tabId, sessionId = '', timeoutMs = 1500)
       timeoutMs,
       'CDP DOM.describeNode',
     );
-    const cdpFrameId = desc && desc.node && desc.node.frameId ? String(desc.node.frameId) : '';
-    if (!cdpFrameId) return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'focused element has no CDP frameId' };
-    return { ok: true, cdpFrameId };
+    const nextCdpFrameId = desc && desc.node && desc.node.frameId ? String(desc.node.frameId) : '';
+    if (!nextCdpFrameId) return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'focused element has no CDP frameId' };
+    return { ok: true, cdpFrameId: nextCdpFrameId };
   } catch (e) {
     return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: String((e && e.message) || e) };
   }
@@ -1780,13 +1797,21 @@ async function collectFrameTree(tabId, cfg, op, opTimeoutMs = 2000) {
   }
   return { frames, framesById };
 }
-async function ensureFrameScript(tabId, chromeFrameId, cfg, op, opTimeoutMs = 2500, skipRectCheck = false) {
+async function ensureFrameScript(tabId, chromeFrameId, cfg, op, opTimeoutMs = 2500, skipRectCheck = false, depth = 0) {
   if (!Number.isInteger(chromeFrameId) || chromeFrameId <= 0) return { ok: true };
+  if (depth > 8) return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'max frame depth exceeded' };
   if (!chrome.webNavigation || typeof chrome.webNavigation.getFrame !== 'function') {
     return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'webNavigation.getFrame unavailable' };
   }
+  if (!__cdpAttachedTabs.has(tabId)) {
+    await cdpAttach(tabId, Math.min(1500, opTimeoutMs)).catch(() => {});
+  }
   const f = await withTimeout(chrome.webNavigation.getFrame({ tabId, frameId: chromeFrameId }), Math.min(1500, opTimeoutMs), 'webNavigation.getFrame').catch(() => null);
   if (!f) return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: `frame ${chromeFrameId} not found` };
+  if (Number.isInteger(f.parentFrameId) && f.parentFrameId > 0) {
+    const pRes = await ensureFrameScript(tabId, f.parentFrameId, cfg, op, opTimeoutMs, true, depth + 1);
+    if (!pRes || !pRes.ok) return pRes || { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'parent frame out of scope' };
+  }
   const cdpOrigins = await collectCdpOrigins(tabId);
   let parentOrigin = '';
   let parentFrame = null;
@@ -2294,14 +2319,14 @@ async function resolveFocusedState(tabId, cfg, op, actionCtx, opts = {}) {
       return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: String((e && e.message) || e) };
     }
     if (!fs || fs.ok !== true) {
-      if (fs && fs.code === 'FRAME_OUT_OF_SCOPE') {
+      if (fs && (fs.code === 'FRAME_OUT_OF_SCOPE' || fs.code === 'FRAME_DESCENT_REQUIRED')) {
         if (!__cdpAttachedTabs.has(tabId)) {
           try { await cdpAttach(tabId, 2000); } catch {
             return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: 'CDP unavailable to verify focused iframe identity' };
           }
         }
         // Resolve exact authoritative CDP frameId via DOM.describeNode -- NEVER match by src, URL, or origin!
-        const desc = await cdpDescribeFocusedIframe(tabId, curSessionId, 1500);
+        const desc = await cdpDescribeFocusedIframe(tabId, curSessionId, 1500, curCdpFrameId);
         if (!desc.ok) return desc;
         const nextCdpId = desc.cdpFrameId;
         const navMap = __frameNavState.get(tabId);
@@ -2328,7 +2353,19 @@ async function resolveFocusedState(tabId, cfg, op, actionCtx, opts = {}) {
         if (!fAuth.allow) {
           return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: fAuth.reason || 'focused iframe is out of scope' };
         }
-        const bind = await bindCdpToChromeFrame(tabId, nextCdpId, fRec.sessionId || curSessionId, 1500);
+        let bind = await bindCdpToChromeFrame(tabId, nextCdpId, fRec.sessionId || curSessionId, 1500);
+        if (!bind.ok && chrome.webNavigation && typeof chrome.webNavigation.getAllFrames === 'function' && chrome.scripting && typeof chrome.scripting.executeScript === 'function') {
+          // In-scope frame may not have content.js injected yet (e.g. direct Tab focus into a fresh same-origin/srcdoc iframe).
+          // Inject ONLY into frames whose parent is curFrameId and URL matches this already-authorized fRec.url.
+          const allFrames = (await withTimeout(chrome.webNavigation.getAllFrames({ tabId }), 1000, 'getAllFrames focus-inject').catch(() => [])) || [];
+          const candidates = allFrames.filter((rf) => rf && Number.isInteger(rf.frameId) && rf.frameId > 0 && rf.parentFrameId === curFrameId && String(rf.url || '') === String(fRec.url || ''));
+          for (const rf of candidates) {
+            await withTimeout(chrome.scripting.executeScript({ target: { tabId, frameIds: [rf.frameId] }, files: ['guards.js', 'content.js'] }), 1500, 'executeScript focused frame').catch(() => {});
+          }
+          if (candidates.length) {
+            bind = await bindCdpToChromeFrame(tabId, nextCdpId, fRec.sessionId || curSessionId, 1500);
+          }
+        }
         if (!bind.ok) {
           return { ok: false, code: 'FRAME_OUT_OF_SCOPE', error: bind.error || 'could not uniquely bind focused iframe' };
         }
@@ -2746,6 +2783,7 @@ function queryNetRing(p, tabId, cfgPolicy = null) {
 function queryConsoleRing(p, tabId) {
   const levelF = typeof p.level === 'string' ? p.level.trim().toLowerCase() : '';
   const limit = Math.max(1, Math.min(80, Number(p.limit) || 30));
+  const compact = p.compact !== false;
   const out = [];
   for (let i = __consoleRing.length - 1; i >= 0 && out.length < limit; i--) {
     const e = __consoleRing[i];
@@ -2753,7 +2791,11 @@ function queryConsoleRing(p, tabId) {
     if (levelF && e.level !== levelF) continue;
     out.push(e);
   }
-  return tagUntrusted({ ok: true, count: out.length, entries: out });
+  if (compact) {
+    const lines = out.map((e) => `[${e.level || 'log'}] ${OubG.redactSecrets(String(e.text || '')).replace(/\s+/g, ' ').slice(0, 220)}`);
+    return tagUntrusted({ ok: true, compact: true, count: lines.length, lines });
+  }
+  return tagUntrusted({ ok: true, compact: false, count: out.length, entries: out });
 }
 
 // Unified drive runner used by both Side Panel localDrive and Hub/MCP dispatched actions.
@@ -3285,8 +3327,30 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       const page = filtered.slice(offset, offset + limit);
       const hasMore = offset + page.length < filtered.length;
       const nextOffset = hasMore ? offset + page.length : null;
+      const compact = q.compact !== false && includeBody !== true;
+      if (compact) {
+        const lines = page.map((e) => {
+          const sz = Number(e.originalBytes) || 0;
+          const rt = e.resourceType || '-';
+          const st = e.status || 0;
+          return `${e.id} ${e.method || 'GET'} ${st} ${e.url || ''} ${rt} ${sz}B`;
+        });
+        return tagUntrusted({
+          ok: true,
+          compact: true,
+          total: filtered.length,
+          offset,
+          limit,
+          cursor: `c-${offset}`,
+          nextOffset,
+          nextCursor: nextOffset !== null ? `c-${nextOffset}` : null,
+          hasMore,
+          lines,
+        });
+      }
       return tagUntrusted({
         ok: true,
+        compact: false,
         total: filtered.length,
         offset,
         limit,

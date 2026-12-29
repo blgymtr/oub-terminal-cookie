@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>FAZ 5.1 Same-Origin Iframe Suite</title></head>
+<body>
+  <h2>FAZ 5.1 Iframes</h2>
+  <input id="top-trap" type="text" placeholder="top focus trap" />
+  <div id="top-log"></div>
+  <div>
+    <h4>Direct Same-Origin</h4>
+    <iframe id="direct-so" src="/faz51-so-leaf.html" style="width:460px;height:240px;border:1px solid #222;"></iframe>
+  </div>
+  <div>
+    <h4>Nested Same-Origin</h4>
+    <iframe id="nested-so" src="/faz51-so-mid.html" style="width:480px;height:280px;border:1px solid #222;"></iframe>
+  </div>
+  <div>
+    <h4>Srcdoc Same-Origin</h4>
+    <iframe id="srcdoc-so" style="width:460px;height:220px;border:1px solid #222;" srcdoc='<!doctype html><html><body>
+      <label for="sd-in">Srcdoc Input</label>
+      <input id="sd-in" type="text" placeholder="srcdoc input" />
+      <label for="sd-sel">Srcdoc Select</label>
+      <select id="sd-sel"><option value="x">X</option><option value="y">Y</option></select>
+      <form id="sd-form">
+        <label for="sd-press">Srcdoc Press</label>
+        <input id="sd-press" type="text" value="sd" />
+        <button id="sd-sub" type="submit">Go</button>
+      </form>
+      <div id="sd-state">init</div>
+      <script>
+        window.__sdState = { submitted: false, lastKey: "", lastVal: "", selected: "x" };
+        const i = document.getElementById("sd-in");
+        const s = document.getElementById("sd-sel");
+        const p = document.getElementById("sd-press");
+        const f = document.getElementById("sd-form");
+        const d = document.getElementById("sd-state");
+        function sync(){ window.__sdState.lastVal = i.value; window.__sdState.selected = s.value; d.textContent = JSON.stringify(window.__sdState); }
+        i.addEventListener("input", sync);
+        s.addEventListener("change", sync);
+        p.addEventListener("keydown", (e) => { window.__sdState.lastKey = e.key; sync(); });
+        f.addEventListener("submit", (e) => { e.preventDefault(); window.__sdState.submitted = true; sync(); });
+      </script>
+    </body></html>'></iframe>
+  </div>
+  <script>
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'steal-focus-top') {
+        const trap = document.getElementById('top-trap');
+        if (trap) trap.focus();
+      }
+    });
+  </script>
+</body>
+</html>

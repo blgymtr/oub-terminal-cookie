@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>FAZ 5.1 SO Leaf</title></head>
+<body>
+  <label for="leaf-in">Leaf Input</label>
+  <input id="leaf-in" type="text" placeholder="leaf input" />
+  <label for="leaf-sel">Leaf Select</label>
+  <select id="leaf-sel">
+    <option value="alpha">Alpha</option>
+    <option value="beta">Beta</option>
+    <option value="gamma">Gamma</option>
+  </select>
+  <form id="leaf-form">
+    <label for="leaf-press">Leaf Press</label>
+    <input id="leaf-press" type="text" value="ready" />
+    <button id="leaf-submit" type="submit">Submit Leaf</button>
+  </form>
+  <input id="leaf-steal" type="text" placeholder="steals focus on focus" />
+  <div id="leaf-state">init</div>
+  <script>
+    window.__leafState = { submitted: false, lastKey: '', lastVal: '', selected: 'alpha' };
+    const inEl = document.getElementById('leaf-in');
+    const selEl = document.getElementById('leaf-sel');
+    const pressEl = document.getElementById('leaf-press');
+    const formEl = document.getElementById('leaf-form');
+    const stealEl = document.getElementById('leaf-steal');
+    const stEl = document.getElementById('leaf-state');
+    function sync() {
+      window.__leafState.lastVal = inEl.value;
+      window.__leafState.selected = selEl.value;
+      stEl.textContent = JSON.stringify(window.__leafState);
+    }
+    inEl.addEventListener('input', sync);
+    selEl.addEventListener('change', sync);
+    pressEl.addEventListener('keydown', (e) => { window.__leafState.lastKey = e.key; sync(); });
+    formEl.addEventListener('submit', (e) => { e.preventDefault(); window.__leafState.submitted = true; sync(); });
+    stealEl.addEventListener('focus', () => {
+      try { window.top.postMessage({ type: 'steal-focus-top' }, '*'); } catch {}
+    });
+    stealEl.addEventListener('input', () => {
+      if (stealEl.value.length >= 2) {
+        try { window.top.postMessage({ type: 'steal-focus-top' }, '*'); } catch {}
+      }
+    });
+  </script>
+</body>
+</html>

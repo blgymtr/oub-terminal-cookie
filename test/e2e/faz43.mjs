@@ -350,15 +350,30 @@ async function main() {
 
     const netAll = await mcp.callTool('browser_network', { tabId, limit: 80, includeBody: false });
     const entries = (netAll.data && Array.isArray(netAll.data.entries)) ? netAll.data.entries : [];
+    const lines = (netAll.data && Array.isArray(netAll.data.lines)) ? netAll.data.lines : [];
     const idFor = (sub) => {
-      const f = entries.find((e) => String(e.url || e.path || '').includes(sub));
-      return (f && f.id) || '';
+      if (entries.length) {
+        const f = entries.find((e) => String(e.url || e.path || '').includes(sub));
+        return (f && f.id) || '';
+      }
+      const l = lines.find((line) => String(line).includes(sub));
+      return l ? String(l).split(/\s+/)[0] : '';
+    };
+    const exactPathId = (p) => {
+      if (entries.length) {
+        return entries.find((e) => String(e.path || '').split('?')[0] === p)?.id || '';
+      }
+      const l = lines.find((line) => {
+        const urlPart = String(line).split(/\s+/)[3] || '';
+        try { return new URL(urlPart).pathname === p; } catch { return urlPart.split('?')[0] === p; }
+      });
+      return l ? String(l).split(/\s+/)[0] : '';
     };
     const ids = {
       benign: idFor('/api/faz43/benign-params'),
       csrfAction: idFor('/api/faz43/csrf-action?'),
-      csrfJsonAction: entries.find((e) => String(e.path || '').split('?')[0] === '/api/faz43/csrf-action')?.id || '',
-      csrfFormAction: entries.find((e) => String(e.path || '').split('?')[0] === '/api/faz43/csrf-action-form')?.id || '',
+      csrfJsonAction: exactPathId('/api/faz43/csrf-action'),
+      csrfFormAction: exactPathId('/api/faz43/csrf-action-form'),
       mixedIdor: idFor('/api/faz43/mixed-idor'),
       reqByIdor: idFor('/api/faz43/requested-by-idor'),
       weakOnly: idFor('/api/faz43/weak-only'),

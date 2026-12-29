@@ -342,12 +342,17 @@ async function main() {
     await mcp.callTool('browser_observe', { tabId });
     await sleep(200);
 
-    // Pull captured request IDs from browser_network
+    // Pull captured request IDs from browser_network (supports default compact lines & full entries)
     const netAll = await mcp.callTool('browser_network', { tabId, limit: 80, includeBody: false });
     const entries = (netAll.data && Array.isArray(netAll.data.entries)) ? netAll.data.entries : [];
+    const lines = (netAll.data && Array.isArray(netAll.data.lines)) ? netAll.data.lines : [];
     const idFor = (sub) => {
-      const f = entries.find((e) => String(e.url || e.path || '').includes(sub));
-      return (f && f.id) || '';
+      if (entries.length) {
+        const f = entries.find((e) => String(e.url || e.path || '').includes(sub));
+        return (f && f.id) || '';
+      }
+      const l = lines.find((line) => String(line).includes(sub));
+      return l ? String(l).split(/\s+/)[0] : '';
     };
     const ids = {
       cookieNotes: idFor('/api/faz41/cookie/notes/1'),

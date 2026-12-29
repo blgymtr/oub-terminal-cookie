@@ -19,6 +19,7 @@
     "test:e2e:faz4": "node test/e2e/faz4.mjs",
     "test:e2e:faz41": "node test/e2e/faz41.mjs",
     "test:e2e:faz43": "node test/e2e/faz43.mjs",
+    "test:e2e:faz51": "node test/e2e/faz51.mjs",
     "bench:faz2": "node test/e2e/bench-faz2.mjs"
   },
   "engines": {
