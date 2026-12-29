@@ -157,7 +157,7 @@ async function runStandaloneSmoke(tmpRoot) {
     const stderr = client.stderr.trim();
     const printsToken = /token|x-qmux/i.test(stderr);
     return {
-      ok: Boolean(init && list && Array.isArray(list.tools) && list.tools.length === 24 && st.data && st.data.activeTarget === 'standalone'),
+      ok: Boolean(init && list && Array.isArray(list.tools) && list.tools.length === 25 && list.tools.some((t) => t && t.name === 'browser_recon') && st.data && st.data.activeTarget === 'standalone'),
       toolCount: list && Array.isArray(list.tools) ? list.tools.length : 0,
       mode: st.data && st.data.mode,
       activeTarget: st.data && st.data.activeTarget,
@@ -265,10 +265,14 @@ async function main() {
       });
       mcp.notify('notifications/initialized', {});
       const listRes = await mcp.request('tools/list', {});
-      return Array.isArray(listRes && listRes.tools) ? listRes.tools.length : 0;
+      const tools = Array.isArray(listRes && listRes.tools) ? listRes.tools : [];
+      if (!tools.some((t) => t && t.name === 'browser_recon')) {
+        throw new Error('Missing browser_recon in MCP tools/list');
+      }
+      return tools.length;
     });
-    if (toolCount !== 24) {
-      throw new Error(`Startup failed at step "mcpInit": Expected 24 MCP tools from stdio server, got ${toolCount}`);
+    if (toolCount !== 25) {
+      throw new Error(`Startup failed at step "mcpInit": Expected 25 MCP tools from stdio server, got ${toolCount}`);
     }
 
     const args = [

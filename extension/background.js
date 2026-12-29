@@ -902,6 +902,7 @@ async function connectExtWs(cfgIn) {
   let ws;
   try { ws = new WebSocket(wsUrl); } catch { scheduleExtWsReconnect(); return; }
   __extWs = ws;
+  let wsStateSyncChain = Promise.resolve();
   ws.addEventListener('open', async () => {
     __extWsReconnectMs = 1000;
     try {
@@ -930,11 +931,14 @@ async function connectExtWs(cfgIn) {
     if (!msg || typeof msg !== 'object') return;
     if (msg.t === 'ext-hello' || msg.t === 'ext-state') {
       __extWsReady = true;
-      const c = await getCfg();
-      const tab = await getActiveTab();
-      let host = c.lastHost || '';
-      if (tab && tab.url && /^https?:\/\//i.test(tab.url)) { try { host = new URL(tab.url).hostname; } catch { /* ignore */ } }
-      await applyHubStatePayload(c, msg, host, Boolean(tab && tab.incognito));
+      wsStateSyncChain = wsStateSyncChain.then(async () => {
+        const c = await getCfg();
+        const tab = await getActiveTab();
+        let host = c.lastHost || '';
+        if (tab && tab.url && /^https?:\/\//i.test(tab.url)) { try { host = new URL(tab.url).hostname; } catch { /* ignore */ } }
+        await applyHubStatePayload(c, msg, host, Boolean(tab && tab.incognito));
+      }).catch(() => {});
+      await wsStateSyncChain;
       if (!__extWsPingTimer) {
         __extWsPingTimer = setInterval(async () => {
           if (!__extWs || __extWs.readyState !== WebSocket.OPEN) return;
@@ -1038,17 +1042,20 @@ async function connectExtWs(cfgIn) {
       return;
     }
     if (msg.t === 'ext-policy' && msg.mcpPolicy) {
-      const cur = await getCfg();
-      const curInst = String(cur.policyInstanceId || cur.instanceId || '');
-      if (typeof msg.instanceId === 'string' && msg.instanceId && curInst && msg.instanceId !== curInst) return;
-      const curRev = Number.isInteger(cur.policyRevision) ? cur.policyRevision : 0;
-      const remRev = Number.isInteger(msg.policyRevision) ? msg.policyRevision : null;
-      if (remRev !== null && remRev < curRev) return;
-      const nextPolicy = normalizeLocalPolicy(msg.mcpPolicy, cur.mcpPolicy, cur.humanModeExplicit === true ? (cur.humanMode || (cur.mcpPolicy && cur.mcpPolicy.mode) || 'balanced') : null);
-      const polPatch = { mcpPolicy: nextPolicy, bridgeMode: msg.mcpPolicy.mode || cur.bridgeMode || 'balanced' };
-      if (remRev !== null && remRev > curRev) polPatch.policyRevision = remRev;
-      await chrome.storage.local.set(polPatch);
-      broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: nextPolicy });
+      wsStateSyncChain = wsStateSyncChain.then(async () => {
+        const cur = await getCfg();
+        const curInst = String(cur.policyInstanceId || cur.instanceId || '');
+        if (typeof msg.instanceId === 'string' && msg.instanceId && curInst && msg.instanceId !== curInst) return;
+        const curRev = Number.isInteger(cur.policyRevision) ? cur.policyRevision : 0;
+        const remRev = Number.isInteger(msg.policyRevision) ? msg.policyRevision : null;
+        if (remRev !== null && remRev < curRev) return;
+        const nextPolicy = normalizeLocalPolicy(msg.mcpPolicy, cur.mcpPolicy, cur.humanModeExplicit === true ? (cur.humanMode || (cur.mcpPolicy && cur.mcpPolicy.mode) || 'balanced') : null);
+        const polPatch = { mcpPolicy: nextPolicy, bridgeMode: msg.mcpPolicy.mode || cur.bridgeMode || 'balanced' };
+        if (remRev !== null && remRev > curRev) polPatch.policyRevision = remRev;
+        await chrome.storage.local.set(polPatch);
+        broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: nextPolicy });
+      }).catch(() => {});
+      await wsStateSyncChain;
       return;
     }
     if (msg.t === 'ext-action-cancel' && msg.id) {
@@ -1056,6 +1063,7 @@ async function connectExtWs(cfgIn) {
       return;
     }
     if (msg.t === 'ext-action' && msg.id && msg.action) {
+      await wsStateSyncChain;
       const c = await getCfg();
       executeHubAction(c, msg, true).catch(() => {});
     }
