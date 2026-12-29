@@ -3403,6 +3403,43 @@ function queryConsoleRing(p, tabId) {
 }
 
 // Unified drive runner used by both Side Panel localDrive and Hub/MCP dispatched actions.
+// Bind a target that an ancestor frame found inside a same-origin child document to its exact chromeFrameId.
+// Identity is the child's isolated-world frame token carried by the element's own window -- NEVER focus, URL, or selector re-matching.
+async function bindSameOriginChildTarget(tabId, cfg, op, rootFrameId, firstRef, reprep, opTimeoutMs = 5000) {
+  const deny = (error) => ({ ok: false, code: 'FRAME_OUT_OF_SCOPE', error });
+  const ft = await collectFrameTree(tabId, cfg, op, Math.min(2000, opTimeoutMs));
+  const framesById = ft.framesById;
+  const isDescendant = (f) => {
+    let cur = f;
+    for (let hops = 0; cur && hops < 32; hops++) {
+      if (cur.parentFrameId === rootFrameId) return true;
+      cur = framesById.get(cur.parentFrameId);
+    }
+    return false;
+  };
+  const candidates = [];
+  for (const f of framesById.values()) {
+    if (f.frameId <= 0 || !f.inScope || !isDescendant(f)) continue;
+    const inj = await ensureFrameScript(tabId, f.frameId, cfg, op, Math.min(1500, opTimeoutMs));
+    if (inj && inj.ok) candidates.push(f.frameId);
+  }
+  if (!candidates.length) return deny('target is in a child iframe that is out of scope or unavailable');
+  let ref = firstRef;
+  if (!ref.frameToken || !ref.childId) ref = await reprep();
+  if (!ref || ref.code !== 'TARGET_IN_CHILD_FRAME') return ref && ref.ok === false ? ref : deny('child iframe target changed while binding');
+  if (!ref.frameToken || !ref.childId) return deny('child iframe identity is unavailable');
+  const matches = [];
+  for (const frameId of candidates) {
+    const res = await withTimeout(chrome.scripting.executeScript({
+      target: { tabId, frameIds: [frameId] },
+      func: () => globalThis.__OUB_FRAME_TOKEN__ || '',
+    }), Math.min(1500, opTimeoutMs), 'read child frame token').catch(() => null);
+    if (res && res[0] && res[0].result === ref.frameToken) matches.push(frameId);
+  }
+  if (matches.length !== 1) return deny('could not uniquely bind the target child iframe');
+  return { ok: true, frameId: matches[0], childId: ref.childId, framesById };
+}
+
 async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
   const q = p && typeof p === 'object' ? p : {};
   const op = String(q.op || 'snapshot').trim().toLowerCase();
@@ -4382,6 +4419,16 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         ...(fid > 0 ? { inChildFrame: true } : {}),
       });
       let prep = await sendTabMessageTimed(tab.id, prepPayload(targetFrameId, localId, prepTimeout), prepOuterMs, `prep ${op}`, targetFrameId);
+      if (prep && prep.code === 'TARGET_IN_CHILD_FRAME') {
+        const rootFrameId = targetFrameId;
+        const bound = await bindSameOriginChildTarget(tab.id, cfg, op, rootFrameId, prep,
+          () => sendTabMessageTimed(tab.id, prepPayload(rootFrameId, localId, prepTimeout), prepOuterMs, `re-prep ${op}`, rootFrameId), opTimeoutMs);
+        if (!bound.ok) return bound;
+        framesById = bound.framesById;
+        targetFrameId = bound.frameId;
+        localId = bound.childId;
+        prep = await sendTabMessageTimed(tab.id, { ...prepPayload(targetFrameId, localId, prepTimeout), checkAncestors: true }, prepOuterMs, `prep child ${op}`, targetFrameId);
+      }
       // When no frameId/prefix is given and top frame reports ELEMENT_NOT_FOUND, search in-scope child frames only.
       if ((!prep || (!prep.ok && prep.code === 'ELEMENT_NOT_FOUND')) && !hasExplicitFrame && parsedId.frameId === null && (q.selector || q.label)) {
         const ft = await collectFrameTree(tab.id, cfg, op, Math.min(2000, opTimeoutMs));
@@ -4413,17 +4460,6 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       }
       if (!prep || !prep.ok) {
         return prep || { ok: false, code: 'ELEMENT_NOT_FOUND', error: `prep failed for ${op}` };
-      }
-      if (prep.inSameOriginChild === true && (op === 'fill' || op === 'clear' || op === 'type' || op === 'press')) {
-        try { await cdpAttach(tab.id, opTimeoutMs); } catch { /* handled below */ }
-        const childFocus = await resolveFocusedState(tab.id, await getCfg(), op, actionCtx, { requireEditable: op !== 'press' });
-        if (!childFocus || !childFocus.ok) return childFocus;
-        if (childFocus.frameId === targetFrameId) {
-          return { ok: false, code: 'FOCUS_MOVED', actualFrameId: childFocus.frameId, error: 'focus moved out of same-origin child iframe' };
-        }
-        targetFrameId = childFocus.frameId;
-        prep.id = childFocus.elId;
-        localId = childFocus.elId;
       }
       if (targetFrameId > 0 && framesById && (op === 'click' || op === 'rightclick' || op === 'hover' || op === 'check' || op === 'uncheck' || op === 'drag')) {
         const trans = await translateChildCoordsAndCheck(tab.id, targetFrameId, prep.x, prep.y, framesById, Math.min(2000, opTimeoutMs));

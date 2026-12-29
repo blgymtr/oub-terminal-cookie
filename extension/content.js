@@ -102,6 +102,47 @@
     __elToId.set(el, { id, gen: __oubGen });
     return id;
   }
+  // Same isolated world only (invisible to the page): lets a same-origin ancestor frame name an element in THIS frame's registry.
+  try { globalThis.__OUB_ENSURE_ID__ = ensureId; } catch { /* ignore */ }
+  // Walk from this frame up through its same-origin ancestors; every hop must be hittable (not covered) at the target point.
+  function ancestorCoverCheck(cx, cy) {
+    let x = cx;
+    let y = cy;
+    let win = window;
+    for (let hops = 0; hops < MAX_DEEP_DEPTH; hops++) {
+      let frame = null;
+      try { frame = win.frameElement; } catch { frame = null; }
+      if (!frame) return { ok: true };
+      const doc = frame.ownerDocument;
+      if (!doc || !doc.defaultView) return { ok: false, code: 'COORDINATE_UNSAFE', error: 'could not resolve parent iframe' };
+      if (hasUnsafeTransform(frame, doc)) return { ok: false, code: 'COORDINATE_UNSAFE', error: 'transformed iframe cannot be reliably targeted' };
+      const r = frame.getBoundingClientRect();
+      const st = doc.defaultView.getComputedStyle(frame);
+      x += r.left + (Number(frame.clientLeft) || 0) + (parseFloat(st.paddingLeft) || 0);
+      y += r.top + (Number(frame.clientTop) || 0) + (parseFloat(st.paddingTop) || 0);
+      let hit = doc.elementFromPoint(x, y);
+      while (hit && hit !== frame && hit.shadowRoot) {
+        const inner = hit.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      if (hit !== frame) return { ok: false, code: 'ELEMENT_COVERED', coveredBy: shortElDesc(hit), error: `iframe is covered by ${shortElDesc(hit)}` };
+      win = doc.defaultView;
+    }
+    return { ok: false, code: 'COORDINATE_UNSAFE', error: 'iframe nesting depth exceeded' };
+  }
+  function childFrameTargetRef(el) {
+    let frameToken = '';
+    let childId = '';
+    try {
+      const win = el.ownerDocument && el.ownerDocument.defaultView;
+      if (win && typeof win.__OUB_FRAME_TOKEN__ === 'string' && typeof win.__OUB_ENSURE_ID__ === 'function') {
+        frameToken = win.__OUB_FRAME_TOKEN__;
+        childId = String(win.__OUB_ENSURE_ID__(el) || '');
+      }
+    } catch { frameToken = ''; childId = ''; }
+    return { frameToken, childId };
+  }
   function resolveRegisteredId(id) {
     const key = String(id || '');
     const rec = __elRegistry.get(key);
@@ -1371,6 +1412,11 @@
           if (el.isConnected === false) {
             return { ok: false, code: 'STALE_ELEMENT', hint: 'Call browser_observe again', error: 'element detached' };
           }
+          // Keyboard/text targets inside a same-origin child document are prepared by that frame itself.
+          // Report the element's own identity BEFORE any focus/scroll side effect; never infer it from focus or URL.
+          if ((checkEditable || (op === 'press' && (msg.id || msg.selector || msg.label))) && el.ownerDocument && el.ownerDocument !== document) {
+            return { ok: false, code: 'TARGET_IN_CHILD_FRAME', ...childFrameTargetRef(el), error: 'target is inside a same-origin child iframe' };
+          }
           if (!isVisible(el)) {
             lastErr = { ok: false, code: 'ELEMENT_NOT_VISIBLE', error: 'element is not visible' };
           } else if (checkEnabled && !isEnabledEl(el)) {
@@ -1413,6 +1459,15 @@
                   continue;
                 }
               }
+              if (checkPointer && msg.checkAncestors === true) {
+                const cover = ancestorCoverCheck(cx, cy);
+                if (!cover.ok) {
+                  lastErr = cover;
+                  if (cover.code !== 'ELEMENT_COVERED' || Date.now() - t0 >= timeoutMs) return cover;
+                  await new Promise((r) => setTimeout(r, 50));
+                  continue;
+                }
+              }
               if (checkDestructive) {
                 const dTarget = destructiveReason(el);
                 const dHit = hitRes && hitRes.destructive ? hitRes.label : '';
@@ -1437,7 +1492,6 @@
                 nativeSetterOnly: tag === 'input' && NATIVE_SETTER_INPUT_TYPES.has(inputType),
                 checked: Boolean(el.checked),
                 sensitive: isSensitiveField(el),
-                inSameOriginChild: Boolean(el.ownerDocument && el.ownerDocument !== document),
                 destructive: false,
               };
               if (checkEditable) {

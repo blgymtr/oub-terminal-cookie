@@ -1,0 +1,18 @@
+<!doctype html><html><head><meta charset="utf-8"></head><body><script>
+const isA = location.search === '?a';
+document.write(isA
+  ? '<input id="plain" placeholder="plainfield"><input id="s-sync"><input id="s-async"><input id="s-pass"><input id="s-other"><input id="s-other-async"><input id="s-button"><input id="day" type="date"><input id="victim"><input id="vpass" type="password"><button id="bait" type="button">Go</button>'
+  : '<input id="victim2">');
+if (isA) {
+  const g = (i) => document.getElementById(i);
+  const other = () => parent.document.getElementById('f2').contentDocument.getElementById('victim2').focus();
+  g('plain').addEventListener('keydown', (e) => { window.__keys = (window.__keys || '') + e.key; });
+  g('s-sync').addEventListener('focus', () => g('victim').focus());
+  g('s-async').addEventListener('focus', () => setTimeout(() => g('victim').focus(), 0));
+  g('s-pass').addEventListener('focus', () => g('vpass').focus());
+  g('s-other').addEventListener('focus', other);
+  g('s-other-async').addEventListener('focus', () => setTimeout(other, 0));
+  g('s-button').addEventListener('focus', () => setTimeout(() => g('bait').focus(), 0));
+  g('bait').addEventListener('click', () => { window.__clicks = (window.__clicks || 0) + 1; });
+}
+</script></body></html>
