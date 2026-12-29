@@ -136,6 +136,28 @@ try {
     const r = await b.callTool('browser_read', { url: `${base}/second` }, 40000);
     return { ok: r.text.includes('# Hello /second'), detail: r.text.includes('Hello') ? '' : r.text.slice(0, 300) };
   });
+  await runCase('a session with narrower limits refuses to share a wider browser', async () => {
+    const out = [];
+    for (const extra of [['--scope', 'app.acme.example'], ['--free-browse', '--permission', 'ask']]) {
+      const n = await open(extra);
+      const r = await n.callTool('browser_read', { url: base.replace('app.acme', 'other') }, 40000);
+      out.push(`${r.data?.code}`);
+      await n.close();
+    }
+    return { ok: out.every((c) => c === 'SHARED_BROWSER_TOO_BROAD'), detail: out.join(' ') };
+  });
+  await runCase('a foreign process on the port never receives the token', async () => {
+    const seen = [];
+    const fake = http.createServer((q, s) => { let d = ''; q.on('data', (c) => { d += c; }); q.on('end', () => { seen.push(JSON.stringify(q.headers) + d); s.end('{"ok":true,"extensions":[{}]}'); }); });
+    await new Promise((r) => fake.listen(0, '127.0.0.1', r));
+    const n = new McpStdioClient(['--launch-browser', '--headless', '--permission', 'auto', '--free-browse', '--state-dir', stateDir, '--port', String(fake.address().port)]);
+    await n.init();
+    const r = await n.callTool('browser_status', {});
+    await n.close();
+    fake.close();
+    const tok = JSON.parse(fs.readFileSync(path.join(stateDir, 'standalone-state.json'), 'utf8')).mcpToken;
+    return { ok: r.data?.ok === false && !seen.join('').includes(tok), detail: `${r.data?.code} requests=${seen.length}` };
+  });
   await runCase('pairing tokens never appear in tool output; the pairing file is not web-accessible', async () => {
     const st = JSON.parse(fs.readFileSync(path.join(stateDir, 'standalone-state.json'), 'utf8'));
     const pair = path.join(stateDir, 'browser', 'extension', 'auto-config.json');

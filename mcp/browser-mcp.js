@@ -193,7 +193,7 @@ export const TOOL_DEFS = Object.freeze([
         find: { type: 'string', description: 'Return only sections/lines containing this text; alternatives with |, e.g. "out of scope|rate limit".' },
         offset: { type: 'integer', minimum: 0 },
         maxChars: { type: 'integer', minimum: 200, maximum: 40000, description: 'Default 8000.' },
-        full: { type: 'boolean', description: 'Include navigation, header and footer.' },
+        full: { type: 'boolean', description: 'Also navigation, footer and text hidden by style. Use when omittedChars or hiddenChars is large.' },
         tabId: { type: 'integer' },
         slot: { type: 'string', enum: ['A', 'B'] },
       },
@@ -846,6 +846,16 @@ export function readScopeHostsFromFile(scopeFile, allowedDir = '') {
   }
 }
 
+const tokenProof = (token, port, nonce) => crypto.createHmac('sha256', token).update(`oub-bridge:${port}:${nonce}`).digest('hex');
+async function provesToken(port, token) {
+  const nonce = crypto.randomBytes(24).toString('hex');
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/mcp/prove`, { method: 'POST', headers: { 'x-oub-nonce': nonce }, signal: AbortSignal.timeout(2000) });
+    const j = await res.json();
+    return typeof j.proof === 'string' && safeEqual(j.proof, tokenProof(token, port, nonce));
+  } catch { return false; }
+}
+
 export function createMcpEngine({
   hubUrl = '',
   token = '',
@@ -916,12 +926,16 @@ export function createMcpEngine({
       const msg = redactText(String((e && e.message) || e)).slice(0, 240);
       if (launcher && e && e.code === 'EADDRINUSE') {
         const st = loadStandaloneState(stateFile);
-        if (st && st.mcpToken) {
+        // The process on that port must prove it already knows the token before it is ever sent there.
+        if (st && st.mcpToken && await provesToken(standalonePort, st.mcpToken)) {
           sharedConn = { hubUrl: `http://127.0.0.1:${standalonePort}`, token: st.mcpToken };
           return { ok: true, fatal: false };
         }
       }
       const isStateErr = e && e.code === 'STATE_FILE_ERROR';
+      if (launcher && e && e.code === 'EADDRINUSE') {
+        return { ok: false, fatal: false, code: 'PORT_IN_USE', error: `Port ${standalonePort} is used by another program or by a session with a different --state-dir. Pass another --port.` };
+      }
       if (isStateErr) {
         process.stderr.write(`[oub-browser-mcp] standalone state error: ${msg}\n`);
       }
@@ -929,14 +943,31 @@ export function createMcpEngine({
     }
   }
 
+  // A shared bridge applies its owner's limits, so sharing is only safe when those are not wider than this session's own.
+  function isBroaderThanOurs(st) {
+    if (st.freeBrowse === true && !freeBrowse) return true;
+    if (effectiveCeiling && (PERM_RANK[st.effectiveMode] ?? PERM_RANK.auto) > PERM_RANK[effectiveCeiling]) return true;
+    if (!scopeExplicit || freeBrowse) return false;
+    const ours = normalizeScopeHosts(scopeHosts);
+    return !(Array.isArray(st.scopeHosts) ? st.scopeHosts : ['*']).every((h) => ours.some((o) => o === h
+      || (o.startsWith('*.') && String(h).replace(/^\*\./, '').endsWith(o.slice(1)))));
+  }
+
   // --launch-browser: open the dedicated browser on the first call that needs one, and wait until its extension is connected.
   let launching = null;
   async function ensureBrowser() {
+    let refused = null;
     const connected = async () => {
       const st = await callHub({ op: 'status' });
+      if (!st || !st.ok) { if (st && st.code === 'PORT_IN_USE') refused = st; return false; }
+      if (!activeStandalone && isBroaderThanOurs(st)) {
+        refused = { ok: false, code: 'SHARED_BROWSER_TOO_BROAD', error: 'Another session with wider scope or permission owns this browser. Use a different --port and --state-dir for this one.' };
+        return false;
+      }
       return Boolean(st && Array.isArray(st.extensions) && st.extensions.length);
     };
     if (await connected()) return null;
+    if (refused) return refused;
     if (!activeStandalone) return { ok: false, code: 'NO_BROWSER', error: 'The browser belongs to another running session and is closed. Reopen it there or end that session.' };
     if (!launcher.alive()) {
       const { extToken, policyToken } = activeStandalone.tokens;
@@ -961,6 +992,7 @@ export function createMcpEngine({
       const fb = await ensureFallbackStandalone();
       if (fb.ok) conn = resolveConn();
       else if (fb.fatal) return { ok: false, code: 'STATE_FILE_ERROR', error: fb.error };
+      else if (fb.code) return { ok: false, code: fb.code, error: fb.error };
       else return { ok: false, code: 'HUB_UNREACHABLE', error: 'OUB Hub not running or run/hub.json not found. Start oub-terminal or pass --standalone / --auto-standalone.' };
     }
     if (!isLoopbackHubUrl(conn.hubUrl)) {
@@ -1826,6 +1858,13 @@ export async function startStandaloneBridge({
     if (!hostHdr || !allowedHosts.has(hostHdr)) { answer(403, { ok: false, error: 'bad host' }); return; }
     const isExtRoute = u.pathname.startsWith('/api/ext/');
     if (!isAllowedOrigin(req.headers.origin, isExtRoute)) { answer(403, { ok: false, error: 'bad origin' }); return; }
+
+    if (u.pathname === '/api/mcp/prove') {
+      const nonce = String(req.headers['x-oub-nonce'] || '');
+      if (!/^[0-9a-f]{48}$/.test(nonce)) { answer(400, { ok: false, error: 'bad nonce' }); return; }
+      answer(200, { ok: true, proof: tokenProof(mcpToken, server.address().port, nonce) });
+      return;
+    }
 
     // Separate token enforcement per route group.
     const tokHdr = String(req.headers['x-qmux-token'] || '');

@@ -718,12 +718,26 @@
     return tagUntrusted({ ok: true, url: location.href, title: document.title, headings, text: text.slice(0, 4000) });
   }
   // ---- Readable page text (browser_read): block-aware, shadow/same-origin-iframe aware, never includes form values. ----
-  const READ_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'VIDEO', 'AUDIO', 'OBJECT', 'EMBED', 'INPUT', 'TEXTAREA', 'HEAD', 'LINK', 'META']);
+  const READ_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'VIDEO', 'AUDIO', 'OBJECT', 'EMBED', 'INPUT', 'TEXTAREA', 'SELECT', 'HEAD', 'LINK', 'META']);
   const READ_MAX_NODES = 80_000;
   const READ_MAX_MS = 2_000;
-  function collectPageLines(root, skipChrome) {
+  // Common ways of hiding text with CSS. Not exhaustive: e.g. text in the background color is not detected.
+  function isStyledInvisible(el, cs, win) {
+    if (cs.opacity === '0' || cs.contentVisibility === 'hidden') return true;
+    if (/^inset\((?:50|100)%/.test(cs.clipPath) || /^circle\(0/.test(cs.clipPath)) return true;
+    if (cs.display === 'contents') return false;
+    const r = el.getBoundingClientRect();
+    if (cs.display !== 'inline' && (r.width <= 1 || r.height <= 1) && /hidden|clip/.test(cs.overflow)) return true;
+    return (r.width > 0 || r.height > 0) && (r.right + win.scrollX <= 0 || r.bottom + win.scrollY <= 0);
+  }
+  function isTextInvisible(cs) {
+    return parseFloat(cs.fontSize) < 1 || parseFloat(cs.textIndent) <= -500
+      || (/^rgba\(.*, 0\)$/.test(cs.color) && !/text/.test(cs.backgroundClip || cs.webkitBackgroundClip || ''));
+  }
+  function collectPageLines(root, full, withHidden = full) {
+    const skipChrome = !full;
     const lines = [];
-    const st = { nodes: 0, t0: Date.now(), truncated: false, unreadFrames: 0 };
+    const st = { nodes: 0, t0: Date.now(), truncated: false, unreadFrames: 0, hiddenChars: 0 };
     let cur = '';
     let prefix = '';
     const flush = () => {
@@ -766,9 +780,13 @@
         flush();
         return;
       }
-      if (tag === 'SELECT') { const o = node.selectedOptions && node.selectedOptions[0]; if (o) cur += ` ${o.text} `; return; }
-      const hidden = cs.visibility === 'hidden' || cs.visibility === 'collapse';
-      const visit = (f) => { for (const k of kidsOf(node)) { if (hidden && k.nodeType === 3) continue; walk(k, f, depth + 1); } };
+      // Editable areas hold what a person typed: treated like form values, never returned.
+      const ce = node.getAttribute && node.getAttribute('contenteditable');
+      if (role === 'textbox' || (ce !== null && ce !== undefined && ce !== 'false')) return;
+      if (!withHidden && isStyledInvisible(node, cs, win)) { st.hiddenChars += String(node.textContent || '').trim().length; return; }
+      const noText = !withHidden && isTextInvisible(cs);
+      const hidden = cs.visibility === 'hidden' || cs.visibility === 'collapse' || noText;
+      const visit = (f) => { for (const k of kidsOf(node)) { if (hidden && k.nodeType === 3) { if (noText) st.hiddenChars += String(k.nodeValue || '').trim().length; continue; } walk(k, f, depth + 1); } };
       if (cs.whiteSpace === 'pre' && !flat && !hidden && !node.firstElementChild) {
         flush();
         for (const l of String(node.textContent || '').split('\n')) if (l.trim()) lines.push(l.replace(/\s+$/, ''));
@@ -776,7 +794,7 @@
       }
       if (tag === 'TR' || role === 'row') {
         flush();
-        const cells = [...kidsOf(node)].filter((k) => k.nodeType === 1);
+        const cells = [...kidsOf(node)].filter((k) => k.nodeType === 1 || (k.nodeType === 3 && !hidden && String(k.nodeValue || '').trim()));
         const small = cells.length > 1 && cells.every((c) => String(c.textContent || '').length <= 400);
         if (small) {
           cells.forEach((c, i) => { if (i) cur += ' | '; walk(c, true, depth + 1); });
@@ -798,28 +816,33 @@
     };
     walk(root, false, 0);
     flush();
-    return { lines, truncated: st.truncated, unreadFrames: st.unreadFrames };
+    return { lines, truncated: st.truncated, unreadFrames: st.unreadFrames, hiddenChars: st.hiddenChars };
   }
   function buildReadPage(msg) {
     const maxChars = Math.max(200, Math.min(40_000, Number(msg.maxChars) || 8000));
     const offset = Math.max(0, Math.floor(Number(msg.offset) || 0));
     const body = document.body;
-    let root = body;
-    let part = 'page';
-    if (body && msg.full !== true) {
-      let best = null;
-      let bestLen = 0;
-      for (const c of document.querySelectorAll('main,[role="main"],article')) {
-        const len = isVisible(c) ? String(c.innerText || '').trim().length : 0;
-        if (len > bestLen) { best = c; bestLen = len; }
+    const terms = String(msg.find || '').toLowerCase().split('|').map((t) => t.trim()).filter(Boolean).slice(0, 10);
+    const full = msg.full === true;
+    const size = (g) => g.lines.reduce((n, l) => n + l.length + 1, 0);
+    let part = full ? 'page' : 'page-without-nav';
+    let got = body ? collectPageLines(body, full) : { lines: [], truncated: false, unreadFrames: 0, hiddenChars: 0 };
+    let omittedChars = 0;
+    if (terms.length) {
+      // A search must never miss a section because of page layout: whole page first, then navigation and footer too.
+      const hit = (g) => g.lines.some((l) => terms.some((t) => l.toLowerCase().includes(t)));
+      if (body && !full && !hit(got)) {
+        const wide = collectPageLines(body, true, false);
+        if (hit(wide)) { got = wide; part = 'page'; }
       }
-      const bodyLen = String(body.innerText || '').trim().length;
-      if (best && bestLen >= 400 && bestLen >= bodyLen * 0.4) { root = best; part = 'main'; } else part = 'page-without-nav';
+    } else if (body && !full) {
+      const pick = (sel) => { const c = [...document.querySelectorAll(sel)].filter(isVisible); return c.length === 1 ? c[0] : null; };
+      const main = pick('main,[role="main"]') || pick('article');
+      const g = main ? collectPageLines(main, false) : null;
+      if (g && size(g) >= 400 && size(g) >= size(got) * 0.6) { omittedChars = Math.max(0, size(got) - size(g)); got = g; part = 'main'; }
     }
-    const got = root ? collectPageLines(root, msg.full !== true) : { lines: [], truncated: false, unreadFrames: 0 };
     let lines = got.lines;
     const out = { ok: true, url: location.href, title: document.title, part };
-    const terms = String(msg.find || '').toLowerCase().split('|').map((t) => t.trim()).filter(Boolean).slice(0, 10);
     if (terms.length) {
       const keep = new Set();
       let matches = 0;
@@ -852,6 +875,8 @@
     if (end < all.length) out.nextOffset = end;
     if (got.truncated) out.truncated = true;
     if (got.unreadFrames) out.unreadFrames = got.unreadFrames;
+    if (got.hiddenChars) out.hiddenChars = got.hiddenChars;
+    if (omittedChars) out.omittedChars = omittedChars;
     out.text = all.slice(offset, end);
     return tagUntrusted(out);
   }
