@@ -193,7 +193,7 @@ export const TOOL_DEFS = Object.freeze([
         find: { type: 'string', description: 'Return only sections/lines containing this text; alternatives with |, e.g. "out of scope|exclusion|ineligible". No match returns the page headings.' },
         offset: { type: 'integer', minimum: 0 },
         maxChars: { type: 'integer', minimum: 200, maximum: 40000, description: 'Default 8000.' },
-        full: { type: 'boolean', description: 'Also navigation, footer and text hidden by style. Use when omittedChars or hiddenChars is large.' },
+        full: { type: 'boolean', description: 'Adds menus, footer and text hidden by style. The whole article is already returned without it; use only when omittedChars or hiddenChars is large.' },
         tabId: { type: 'integer' },
         slot: { type: 'string', enum: ['A', 'B'] },
       },

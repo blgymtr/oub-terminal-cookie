@@ -743,7 +743,7 @@
     const flush = () => {
       const t = cur.replace(/\s+/g, ' ').trim();
       cur = '';
-      if (!t) return;
+      if (!/[^\s\u200b-\u200d\u2060\ufeff]/.test(t)) return; // empty, or a loading placeholder made of invisible characters
       const line = prefix + t;
       prefix = '';
       if (lines[lines.length - 1] !== line) lines.push(line);
@@ -931,6 +931,15 @@
       const scripted = () => document.readyState !== 'complete' || Boolean(document.querySelector('script'));
       // Only menus or nothing at all: the content itself has not been rendered.
       const isBlank = (r) => !r.chars && (!msg.find || !collectPageLines(document.body || document.documentElement, false).lines.length);
+      // Menus and loading placeholders are not the content. Little real text: wait for more, longer while placeholders show.
+      const stillLoading = () => {
+        const lines = document.body ? collectPageLines(document.body, false).lines : [];
+        const letters = lines.join('').replace(/[^\p{L}\p{N}]/gu, '').length;
+        if (letters >= 200) return false;
+        const placeholder = [...document.querySelectorAll('[class*="skeleton" i],[class*="shimmer" i],[role="progressbar"]')].some(isVisible)
+          || /(?:[\u200b-\u200d\u2060\ufeff]\s*){6}/.test(String(document.body && document.body.innerText || ''));
+        return placeholder || (performance.now() < 10_000 && Date.now() - t0 < 3000);
+      };
       let triedLen = -1;
       let nextTry = 0;
       let last = -1;
@@ -952,7 +961,7 @@
             triedLen = len;
             nextTry = Date.now() + Math.max(400, 5 * (Date.now() - b0));
             const missed = r.matches === 0 && quiet < 2500;
-            if (!missed && !isBlank(r)) return r;
+            if (!missed && !isBlank(r) && !stillLoading()) return r;
           }
         }
         await new Promise((r) => setTimeout(r, 100));

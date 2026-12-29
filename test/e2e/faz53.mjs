@@ -201,6 +201,9 @@ async function main() {
       '/late': `<title>L</title><nav>Log in</nav><div id="root"></div><script>setTimeout(() => { root.innerHTML = '<h2>Scope Exclusions</h2><p>LATE_RULE</p><h2>Rewards</h2><p>none</p>'; }, 3000)</script>`,
       '/late-section': `<title>LS</title><p>${'intro text '.repeat(60)}</p><div id="root"></div><script>setTimeout(() => { root.innerHTML = '<h2>Out of scope</h2><p>SECTION_RULE</p>'; }, 1800)</script>`,
       '/never': '<title>N</title><nav>Log in</nav><div id="root"></div><script>window.x = 1</script>',
+      '/skeleton': `<title>SK</title><a href="#c">Skip to main content</a><div>Learn more</div><div>Log in</div><nav>Scope</nav><div id="root">${'<p>&zwnj; &zwnj; &zwnj;</p>'.repeat(5)}</div><footer><ul><li>Opportunities</li><li>Security</li><li>Leaderboard</li><li>Privacy</li></ul></footer><script>setTimeout(() => { root.innerHTML = '<h2>Introduction</h2><p>SKELETON_RULE</p><h2>Scope exclusions</h2><p>EXCLUDED_RULE</p>' + '<p>policy text</p>'.repeat(40); }, 4500)</script>`,
+      '/thin-late': `<title>TL</title><div>Log in</div><div id="root"></div><footer>Privacy</footer><script>setTimeout(() => { root.innerHTML = '<p>' + 'policy text '.repeat(40) + 'THIN_RULE</p>'; }, 2500)</script>`,
+      '/thin-final': '<title>TF</title><p>Short answer: yes.</p><script>window.x = 1</script>',
       '/terms': '<title>T</title><main><h2>Rate limit</h2><p>' + 'slow down please '.repeat(40) + '</p></main><footer><h2>Out of scope</h2><p>FOOT_OOS</p></footer>',
       '/short': '<title>Short</title><p id="a">Short page</p>',
     };
@@ -320,6 +323,17 @@ async function main() {
     await runCase('a page that stays empty says so instead of looking like a finished read', async () => {
       const r = await read({ url: at('/never') });
       return { ok: r.text === '' && /no readable text/i.test(String(r.meta.hint)) && r.ms < 11_000, detail: `${r.meta.hint} ${r.ms}ms` };
+    });
+    await sleep(10_500);
+    await runCase('a page showing only menus and loading placeholders is not taken for the content', async () => {
+      const a = await read({ url: at('/skeleton'), full: true });
+      const b = await read({ url: at('/skeleton'), find: 'scope' });
+      const c = await read({ url: at('/thin-late') });
+      return { ok: a.text.includes('SKELETON_RULE') && b.text.includes('EXCLUDED_RULE') && c.text.includes('THIN_RULE') && Math.max(a.ms, b.ms, c.ms) < 7000, detail: `full=${a.text.length}/${a.ms}ms find=${b.text.length}/${b.ms}ms thin=${c.text.length}/${c.ms}ms` };
+    });
+    await runCase('a page that really is short is returned after a bounded wait', async () => {
+      const a = await read({ url: at('/thin-final') });
+      return { ok: a.text === 'Short answer: yes.' && a.ms < 4500, detail: `${a.ms}ms` };
     });
     await runCase('find looks for every alternative, not just the first one that matches', async () => {
       const r = await read({ url: at('/terms'), find: 'out of scope|rate limit' });
