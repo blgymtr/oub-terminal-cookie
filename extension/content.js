@@ -852,6 +852,32 @@
     flush();
     return { lines, truncated: st.truncated, unreadFrames: st.unreadFrames, hiddenChars: st.hiddenChars };
   }
+  // A tabbed view loads a panel only when its tab is clicked, and clicking is refused on protected hosts.
+  // Those tabs are nearly always real links, so hand the caller their URLs instead of a dead end.
+  function collectSectionLinks() {
+    const sel = '[role="tab"] a[href], a[role="tab"][href], [role="treeitem"] a[href], a[role="treeitem"][href],'
+      + ' [role="tablist"] a[href], nav a[href], [role="navigation"] a[href]';
+    const seen = new Set();
+    const out = [];
+    let here;
+    try { here = new URL(location.href); } catch { return out; }
+    for (const a of document.querySelectorAll(sel)) {
+      if (out.length >= 12) break;
+      if (!isVisible(a)) continue;
+      const text = String(a.innerText || a.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+      if (!text) continue;
+      let url;
+      try { url = new URL(a.getAttribute('href'), location.href); } catch { continue; }
+      if (url.origin !== here.origin) continue;
+      const key = url.pathname + url.search;
+      if (key === here.pathname + here.search) continue;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ text, url: key });
+    }
+    return out;
+  }
+
   function buildReadPage(msg) {
     const maxChars = Math.max(200, Math.min(40_000, Number(msg.maxChars) || 8000));
     const offset = Math.max(0, Math.floor(Number(msg.offset) || 0));
@@ -918,6 +944,11 @@
     if (got.hiddenChars) out.hiddenChars = got.hiddenChars;
     if (omittedChars) out.omittedChars = omittedChars;
     out.text = all.slice(offset, end);
+    // Only where the caller would otherwise be stuck: a tabbed view, or a search that found nothing.
+    if (document.querySelector('[role="tab"], [role="tablist"], [role="treeitem"]') || out.shown === 'headings' || out.matches === 0) {
+      const sections = collectSectionLinks();
+      if (sections.length) out.sections = sections;
+    }
     return tagUntrusted(out);
   }
   // Single-page apps render after load: wait until the visible text stops changing, bounded by settleMs.
