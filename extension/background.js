@@ -1396,7 +1396,9 @@ function parsePrefixedElementId(rawId) {
   if (!m) return { frameId: null, localId: s };
   return { frameId: Number(m[1]), localId: m[2] };
 }
-function toCompactA11yItem(it, frameId) {
+function toCompactA11yItem(it, frameId, opts = {}) {
+  const includeDetails = Boolean(opts && opts.includeDetails);
+  const includeRects = Boolean(opts && opts.includeRects);
   const rawId = String((it && it.id) || '');
   const id = frameId > 0 && rawId && !rawId.startsWith(`f${frameId}_`) ? `f${frameId}_${rawId}` : rawId;
   const state = {};
@@ -1421,6 +1423,57 @@ function toCompactA11yItem(it, frameId) {
   if (sensitive) {
     out.sensitive = true;
     if (state.valueState) out.valueState = state.valueState;
+  }
+  if (includeRects && it && Array.isArray(it.rect) && it.rect.length === 4) {
+    out.rect = it.rect;
+  }
+  if (includeDetails && it) {
+    if (typeof it.type === 'string' && it.type) out.type = it.type;
+    if (typeof it.href === 'string' && it.href) out.href = it.href;
+    if (typeof it.inViewport === 'boolean') out.inViewport = it.inViewport;
+  }
+  return out;
+}
+function formatCompactObserveLine(item, includeRects = false) {
+  const id = String((item && item.id) || '');
+  const role = String((item && (item.role || item.tag)) || 'el');
+  const sensitive = Boolean(item && item.sensitive === true);
+  const rawLabel = sensitive
+    ? String((item && item.name) || '')
+    : String((item && (item.text || item.name)) || '');
+  const cleanLabel = rawLabel.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+  const flags = [];
+  const st = item && item.state && typeof item.state === 'object' ? item.state : {};
+  if (st.disabled === true) flags.push('disabled');
+  if (st.readonly === true) flags.push('readonly');
+  if (st.required === true) flags.push('required');
+  if (st.checked === true) flags.push('checked');
+  if (st.expanded === true) flags.push('expanded=true');
+  else if (st.expanded === false) flags.push('expanded=false');
+  if (st.selected === true) flags.push('selected');
+  if (st.focused === true) flags.push('focused');
+  if (st.sensitive === true || sensitive) flags.push('sensitive');
+  if (st.valueState) flags.push(`valueState=${st.valueState}`);
+  let line = `${id} ${role}`;
+  if (cleanLabel) line += ` '${cleanLabel.replace(/'/g, '`')}'`;
+  if (flags.length) line += ` [${flags.join(' ')}]`;
+  if (includeRects && item && Array.isArray(item.rect) && item.rect.length === 4) {
+    line += ` @[${item.rect.join(',')}]`;
+  }
+  return line;
+}
+function toCompactFrameList(frames) {
+  const out = [];
+  for (const f of Array.isArray(frames) ? frames : []) {
+    if (!f || f.frameId === 0) continue;
+    if (!f.inScope) {
+      // Preserve exact minimized 4-key out-of-scope privacy contract.
+      out.push({ frameId: f.frameId, origin: f.origin, bounds: f.bounds, inScope: false });
+    } else {
+      const entry = { frameId: f.frameId, parentFrameId: f.parentFrameId, url: f.url, inScope: true };
+      if (f.bounds) entry.bounds = f.bounds;
+      out.push(entry);
+    }
   }
   return out;
 }
@@ -2584,7 +2637,7 @@ async function cdpDragBetween(tabId, x1, y1, x2, y2, timeoutMs = DEFAULT_OP_TIME
       if (drp.aborted) return drp.error;
       dropped = true;
     }
-    return { ok: true, trusted: true, method: 'cdp', html5Drag: Boolean(dragData) };
+    return { ok: true, trusted: true, method: 'cdp', ...(dragData ? { html5Drag: true } : {}) };
   } finally {
     if (onDrag) dSet.delete(onDrag);
     if (dragData && !dropped) {
@@ -3000,20 +3053,19 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       let host = '';
       try { host = OubG.normalizeHost(new URL(t.url).hostname); } catch { host = ''; }
       const prot = isProtectedHost(host);
-      return {
+      const entry = {
         id: t.id,
-        windowId: t.windowId,
         slot: t.incognito ? 'B' : 'A',
-        incognito: Boolean(t.incognito),
-        active: Boolean(t.active),
         title: prot ? '[protected host]' : String(t.title || '').slice(0, 120),
         url: prot ? '[redacted-protected]' : String(t.url).slice(0, 400),
         host: prot ? '[protected]' : host,
         inScope: isHostInScope(host, cfg),
-        protected: prot,
       };
+      if (t.active) entry.active = true;
+      if (prot) entry.protected = true;
+      return entry;
     });
-    return { ok: true, op, count: tabs.length, tabs };
+    return { ok: true, tabs };
   }
   if (op === 'tab-new') {
     const nav = OubG.validateNavUrl(q.url);
@@ -3156,6 +3208,9 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       if (isExplicitInScopeHost(u.hostname, cfg.scopeHosts)) {
         await cdpAttach(tab.id, Math.min(2000, opTimeoutMs)).catch(() => {});
       }
+      const wantDetails = q.compact === false || q.details === true;
+      const wantRects = q.includeRects === true || (wantDetails && q.includeRects !== false);
+      const isCompact = !wantDetails;
       const { frames, framesById } = await collectFrameTree(tab.id, cfg, op, Math.min(2500, opTimeoutMs));
       const reqFrameId = (q.frameId !== undefined && q.frameId !== null && q.frameId !== '') ? Number(q.frameId) : null;
       if (reqFrameId !== null) {
@@ -3187,34 +3242,59 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         ).catch(() => null);
         if (fEntry.frameId === 0 || !topSnap) topSnap = fSnap;
         if (fSnap && Array.isArray(fSnap.items)) {
-          for (const it of fSnap.items) mergedItems.push(toCompactA11yItem(it, fEntry.frameId));
+          for (const it of fSnap.items) {
+            mergedItems.push(toCompactA11yItem(it, fEntry.frameId, { includeDetails: wantDetails, includeRects: wantRects }));
+          }
         }
       }
-      const readFrameId = reqFrameId !== null ? reqFrameId : 0;
-      rd = await sendTabMessageTimed(tab.id, { type: 'oub-read' }, opTimeoutMs, 'observe read', readFrameId).catch(() => null);
+      if (wantDetails) {
+        const readFrameId = reqFrameId !== null ? reqFrameId : 0;
+        rd = await sendTabMessageTimed(tab.id, { type: 'oub-read' }, opTimeoutMs, 'observe read', readFrameId).catch(() => null);
+      }
       const baselineKey = `${tab.id}|${reqFrameId !== null ? reqFrameId : 'all'}`;
+      const pageUrl = (topSnap && topSnap.url) || tab.url;
+      const pageTitle = (topSnap && topSnap.title) || tab.title || '';
+      const compactFrames = toCompactFrameList(frames);
       if (q.diff === true) {
         const diffRes = computeObserveDiff(baselineKey, mergedItems);
-        const outDiff = tagUntrusted({
-          ok: true,
-          op: 'observe',
-          tabId: tab.id,
-          slot: tab.incognito ? 'B' : 'A',
-          url: (topSnap && topSnap.url) || tab.url,
-          title: (topSnap && topSnap.title) || tab.title || '',
-          viewport: topSnap && topSnap.viewport ? topSnap.viewport : null,
-          mode: 'diff',
-          diff: true,
-          diffBaseline: diffRes.diffBaseline,
-          added: diffRes.added,
-          removed: diffRes.removed,
-          changed: diffRes.changed,
-          unchangedCount: diffRes.unchangedCount,
-          total: mergedItems.length,
-          frames,
-        });
+        const outDiff = isCompact
+          ? tagUntrusted({
+              ok: true,
+              compact: true,
+              url: pageUrl,
+              ...(pageTitle ? { title: pageTitle } : {}),
+              frameId: reqFrameId !== null ? reqFrameId : 0,
+              mode: 'diff',
+              diff: true,
+              diffBaseline: diffRes.diffBaseline,
+              added: diffRes.added,
+              removed: diffRes.removed,
+              changed: diffRes.changed,
+              unchangedCount: diffRes.unchangedCount,
+              total: mergedItems.length,
+              ...(compactFrames.length ? { frames: compactFrames } : {}),
+            })
+          : tagUntrusted({
+              ok: true,
+              compact: false,
+              op: 'observe',
+              tabId: tab.id,
+              slot: tab.incognito ? 'B' : 'A',
+              url: pageUrl,
+              title: pageTitle,
+              viewport: topSnap && topSnap.viewport ? topSnap.viewport : null,
+              mode: 'diff',
+              diff: true,
+              diffBaseline: diffRes.diffBaseline,
+              added: diffRes.added,
+              removed: diffRes.removed,
+              changed: diffRes.changed,
+              unchangedCount: diffRes.unchangedCount,
+              total: mergedItems.length,
+              frames,
+            });
         if (q.includeNetwork === true) outDiff.recentNetwork = queryNetRing({ limit: 8, allowContent: effectiveAllowContent }, tab.id, cfg.mcpPolicy).entries;
-        if (q.includeConsole === true) outDiff.recentConsole = queryConsoleRing({ limit: 6 }, tab.id).entries;
+        if (q.includeConsole === true) outDiff.recentConsole = queryConsoleRing({ limit: 6, compact: false }, tab.id).entries;
         return outDiff;
       }
       // Always refresh baseline on full observe so subsequent diff:true compares accurately.
@@ -3226,27 +3306,46 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       const pageItems = mergedItems.slice(offset, offset + pageLimit);
       const hasMore = offset + pageItems.length < mergedItems.length;
       const nextCursor = hasMore ? `c-${offset + pageItems.length}` : null;
-      const summaryCap = effectiveAllowContent ? 800 : 300;
-      const out = tagUntrusted({
-        ok: true,
-        op: 'observe',
-        tabId: tab.id,
-        slot: tab.incognito ? 'B' : 'A',
-        url: (topSnap && topSnap.url) || tab.url,
-        title: (topSnap && topSnap.title) || tab.title || '',
-        viewport: topSnap && topSnap.viewport ? topSnap.viewport : null,
-        mode: 'snapshot',
-        frames,
-        total: mergedItems.length,
-        elementCount: mergedItems.length,
-        cursor: rawCursor || 'c-0',
-        hasMore,
-        nextCursor,
-        items: pageItems,
-        textSummary: rd && typeof rd.text === 'string' ? rd.text.slice(0, summaryCap) : '',
-      });
+      let out;
+      if (isCompact) {
+        const lines = pageItems.map((it) => formatCompactObserveLine(it, wantRects));
+        out = tagUntrusted({
+          ok: true,
+          compact: true,
+          url: pageUrl,
+          ...(pageTitle ? { title: pageTitle } : {}),
+          frameId: reqFrameId !== null ? reqFrameId : 0,
+          ...(compactFrames.length ? { frames: compactFrames } : {}),
+          total: mergedItems.length,
+          ...(offset > 0 || rawCursor ? { cursor: rawCursor || 'c-0' } : {}),
+          hasMore,
+          ...(nextCursor ? { nextCursor } : {}),
+          lines,
+        });
+      } else {
+        const summaryCap = effectiveAllowContent ? 800 : 300;
+        out = tagUntrusted({
+          ok: true,
+          compact: false,
+          op: 'observe',
+          tabId: tab.id,
+          slot: tab.incognito ? 'B' : 'A',
+          url: pageUrl,
+          title: pageTitle,
+          viewport: topSnap && topSnap.viewport ? topSnap.viewport : null,
+          mode: 'snapshot',
+          frames,
+          total: mergedItems.length,
+          elementCount: mergedItems.length,
+          cursor: rawCursor || 'c-0',
+          hasMore,
+          nextCursor,
+          items: pageItems,
+          textSummary: rd && typeof rd.text === 'string' ? rd.text.slice(0, summaryCap) : '',
+        });
+      }
       if (q.includeNetwork === true) out.recentNetwork = queryNetRing({ limit: 8, allowContent: effectiveAllowContent }, tab.id, cfg.mcpPolicy).entries;
-      if (q.includeConsole === true) out.recentConsole = queryConsoleRing({ limit: 6 }, tab.id).entries;
+      if (q.includeConsole === true) out.recentConsole = queryConsoleRing({ limit: 6, compact: false }, tab.id).entries;
       if (q.includeScreenshot) {
         const shot = await screenshotDataUrl(tab, { format: 'jpeg', quality: 78, annotate: Boolean(q.annotate) });
         if (shot && shot.ok) { out.screenshot = shot.dataUrl; out.screenshotMime = shot.mimeType; out.annotated = shot.annotated; }
@@ -3339,12 +3438,9 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
           ok: true,
           compact: true,
           total: filtered.length,
-          offset,
-          limit,
-          cursor: `c-${offset}`,
-          nextOffset,
-          nextCursor: nextOffset !== null ? `c-${nextOffset}` : null,
+          ...(offset > 0 ? { cursor: `c-${offset}` } : {}),
           hasMore,
+          ...(nextOffset !== null ? { nextCursor: `c-${nextOffset}` } : {}),
           lines,
         });
       }
@@ -3487,8 +3583,11 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
           }
         }
       }
-      const ui = await sendTabMessageTimed(tab.id, { type: 'oub-snapshot', limit: 120 }, Math.min(3000, opTimeoutMs), 'batch snapshot').catch(() => undefined);
-      return { ok: true, completed: steps.length, total: steps.length, results, ui };
+      if (q.includeSnapshot === true) {
+        const ui = await sendTabMessageTimed(tab.id, { type: 'oub-snapshot', limit: 120 }, Math.min(3000, opTimeoutMs), 'batch snapshot').catch(() => undefined);
+        return { ok: true, completed: steps.length, total: steps.length, results, ui };
+      }
+      return { ok: true, completed: steps.length, total: steps.length, results };
     }
     if (op === 'js') {
       const code = String(q.code || '');
@@ -3590,7 +3689,12 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       await cdpSendTarget(tab.id, dlg.sessionId || null, 'Page.handleJavaScriptDialog', params, opTimeoutMs);
       __openDialogs.delete(tab.id);
       pushDialogsState();
-      return tagUntrusted({ ok: true, op, accept, dialog: dlg });
+      const pubDlg = {
+        type: dlg.type,
+        message: dlg.message,
+        ...(dlg.defaultPrompt ? { defaultPrompt: dlg.defaultPrompt } : {}),
+      };
+      return tagUntrusted({ ok: true, op, accept, dialog: pubDlg });
     }
     if (op === 'resize') {
       const width = Math.max(320, Math.min(3840, Math.round(Number(q.width) || 1280)));
@@ -3725,16 +3829,18 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
             toSelector: q.toSelector || '',
             scopeHosts: Array.isArray(cfg.scopeHosts) ? cfg.scopeHosts : [],
             freeBrowse: cfg.freeBrowse === true,
+            skipSnapshot: q.includeSnapshot !== true,
           }, opTimeoutMs, `fallback dom ${op}`, targetFrameId);
-          return domRes ? { ...domRes, trusted: false, method: 'dom' } : { ok: false, trusted: false, method: 'dom', error: 'DOM fallback failed' };
+          return domRes ? { ...domRes, trusted: false, method: 'dom', ...(targetFrameId > 0 ? { frameId: targetFrameId } : {}) } : { ok: false, trusted: false, method: 'dom', error: 'DOM fallback failed' };
         }
         return { ok: false, code: (e && e.code) || 'DEBUGGER_UNAVAILABLE', trusted: false, method: 'cdp', error: String((e && e.message) || e) };
       }
-      if (op === 'click') return await cdpClickAt(tab.id, prep.x, prep.y, 'left', opTimeoutMs, actionCtx);
-      if (op === 'rightclick') return await cdpClickAt(tab.id, prep.x, prep.y, 'right', opTimeoutMs, actionCtx);
+      const withFrame = (res) => (targetFrameId > 0 && res && typeof res === 'object' && res.frameId === undefined ? { ...res, frameId: targetFrameId } : res);
+      if (op === 'click') return withFrame(await cdpClickAt(tab.id, prep.x, prep.y, 'left', opTimeoutMs, actionCtx));
+      if (op === 'rightclick') return withFrame(await cdpClickAt(tab.id, prep.x, prep.y, 'right', opTimeoutMs, actionCtx));
       if (op === 'hover') {
         const mv = await cdpCheckedSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: prep.x, y: prep.y, button: 'none', clickCount: 0 }, opTimeoutMs, actionCtx);
-        return mv.aborted ? mv.error : { ok: true, op, trusted: true, method: 'cdp' };
+        return mv.aborted ? mv.error : withFrame({ ok: true, op, trusted: true, method: 'cdp' });
       }
       if (op === 'press') {
         const hasExplicitTarget = Boolean(q.id || q.selector || q.label);
@@ -3747,16 +3853,17 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
           const dkErr = await checkDestructiveKeyFailClosed(tab.id, focus.frameId, focus.elId, normKey.spec.key, true, 1500);
           if (dkErr) return dkErr;
         }
-        return await cdpPressCombo(tab.id, q.key || 'Enter', opTimeoutMs, actionCtx);
+        const pr = await cdpPressCombo(tab.id, q.key || 'Enter', opTimeoutMs, actionCtx);
+        return focus.frameId > 0 && pr && typeof pr === 'object' && pr.frameId === undefined ? { ...pr, frameId: focus.frameId } : pr;
       }
-      if (op === 'drag') return await cdpDragBetween(tab.id, prep.x, prep.y, prep.toX, prep.toY, opTimeoutMs, actionCtx);
+      if (op === 'drag') return withFrame(await cdpDragBetween(tab.id, prep.x, prep.y, prep.toX, prep.toY, opTimeoutMs, actionCtx));
       if (op === 'check' || op === 'uncheck') {
         const want = op === 'check';
-        if (Boolean(prep.checked) === want) return { ok: true, op, changed: false, trusted: true, method: 'cdp' };
+        if (Boolean(prep.checked) === want) return withFrame({ ok: true, op, changed: false, trusted: true, method: 'cdp' });
         const cr = await cdpClickAt(tab.id, prep.x, prep.y, 'left', opTimeoutMs, actionCtx);
-        if (!cr.ok || cr.dialogOpened) return cr;
+        if (!cr.ok || cr.dialogOpened) return withFrame(cr);
         const ver = await sendTabMessageTimed(tab.id, { type: 'oub-check-value', id: prep.id, kind: 'checked', expected: want }, opTimeoutMs, 'verify checked', targetFrameId).catch(() => ({ ok: false }));
-        return ver && ver.ok ? { ok: true, op, changed: true, checked: want, trusted: true, method: 'cdp' } : { ok: false, code: 'CHECK_NOT_APPLIED', trusted: true, method: 'cdp', error: `checkbox state did not become ${want}` };
+        return ver && ver.ok ? withFrame({ ok: true, op, changed: true, checked: want, trusted: true, method: 'cdp' }) : { ok: false, code: 'CHECK_NOT_APPLIED', trusted: true, method: 'cdp', error: `checkbox state did not become ${want}` };
       }
       if (op === 'fill' || op === 'clear') {
         const val = op === 'clear' ? '' : String(q.value == null ? '' : q.value);
@@ -3779,7 +3886,7 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
         if (!ver || !ver.ok) {
           return { ok: false, code: 'FILL_NOT_APPLIED', trusted: inputTrusted, inputTrusted, method: 'execCommand', error: `${op} value did not match after atomic execCommand` };
         }
-        return { ok: true, op, trusted: inputTrusted, inputTrusted, method: 'execCommand' };
+        return withFrame({ ok: true, op, trusted: inputTrusted, inputTrusted, method: 'execCommand' });
       }
       if (op === 'type') {
         const rawVal = String(q.value == null ? '' : q.value).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
@@ -3818,7 +3925,7 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
             // Dispatch text-less CDP rawKeyDown/keyUp so Chromium never types into an unrelated focused frame.
             const kr = await cdpPressCombo(tab.id, ch === '\n' ? 'Enter' : ch, opTimeoutMs, actionCtx, { noText: true });
             if (!kr.ok) return kr;
-            if (kr.dialogOpened) return kr;
+            if (kr.dialogOpened) return withFrame(kr);
           }
           const ins = await sendTabMessageTimed(
             tab.id,
@@ -3838,9 +3945,9 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
           return { ok: false, code: 'TYPE_NOT_APPLIED', trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsTrusted: true, method: 'cdp+execCommand', error: 'typed value did not match after atomic execCommand input' };
         }
         if (anySensitive) {
-          return { ok: true, op, trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsSuppressed: true, sensitive: true, method: 'execCommand' };
+          return withFrame({ ok: true, op, trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsSuppressed: true, sensitive: true, method: 'execCommand' });
         }
-        return { ok: true, op, trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsTrusted: true, method: 'cdp+execCommand' };
+        return withFrame({ ok: true, op, trusted: lastInputTrusted, inputTrusted: lastInputTrusted, keyEventsTrusted: true, method: 'cdp+execCommand' });
       }
     }
     const actParsed = parsePrefixedElementId(q.id || '');
@@ -3868,6 +3975,7 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       toSelector: q.toSelector || '',
       scopeHosts: Array.isArray(cfg.scopeHosts) ? cfg.scopeHosts : [],
       freeBrowse: cfg.freeBrowse === true,
+      skipSnapshot: q.includeSnapshot !== true,
     });
     let actRes = await sendTabMessageTimed(tab.id, actPayload(actLocalId), opTimeoutMs, `act ${op}`, actFrameId);
     // For select with explicit selector/label and omitted frameId, probe ONLY in-scope child frames via read-only prep.
@@ -3906,6 +4014,9 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       }
     }
     if (op === 'text' && actRes && actRes.ok) tagUntrusted(actRes);
+    if (actFrameId > 0 && actRes && typeof actRes === 'object' && actRes.ok && actRes.frameId === undefined) {
+      actRes = { ...actRes, frameId: actFrameId };
+    }
     return actRes;
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) };

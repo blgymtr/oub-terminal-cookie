@@ -125,6 +125,14 @@ function markUntrusted(obj) {
   };
 }
 
+function slimDriveResult(obj) {
+  if (!obj || typeof obj !== 'object' || obj.ok !== true) return obj;
+  const out = { ...obj };
+  delete out.instanceId;
+  delete out.mcpPolicy;
+  return out;
+}
+
 function sanitizeOpenDialogs(raw) {
   if (!Array.isArray(raw)) return [];
   const out = [];
@@ -176,15 +184,18 @@ export const TOOL_DEFS = Object.freeze([
   {
     name: 'browser_observe',
     side: 'read',
-    description: 'Compound Skyvern-style page observation in one call: returns URL, title, viewport, headings, compact interactive elements (o1..oN with [x,y,w,h] rects), recent network requests with JS lineage, recent console messages, and optional JPEG/Set-of-Marks screenshot.',
+    description: 'Compact page observation in one call: returns URL, title, compact 1-line interactive elements (o1..oN / fN_oM with non-default states), optional child frames, pagination, and optional JPEG/Set-of-Marks screenshot. Set compact=false or details=true for full structured items, or includeRects=true for [x,y,w,h] rects.',
     inputSchema: {
       type: 'object',
       properties: {
         slot: { type: 'string', enum: ['A', 'B'], description: 'Target browser slot: A (normal) or B (incognito).' },
         tabId: { type: 'integer', description: 'Optional explicit tab id from browser_tabs.' },
-        limit: { type: 'integer', minimum: 1, maximum: 250, description: 'Max interactive elements (compact default).' },
+        limit: { type: 'integer', minimum: 1, maximum: 250, description: 'Max interactive elements (compact default 40).' },
         cursor: { type: 'string', description: 'Optional pagination cursor from previous browser_observe nextCursor.' },
         diff: { type: 'boolean', description: 'Return compact diff against previous observation for this tab.' },
+        compact: { type: 'boolean', description: 'Default true (1 compact line per interactive element, omitting bounding rects and verbose metadata). Set false for full legacy items array.' },
+        includeRects: { type: 'boolean', description: 'Include [x,y,w,h] bounding rects per element.' },
+        details: { type: 'boolean', description: 'Return full structured items, viewport, frames metadata, and textSummary.' },
         frameId: { type: 'string', description: 'Optional explicit in-scope frameId to observe.' },
         includeNetwork: { type: 'boolean', description: 'Include recent network request summaries.' },
         includeConsole: { type: 'boolean', description: 'Include recent console message summaries.' },
@@ -649,10 +660,11 @@ export function capJsonPayload(obj, maxBytes = MAX_RESULT_BYTES) {
     hint: 'Result exceeded 128 KiB MCP budget; narrow filter or lower limit.',
   };
   if (obj && typeof obj === 'object') {
-    for (const k of ['op', 'url', 'title', 'activeTarget', 'instanceId', 'total', 'count', 'nextOffset', 'cursor', 'nextCursor', 'hasMore', 'diff', 'diffBaseline', 'untrustedPageContent', 'contentTrust', 'securityNotice', 'error', 'code']) {
+    for (const k of ['op', 'compact', 'frameId', 'url', 'title', 'activeTarget', 'instanceId', 'total', 'count', 'nextOffset', 'cursor', 'nextCursor', 'hasMore', 'diff', 'diffBaseline', 'untrustedPageContent', 'contentTrust', 'securityNotice', 'error', 'code']) {
       if (obj[k] !== undefined) slim[k] = obj[k];
     }
     if (Array.isArray(obj.frames)) slim.frames = obj.frames.slice(0, 40);
+    if (Array.isArray(obj.lines)) slim.lines = obj.lines.slice(0, 80);
     if (Array.isArray(obj.items)) slim.items = obj.items.slice(0, 35);
     if (Array.isArray(obj.entries)) slim.entries = obj.entries.slice(0, 20);
     if (Array.isArray(obj.sources)) slim.sources = obj.sources.slice(0, 40);
@@ -994,6 +1006,9 @@ export function createMcpEngine({
           limit: args.limit,
           cursor: typeof args.cursor === 'string' ? args.cursor : undefined,
           diff: args.diff === true ? true : undefined,
+          compact: typeof args.compact === 'boolean' ? args.compact : undefined,
+          includeRects: typeof args.includeRects === 'boolean' ? args.includeRects : undefined,
+          details: args.details === true ? true : undefined,
           frameId: typeof args.frameId === 'string' ? args.frameId : undefined,
           includeNetwork: typeof args.includeNetwork === 'boolean' ? args.includeNetwork : undefined,
           includeConsole: typeof args.includeConsole === 'boolean' ? args.includeConsole : undefined,
@@ -1005,7 +1020,7 @@ export function createMcpEngine({
       });
       if (!r || !r.ok) return toolResultJson(r || { ok: false, error: 'observe failed' }, true);
       const img = r.screenshot ? parseDataUrl(r.screenshot) : null;
-      const meta = markUntrusted({ ...r });
+      const meta = markUntrusted(slimDriveResult(r));
       delete meta.screenshot;
       const content = [{ type: 'text', text: capJsonPayload(meta) }];
       if (img) content.push({ type: 'image', data: img.data, mimeType: img.mimeType });
@@ -1040,7 +1055,8 @@ export function createMcpEngine({
     if (name === 'browser_act') {
       const r = await callHub({ op: 'drive', params: { ...args, op: String(args.op || '') } });
       const opLow = String(args.op || '').toLowerCase();
-      const out = r && (opLow === 'text' || opLow === 'read' || r.dialogOpened) ? markUntrusted(r) : r;
+      const base = slimDriveResult(r);
+      const out = base && (opLow === 'text' || opLow === 'read' || base.dialogOpened) ? markUntrusted(base) : base;
       return toolResultJson(out, !r || !r.ok);
     }
 
@@ -1056,7 +1072,7 @@ export function createMcpEngine({
           tabId: args.tabId,
         },
       });
-      return toolResultJson(r, !r || !r.ok);
+      return toolResultJson(slimDriveResult(r), !r || !r.ok);
     }
 
     if (name === 'browser_wait') {
@@ -1075,7 +1091,7 @@ export function createMcpEngine({
           tabId: args.tabId,
         },
       });
-      return toolResultJson(r, !r || !r.ok);
+      return toolResultJson(slimDriveResult(r), !r || !r.ok);
     }
 
     if (name === 'browser_eval') {
@@ -1083,7 +1099,7 @@ export function createMcpEngine({
         op: 'drive',
         params: { op: 'js', code: args.code, slot: args.slot, tabId: args.tabId },
       });
-      return toolResultJson(r, !r || !r.ok);
+      return toolResultJson(slimDriveResult(r), !r || !r.ok);
     }
 
     if (name === 'browser_file_upload') {
@@ -1109,7 +1125,7 @@ export function createMcpEngine({
           tabId: args.tabId,
         },
       });
-      return toolResultJson(r, !r || !r.ok);
+      return toolResultJson(slimDriveResult(r), !r || !r.ok);
     }
 
     if (name === 'browser_handle_dialog') {
@@ -1124,7 +1140,7 @@ export function createMcpEngine({
           tabId: args.tabId,
         },
       });
-      return toolResultJson(markUntrusted(r), !r || !r.ok);
+      return toolResultJson(markUntrusted(slimDriveResult(r)), !r || !r.ok);
     }
 
     if (name === 'browser_resize') {
@@ -1134,7 +1150,7 @@ export function createMcpEngine({
         op: 'drive',
         params: { op: 'resize', width, height, slot: args.slot, tabId: args.tabId },
       });
-      return toolResultJson(r, !r || !r.ok);
+      return toolResultJson(slimDriveResult(r), !r || !r.ok);
     }
 
     if (name === 'browser_pdf') {
@@ -1175,12 +1191,12 @@ export function createMcpEngine({
       const op = map[String(args.action || 'list')];
       if (!op) return toolResultJson({ ok: false, error: 'invalid browser_tabs action' }, true);
       const r = await callHub({ op: 'drive', params: { op, url: args.url, tabId: args.tabId, slot: args.slot } });
-      return toolResultJson(r, !r || !r.ok);
+      return toolResultJson(slimDriveResult(r), !r || !r.ok);
     }
 
     if (name === 'browser_network') {
       const r = await callHub({ op: 'drive', params: { op: 'network', ...args } });
-      return toolResultJson(markUntrusted(r), !r || !r.ok);
+      return toolResultJson(markUntrusted(slimDriveResult(r)), !r || !r.ok);
     }
 
     if (name === 'browser_replay') {
@@ -1200,17 +1216,17 @@ export function createMcpEngine({
 
     if (name === 'browser_lineage') {
       const r = await callHub({ op: 'drive', params: { op: 'lineage', ...args } });
-      return toolResultJson(r, !r || !r.ok);
+      return toolResultJson(slimDriveResult(r), !r || !r.ok);
     }
 
     if (name === 'browser_console') {
       const r = await callHub({ op: 'drive', params: { op: 'console', ...args } });
-      return toolResultJson(markUntrusted(r), !r || !r.ok);
+      return toolResultJson(markUntrusted(slimDriveResult(r)), !r || !r.ok);
     }
 
     if (name === 'browser_sources') {
       const r = await callHub({ op: 'drive', params: { op: 'sources', slot: args.slot, tabId: args.tabId } });
-      return toolResultJson(r, !r || !r.ok);
+      return toolResultJson(slimDriveResult(r), !r || !r.ok);
     }
 
     if (name === 'session_vault') {

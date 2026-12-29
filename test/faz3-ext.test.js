@@ -344,8 +344,9 @@ test('FAZ3-3b: observe injects content.js ONLY into in-scope child frames, minim
     assert.equal(f9.title, undefined, 'out-of-scope frame must NOT expose title');
     assert.equal(f9.sessionId, undefined, 'out-of-scope frame must NOT expose sessionId');
 
-    // Prefixed IDs avoid collisions between frame 0 and frame 7
-    const ids = res.items.map((it) => it.id);
+    // Prefixed IDs avoid collisions between frame 0 and frame 7 (both compact default and compact:false)
+    assert.equal(res.compact, true);
+    const ids = res.lines.map((l) => String(l).split(' ')[0]);
     assert.ok(ids.includes('o1'), 'top frame item uses o1');
     assert.ok(ids.includes('f7_o1'), 'child frame 7 item uses prefixed id f7_o1');
 
@@ -501,27 +502,33 @@ test('FAZ3-4: browser_observe returns compact A11y items, paginates with cursor,
     const cfg = await h.ctx.getCfg();
     const p1 = await h.ctx.runDriveOp(cfg, { op: 'observe' }, 'hub');
     assert.equal(p1.ok, true);
+    assert.equal(p1.compact, true, 'observe must default to compact:true');
     assert.equal(p1.contentTrust, 'untrusted-page-data');
-    assert.equal(p1.items.length, 40, 'default observe limit must be 40');
+    assert.equal(p1.lines.length, 40, 'default observe limit must be 40');
     assert.equal(p1.total, 50);
     assert.equal(p1.hasMore, true);
     assert.ok(p1.nextCursor, 'nextCursor must be returned when hasMore is true');
     assert.equal(p1.recentNetwork, undefined, 'recentNetwork omitted unless includeNetwork:true');
     assert.equal(p1.recentConsole, undefined, 'recentConsole omitted unless includeConsole:true');
-    assert.ok(p1.textSummary.length <= 300, 'default textSummary must be <= 300 chars');
-    // Compact item shape preserves backward-compat tag/text/name/valueState while omitting href/rect/inViewport/type/disabled
-    assert.equal(p1.items[0].role, 'button');
-    assert.equal(p1.items[0].tag, 'button');
-    assert.equal(p1.items[0].text, 'Button 1');
-    assert.equal(p1.items[0].href, undefined);
-    assert.equal(p1.items[0].rect, undefined);
-    assert.equal(p1.items[0].inViewport, undefined);
-    assert.equal(p1.items[2].state.disabled, true);
+    assert.ok(p1.lines[0].startsWith("o1 button 'Button 1'"), `expected compact line, got: ${p1.lines[0]}`);
+    assert.ok(p1.lines[2].includes('[disabled]'), `expected disabled flag in compact line, got: ${p1.lines[2]}`);
 
     const p2 = await h.ctx.runDriveOp(cfg, { op: 'observe', cursor: p1.nextCursor }, 'hub');
-    assert.equal(p2.items.length, 10);
+    assert.equal(p2.lines.length, 10);
     assert.equal(p2.hasMore, false);
-    assert.equal(p2.nextCursor, null);
+    assert.equal(p2.nextCursor, undefined);
+
+    // Legacy compact:false returns full items array with textSummary <= 300 and bounding rects
+    const pFull = await h.ctx.runDriveOp(cfg, { op: 'observe', compact: false }, 'hub');
+    assert.equal(pFull.ok, true);
+    assert.equal(pFull.compact, false);
+    assert.equal(pFull.items.length, 40);
+    assert.ok(pFull.textSummary.length <= 300, 'legacy textSummary must be <= 300 chars');
+    assert.equal(pFull.items[0].role, 'button');
+    assert.equal(pFull.items[0].tag, 'button');
+    assert.equal(pFull.items[0].text, 'Button 1');
+    assert.deepEqual(pFull.items[0].rect, [0, 20, 80, 18]);
+    assert.equal(pFull.items[2].state.disabled, true);
 
     // Diff mode: baseline then delta
     const d0 = await h.ctx.runDriveOp(cfg, { op: 'observe', diff: true }, 'hub');
@@ -743,9 +750,11 @@ test('FAZ3-6d: toCompactA11yItem preserves explicit state.expanded:false and nes
   try {
     const res = await h.ctx.runDriveOp(await h.ctx.getCfg(), { op: 'observe' }, 'hub');
     assert.equal(res.ok, true);
-    assert.strictEqual(res.items[0].state.expanded, false, 'explicit expanded:false must be preserved');
+    assert.ok(res.lines[0].includes('expanded=false'), `explicit expanded=false must be preserved in compact line: ${res.lines[0]}`);
     const f11 = res.frames.find((f) => f.frameId === 11);
     assert.ok(f11 && f11.bounds && f11.bounds.x === 30 && f11.bounds.y === 40, 'nested frame 11 must have bounds after parent frame 5 injection');
+    const resFull = await h.ctx.runDriveOp(await h.ctx.getCfg(), { op: 'observe', compact: false }, 'hub');
+    assert.strictEqual(resFull.items[0].state.expanded, false, 'explicit expanded:false must be preserved in compact:false');
   } finally {
     h.cleanup();
   }

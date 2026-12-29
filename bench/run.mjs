@@ -30,6 +30,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const argsMap = {};
 for (let i = 2; i < process.argv.length; i++) {
   if (process.argv[i] === '--reps' && process.argv[i + 1]) argsMap.reps = Number(process.argv[++i]);
+  else if (process.argv[i] === '--out' && process.argv[i + 1]) argsMap.out = String(process.argv[++i]);
 }
 const REPS = Math.max(1, Math.min(20, Number.isFinite(argsMap.reps) ? argsMap.reps : 10));
 
@@ -200,8 +201,39 @@ function findPwRef(text, re) {
   return '';
 }
 
+function parseCompactOubLine(line) {
+  const s = String(line || '').trim();
+  if (!s) return null;
+  const sp1 = s.indexOf(' ');
+  if (sp1 <= 0) return null;
+  const id = s.slice(0, sp1);
+  let rest = s.slice(sp1 + 1).trim();
+  let role = rest;
+  const sp2 = rest.indexOf(' ');
+  if (sp2 > 0) {
+    role = rest.slice(0, sp2);
+    rest = rest.slice(sp2 + 1).trim();
+  } else {
+    rest = '';
+  }
+  let name = '';
+  if (rest.startsWith("'")) {
+    const endQ = rest.indexOf("'", 1);
+    if (endQ > 0) {
+      name = rest.slice(1, endQ);
+      rest = rest.slice(endQ + 1).trim();
+    }
+  }
+  let frameId = 0;
+  const fm = /^f(\d+)_/.exec(id);
+  if (fm) frameId = Number(fm[1]);
+  return { id, role, name, text: name, frameId };
+}
+
 function findOubId(obs, pred) {
-  const items = (obs && Array.isArray(obs.items)) ? obs.items : [];
+  const items = (obs && Array.isArray(obs.items))
+    ? obs.items
+    : ((obs && Array.isArray(obs.lines)) ? obs.lines.map(parseCompactOubLine).filter(Boolean) : []);
   const f = items.find(pred);
   return f ? f.id : '';
 }
@@ -645,7 +677,7 @@ function buildOubRefTasks(server, uploadPath, panel) {
       url: `${base}/bench/react.html`,
       run: async (m, tabId) => {
         const obs = await m.call('browser_observe', { tabId });
-        const id = findOubId(obs.json, (x) => x.tag === 'input');
+        const id = findOubId(obs.json, (x) => /react input/i.test(x.name || '') || x.role === 'textbox' || x.tag === 'input');
         if (!id) return false;
         await act(m, tabId, { op: 'fill', id, value: 'react-42' });
         return waitTruth(() => st().react === 'react-42');
@@ -667,7 +699,7 @@ function buildOubRefTasks(server, uploadPath, panel) {
       url: `${base}/bench/select.html`,
       run: async (m, tabId) => {
         const obs = await m.call('browser_observe', { tabId });
-        const id = findOubId(obs.json, (x) => x.tag === 'select');
+        const id = findOubId(obs.json, (x) => x.role === 'combobox' || x.tag === 'select');
         if (!id) return false;
         await act(m, tabId, { op: 'select', id, value: 'admin' });
         return waitTruth(() => st().select === 'admin');
@@ -690,7 +722,7 @@ function buildOubRefTasks(server, uploadPath, panel) {
       url: `${base}/bench/upload.html`,
       run: async (m, tabId) => {
         const obs = await m.call('browser_observe', { tabId });
-        const id = findOubId(obs.json, (x) => x.tag === 'input');
+        const id = findOubId(obs.json, (x) => /upload file/i.test(x.name || '') || x.role === 'textbox' || x.tag === 'input');
         if (!id) return false;
         await panel.bringToFront();
         const p = m.call('browser_file_upload', { tabId, id, files: [uploadPath] }, 20000);
@@ -781,7 +813,7 @@ function buildOubRefTasks(server, uploadPath, panel) {
       url: `${base}/bench/history-a.html`,
       run: async (m, tabId) => {
         const obs = await m.call('browser_observe', { tabId });
-        const id = findOubId(obs.json, (x) => /go b/i.test(x.text || x.name || '') || x.tag === 'a');
+        const id = findOubId(obs.json, (x) => /go to b|go b/i.test(x.text || x.name || '') || x.role === 'link' || x.tag === 'a');
         if (!id) return false;
         await act(m, tabId, { op: 'click', id });
         await waitTruth(() => st().hist === 'B');
@@ -821,7 +853,7 @@ function buildOubRefTasks(server, uploadPath, panel) {
       url: `${base}/bench/iframe-so.html`,
       run: async (m, tabId) => {
         const obs = await m.call('browser_observe', { tabId });
-        const inpId = findOubId(obs.json, (x) => (x.name || '').includes('SO Input') || (x.frameId > 0 && x.tag === 'input'));
+        const inpId = findOubId(obs.json, (x) => (x.name || '').includes('SO Input') || (x.frameId > 0 && (x.role === 'textbox' || x.tag === 'input')));
         const btnId = findOubId(obs.json, (x) => (x.text || x.name || '').includes('SO Go'));
         if (!inpId || !btnId) return false;
         await act(m, tabId, { op: 'fill', id: inpId, value: 'so-42' });
@@ -835,7 +867,7 @@ function buildOubRefTasks(server, uploadPath, panel) {
       run: async (m, tabId) => {
         await sleep(200);
         const obs = await m.call('browser_observe', { tabId });
-        const inpId = findOubId(obs.json, (x) => (x.name || '').includes('XO Input') || (x.frameId > 0 && x.tag === 'input'));
+        const inpId = findOubId(obs.json, (x) => (x.name || '').includes('XO Input') || (x.frameId > 0 && (x.role === 'textbox' || x.tag === 'input')));
         const btnId = findOubId(obs.json, (x) => (x.text || x.name || '').includes('XO Go'));
         if (!inpId || !btnId) return false;
         await act(m, tabId, { op: 'fill', id: inpId, value: 'xo-42' });
@@ -849,7 +881,7 @@ function buildOubRefTasks(server, uploadPath, panel) {
       run: async (m, tabId) => {
         await sleep(250);
         const obs = await m.call('browser_observe', { tabId });
-        const inpId = findOubId(obs.json, (x) => (x.name || '').includes('Leaf Input') || (x.frameId > 0 && x.tag === 'input'));
+        const inpId = findOubId(obs.json, (x) => (x.name || '').includes('Leaf Input') || (x.frameId > 0 && (x.role === 'textbox' || x.tag === 'input')));
         const btnId = findOubId(obs.json, (x) => (x.text || x.name || '').includes('Leaf Go'));
         if (!inpId || !btnId) return false;
         await act(m, tabId, { op: 'fill', id: inpId, value: 'nest-42' });
@@ -862,7 +894,7 @@ function buildOubRefTasks(server, uploadPath, panel) {
       url: `${base}/bench/shadow.html`,
       run: async (m, tabId) => {
         const obs = await m.call('browser_observe', { tabId });
-        const inpId = findOubId(obs.json, (x) => (x.name || '').includes('Shadow Input') || x.tag === 'input');
+        const inpId = findOubId(obs.json, (x) => (x.name || '').includes('Shadow Input') || x.role === 'textbox' || x.tag === 'input');
         const btnId = findOubId(obs.json, (x) => (x.text || x.name || '').includes('Shadow Go'));
         if (!inpId || !btnId) return false;
         await act(m, tabId, { op: 'fill', id: inpId, value: 'sh-42' });
@@ -1523,8 +1555,10 @@ async function main() {
       oubOnly,
     };
 
-    fs.mkdirSync(RESULTS_DIR, { recursive: true });
-    const outPath = path.join(RESULTS_DIR, `benchmark-${out.meta.date}.json`);
+    const outPath = argsMap.out
+      ? path.resolve(argsMap.out)
+      : path.join(RESULTS_DIR, `benchmark-${out.meta.date}.json`);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
     fs.writeFileSync(outPath, JSON.stringify(out, null, 2) + '\n', 'utf8');
     console.log(`\nSaved raw results to ${outPath}`);
     for (const [sname, sdata] of Object.entries(out.suites)) {

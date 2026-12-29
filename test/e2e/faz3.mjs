@@ -20,7 +20,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { startFixtureServer } from './server.mjs';
-import { ensurePageAndFramesReady, isSetupError, formatRunnerSummary } from './helpers.mjs';
+import { ensurePageAndFramesReady, isSetupError, formatRunnerSummary, parseObserveItems } from './helpers.mjs';
 import { startStandaloneBridge } from '../../mcp/browser-mcp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -342,7 +342,7 @@ async function main() {
         ? await mcp.callTool('browser_observe', { tabId, limit: 2, cursor: p1.data.nextCursor })
         : { isError: true, data: {} };
       const full1 = await mcp.callTool('browser_observe', { tabId });
-      const items1 = (full1.data && Array.isArray(full1.data.items)) ? full1.data.items : [];
+      const items1 = parseObserveItems(full1.data);
       const topBtn1 = items1.find((it) => (it.text || it.name) === 'Top Action' && it.role === 'button');
       const topDis = items1.find((it) => (it.text || it.name) === 'Top Disabled');
       const topIn = items1.find((it) => (it.text || it.name) === 'Top Input');
@@ -364,12 +364,13 @@ async function main() {
       const changed = (diffRes.data && Array.isArray(diffRes.data.changed)) ? diffRes.data.changed : [];
       const hasAdded = added.some((it) => String(it.text || it.name || '').includes('Dynamically Added'));
 
+      const p2Items = parseObserveItems(p2.data);
       const ok = !p1.isError && p1.data.hasMore === true && Boolean(p1.data.nextCursor)
-        && !p2.isError && Array.isArray(p2.data.items) && p2.data.items.length >= 1
+        && !p2.isError && p2Items.length >= 1
         && shapeOk && !rClickStillValid.isError && diffRes.data.mode === 'diff' && hasAdded;
       return {
         ok,
-        detail: `p1More=${p1.data?.hasMore}, p2Count=${p2.data?.items?.length}, shape=${shapeOk}, nonStale=${!rClickStillValid.isError}, diffAdded=${hasAdded}, diffChanged=${changed.length}`,
+        detail: `p1More=${p1.data?.hasMore}, p2Count=${p2Items.length}, shape=${shapeOk}, nonStale=${!rClickStillValid.isError}, diffAdded=${hasAdded}, diffChanged=${changed.length}`,
       };
     });
 
@@ -421,7 +422,7 @@ async function main() {
 
       // Password field inside OOPIF -> masked; check state reflected
       const obsXo = await mcp.callTool('browser_observe', { tabId });
-      const xoItems = (obsXo.data && obsXo.data.items) || [];
+      const xoItems = parseObserveItems(obsXo.data);
       const leakedPw = JSON.stringify(obsXo.data || {}).includes('XoSecretPw123');
       const pwItem = xoItems.find((it) => it.state && it.state.sensitive === true);
       const chkItem = xoItems.find((it) => it.role === 'checkbox');
@@ -501,7 +502,7 @@ async function main() {
     // 7. Frame navigation -> STALE_ELEMENT; mid-action redirect & nav during confirm -> refused
     await record('3g. frame-nav-stale-and-redirect', async () => {
       const obs = await mcp.callTool('browser_observe', { tabId });
-      const xoBtn = ((obs.data && obs.data.items) || []).find((it) => (it.text || it.name) === 'XO Submit');
+      const xoBtn = parseObserveItems(obs.data).find((it) => (it.text || it.name) === 'XO Submit');
       if (!xoBtn) return { ok: false, detail: 'XO Submit not found in observe' };
 
       // Navigate XO frame -> old ID must be STALE_ELEMENT

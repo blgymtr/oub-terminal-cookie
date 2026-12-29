@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { startFixtureServer } from './server.mjs';
+import { parseObserveItems } from './helpers.mjs';
 import { startStandaloneBridge } from '../../mcp/browser-mcp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -528,8 +529,8 @@ async function main() {
 
       await record('3c. slotted-shadow-btn-delete', async () => {
         const obs = await mcp.callTool('browser_observe', { tabId });
-        const items = (obs.data && Array.isArray(obs.data.items)) ? obs.data.items : [];
-        const slottedItem = items.find((it) => String(it.text || '').toLowerCase().includes('delete account') && it.tag === 'button');
+        const items = parseObserveItems(obs.data);
+        const slottedItem = items.find((it) => String(it.text || '').toLowerCase().includes('delete account') && (it.role === 'button' || it.tag === 'button'));
         const pt = await boxCenter(page.locator('#slotted-delete'));
         const rClick = slottedItem
           ? await mcp.callTool('browser_act', { op: 'click', id: slottedItem.id, tabId })

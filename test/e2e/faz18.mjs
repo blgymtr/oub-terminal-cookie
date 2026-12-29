@@ -16,7 +16,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { startFixtureServer } from './server.mjs';
-import { ensurePageAndFramesReady, isSetupError, formatRunnerSummary } from './helpers.mjs';
+import { ensurePageAndFramesReady, isSetupError, formatRunnerSummary, parseObserveItems } from './helpers.mjs';
 import { startStandaloneBridge } from '../../mcp/browser-mcp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -450,8 +450,8 @@ async function main() {
 
       await record('0d. xtext-shadow-and-cursor-ptr', async () => {
         const obs = await mcp.callTool('browser_observe', { tabId });
-        const items = (obs.data && Array.isArray(obs.data.items)) ? obs.data.items : [];
-        const xBtnItem = items.find((it) => it.name === 'btn-x-text' || (it.tag === 'button' && String(it.text || '').toLowerCase().includes('delete account')));
+        const items = parseObserveItems(obs.data);
+        const xBtnItem = items.find((it) => it.name === 'btn-x-text' || ((it.role === 'button' || it.tag === 'button') && String(it.text || '').toLowerCase().includes('delete account')));
         const labelHasDelete = Boolean(xBtnItem && String(xBtnItem.text || '').toLowerCase().includes('delete account'));
 
         const boxCenter = async (sel) => {
@@ -502,7 +502,7 @@ async function main() {
           ...findLeaks(tOtp),
           ...findLeaks(tCc),
         ];
-        const items = (obs.data && Array.isArray(obs.data.items)) ? obs.data.items : [];
+        const items = parseObserveItems(obs.data);
         const byName = (n) => items.find((it) => it.name === n);
         const pwF = byName('pw-filled');
         const pwE = byName('pw-empty');

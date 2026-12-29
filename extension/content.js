@@ -469,7 +469,7 @@
           const iv = setInterval(() => {
             const now = Date.now();
             if (cancelled) done({ ok: false, code: cancelled, error: cancelled === 'PAUSED' ? 'wait halted: STOP is active' : 'wait cancelled', waitedMs: now - t0, url: location.href });
-            else if (now - lastMut >= idleMs) done({ ok: true, matched: 'dom_idle', waitedMs: now - t0, url: location.href, title: document.title });
+            else if (now - lastMut >= idleMs) done({ ok: true, matched: 'dom_idle', waitedMs: now - t0 });
             else if (now - t0 >= timeoutMs) done({ ok: false, timeout: true, error: `dom did not settle within ${timeoutMs}ms`, waitedMs: now - t0, url: location.href });
           }, 80);
         });
@@ -492,7 +492,7 @@
       };
       while (Date.now() - t0 < timeoutMs) {
         if (cancelled) return { ok: false, code: cancelled, error: cancelled === 'PAUSED' ? 'wait halted: STOP is active' : 'wait cancelled', waitedMs: Date.now() - t0, url: location.href };
-        if (check()) return { ok: true, matched: selector || goneSelector || text || urlContains || 'ready', waitedMs: Date.now() - t0, url: location.href, title: document.title };
+        if (check()) return { ok: true, matched: selector || goneSelector || text || urlContains || 'ready', waitedMs: Date.now() - t0, ...(urlContains ? { url: location.href } : {}) };
         await new Promise((r) => {
           const t = setTimeout(r, 90);
           cancelObj.cancel = (code) => { cancelled = code || 'ACTION_CANCELLED'; clearTimeout(t); r(); };

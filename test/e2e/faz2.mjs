@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { startFixtureServer } from './server.mjs';
+import { parseObserveItems } from './helpers.mjs';
 import { startStandaloneBridge } from '../../mcp/browser-mcp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -462,7 +463,7 @@ async function main() {
 
       await record('3a. stale-fake-id-and-ambiguous', async () => {
         const obs = await mcp.callTool('browser_observe', { tabId });
-        const items = (obs.data && Array.isArray(obs.data.items)) ? obs.data.items : [];
+        const items = parseObserveItems(obs.data);
         const origItem = items.find((it) => it.name === 'btn-orig' || it.text === 'Rerender Me');
         if (!origItem) return { ok: false, detail: 'btn-orig not found in observe' };
 

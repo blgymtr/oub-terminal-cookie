@@ -88,3 +88,71 @@ export function formatRunnerSummary(results, title) {
   console.log(`Scenarios: ${passed} passed, ${failed} failed${extra} (total ${results.length})`);
   return { passed, failed, setupErrors, exitCode: (failed === 0 && setupErrors === 0) ? 0 : 1 };
 }
+
+export function parseCompactObserveLine(line) {
+  const s = String(line || '').trim();
+  if (!s) return null;
+  const sp1 = s.indexOf(' ');
+  if (sp1 <= 0) return null;
+  const id = s.slice(0, sp1);
+  let rest = s.slice(sp1 + 1).trim();
+  let role = rest;
+  const sp2 = rest.indexOf(' ');
+  if (sp2 > 0) {
+    role = rest.slice(0, sp2);
+    rest = rest.slice(sp2 + 1).trim();
+  } else {
+    rest = '';
+  }
+  let name = '';
+  if (rest.startsWith("'")) {
+    const endQ = rest.indexOf("'", 1);
+    if (endQ > 0) {
+      name = rest.slice(1, endQ);
+      rest = rest.slice(endQ + 1).trim();
+    }
+  }
+  const state = {};
+  if (rest.startsWith('[')) {
+    const endB = rest.indexOf(']', 1);
+    if (endB > 0) {
+      const inner = rest.slice(1, endB).trim();
+      for (const tok of inner ? inner.split(' ') : []) {
+        const eq = tok.indexOf('=');
+        if (eq > 0) {
+          const k = tok.slice(0, eq);
+          const v = tok.slice(eq + 1);
+          state[k] = v === 'true' ? true : (v === 'false' ? false : v);
+        } else if (tok) {
+          state[tok] = true;
+        }
+      }
+      rest = rest.slice(endB + 1).trim();
+    }
+  }
+  let rect;
+  if (rest.startsWith('@[')) {
+    const endR = rest.indexOf(']', 2);
+    if (endR > 2) {
+      const nums = rest.slice(2, endR).split(',').map(Number);
+      if (nums.length === 4 && nums.every(Number.isFinite)) rect = nums;
+    }
+  }
+  let frameId = 0;
+  const fm = /^f(\d+)_/.exec(id);
+  if (fm) frameId = Number(fm[1]);
+  const out = { id, role, name, text: state.sensitive ? '' : name, state, frameId };
+  if (state.sensitive) {
+    out.sensitive = true;
+    if (state.valueState) out.valueState = state.valueState;
+  }
+  if (rect) out.rect = rect;
+  return out;
+}
+
+export function parseObserveItems(data) {
+  if (!data || typeof data !== 'object') return [];
+  if (Array.isArray(data.items)) return data.items;
+  if (Array.isArray(data.lines)) return data.lines.map(parseCompactObserveLine).filter(Boolean);
+  return [];
+}
