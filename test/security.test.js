@@ -132,6 +132,7 @@ test('Standalone MCP server enforces read-only ceiling, 128 KiB cap, and starts 
   const expectedTools = [
     'browser_status',
     'browser_target',
+    'browser_read',
     'browser_observe',
     'browser_screenshot',
     'browser_act',

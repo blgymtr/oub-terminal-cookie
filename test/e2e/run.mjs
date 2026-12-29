@@ -157,7 +157,7 @@ async function runStandaloneSmoke(tmpRoot) {
     const stderr = client.stderr.trim();
     const printsToken = /token|x-qmux/i.test(stderr);
     return {
-      ok: Boolean(init && list && Array.isArray(list.tools) && list.tools.length === 25 && list.tools.some((t) => t && t.name === 'browser_recon') && st.data && st.data.activeTarget === 'standalone'),
+      ok: Boolean(init && list && Array.isArray(list.tools) && list.tools.length === 26 && list.tools.some((t) => t && t.name === 'browser_recon') && st.data && st.data.activeTarget === 'standalone'),
       toolCount: list && Array.isArray(list.tools) ? list.tools.length : 0,
       mode: st.data && st.data.mode,
       activeTarget: st.data && st.data.activeTarget,
