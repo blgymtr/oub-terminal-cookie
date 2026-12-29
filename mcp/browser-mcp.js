@@ -889,7 +889,9 @@ export function createMcpEngine({
 
   function resolveConn() {
     if (activeStandalone) return activeStandalone.conn();
-    if (launcher) return sharedConn;
+    // A bridge another session of ours already owns, once it has proved it knows our token.
+    if (sharedConn) return sharedConn;
+    if (launcher) return null;
     const envUrl = process.env.OUB_HUB_URL || hubUrl;
     const envTok = process.env.QMUX_TOKEN || token;
     if (envUrl && envTok) return { hubUrl: envUrl.replace(/\/+$/, ''), token: envTok };
@@ -924,16 +926,29 @@ export function createMcpEngine({
       return { ok: true, fatal: false };
     } catch (e) {
       const msg = redactText(String((e && e.message) || e)).slice(0, 240);
-      if (launcher && e && e.code === 'EADDRINUSE') {
+      if (e && e.code === 'EADDRINUSE') {
         const st = loadStandaloneState(stateFile);
         // The process on that port must prove it already knows the token before it is ever sent there.
         if (st && st.mcpToken && await provesToken(standalonePort, st.mcpToken)) {
           sharedConn = { hubUrl: `http://127.0.0.1:${standalonePort}`, token: st.mcpToken };
+          // With --launch-browser, ensureBrowser() makes this same check before every call.
+          if (!launcher) {
+            const owner = await callHub({ op: 'status' });
+            if (owner && owner.ok && isBroaderThanOurs(owner)) {
+              sharedConn = null;
+              return {
+                ok: false,
+                fatal: false,
+                code: 'SHARED_BROWSER_TOO_BROAD',
+                error: 'Another session with wider scope or permission owns this browser. Use a different --port and --state-dir.',
+              };
+            }
+          }
           return { ok: true, fatal: false };
         }
       }
       const isStateErr = e && e.code === 'STATE_FILE_ERROR';
-      if (launcher && e && e.code === 'EADDRINUSE') {
+      if (e && e.code === 'EADDRINUSE') {
         return { ok: false, fatal: false, code: 'PORT_IN_USE', error: `Port ${standalonePort} is used by another program or by a session with a different --state-dir. Pass another --port.` };
       }
       if (isStateErr) {

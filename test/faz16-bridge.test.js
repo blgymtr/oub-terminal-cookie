@@ -511,6 +511,13 @@ test('FAZ1.6-1e: --auto-standalone binds the bridge at startup so an extension c
     const init = await second.rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'faz16', version: '1' } });
     assert.ok(init && !init.error, `second session must start: ${JSON.stringify(init)}`);
     assert.equal(second.proc.exitCode, null, 'second session must stay alive');
+
+    // Staying alive is not enough: its tool calls must reach the bridge the first session owns.
+    const call = await second.rpc('tools/call', { name: 'browser_status', arguments: {} }, 20_000);
+    const body = JSON.stringify(call && call.result ? call.result : call);
+    assert.ok(!/HUB_UNREACHABLE/.test(body), `shared session must not report an unreachable hub: ${body.slice(0, 300)}`);
+    assert.ok(!/PORT_IN_USE/.test(body), `shared session must not refuse the port it shares: ${body.slice(0, 300)}`);
+    assert.match(body, /instanceId|extensions|effectiveMode|scopeHosts/, `status must come from the shared bridge: ${body.slice(0, 300)}`);
   } finally {
     for (const pr of [first, second]) {
       if (!pr) continue;
