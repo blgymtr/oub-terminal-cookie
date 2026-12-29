@@ -3302,8 +3302,9 @@ async function resolveTargetTab(p) {
     try {
       const all = await chrome.tabs.query({});
       const matching = all.filter((t) => t && t.url && /^https?:\/\//i.test(t.url) && Boolean(t.incognito) === wantIncog);
-      if (matching.length) return matching.find((t) => t.active) || matching[0];
-    } catch { /* fall through */ }
+      // Never fall back to a tab of the other account: results would silently belong to the wrong session.
+      return matching.find((t) => t.active) || matching[0] || null;
+    } catch { return null; }
   }
   return await getActiveTab();
 }
@@ -3717,7 +3718,16 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
     if (wantIncog) {
       const wins = await chrome.windows.getAll({});
       const incWin = wins.find((w) => w.incognito);
-      if (incWin) createOpts.windowId = incWin.id;
+      const allowed = await chrome.extension.isAllowedIncognitoAccess().catch(() => false);
+      const win = allowed ? (incWin || await chrome.windows.create({ incognito: true }).catch(() => null)) : null;
+      if (!win) {
+        return { ok: false, code: 'SLOT_B_UNAVAILABLE', error: 'Account B needs a separate private window, and this extension may not use one here. Nothing was opened. In a browser started with --launch-browser two accounts in one session are not supported yet: run a second server with its own --port and --state-dir for account B. In your own browser: extension details, turn on "Allow in Incognito".' };
+      }
+      createOpts.windowId = win.id;
+    } else {
+      const normal = (await chrome.windows.getAll({ windowTypes: ['normal'] })).filter((w) => !w.incognito);
+      const target = normal.find((w) => w.focused) || normal[0];
+      if (target) createOpts.windowId = target.id;
     }
     const watch = q.waitDoc === true ? watchNavigation() : null;
     try {
@@ -4177,6 +4187,7 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
       const page = filtered.slice(offset, offset + limit);
       const hasMore = offset + page.length < filtered.length;
       const nextOffset = hasMore ? offset + page.length : null;
+      const hint = scopeHosts.length ? {} : { hint: 'No scope is set, so nothing is recorded (free browsing alone does not record). Set the program hosts with browser_target set-scope; the person approves it in the side panel. Then reload the page.' };
       const compact = q.compact !== false && includeBody !== true;
       if (compact) {
         const lines = page.map((e) => {
@@ -4192,12 +4203,14 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
           ...(offset > 0 ? { cursor: `c-${offset}` } : {}),
           hasMore,
           ...(nextOffset !== null ? { nextCursor: `c-${nextOffset}` } : {}),
+          ...hint,
           lines,
         });
       }
       return tagUntrusted({
         ok: true,
         compact: false,
+        ...hint,
         total: filtered.length,
         offset,
         limit,

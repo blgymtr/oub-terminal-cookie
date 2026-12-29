@@ -158,6 +158,17 @@ try {
     const tok = JSON.parse(fs.readFileSync(path.join(stateDir, 'standalone-state.json'), 'utf8')).mcpToken;
     return { ok: r.data?.ok === false && !seen.join('').includes(tok), detail: `${r.data?.code} requests=${seen.length}` };
   });
+  await runCase('account B never opens inside the session of account A', async () => {
+    const b1 = await a.callTool('browser_read', { url: `${base}/b`, slot: 'B' });
+    const b2 = await a.callTool('browser_tabs', { action: 'new', url: `${base}/b2`, slot: 'B' });
+    const b3 = await a.callTool('browser_observe', { slot: 'B' });
+    const tabs = await a.callTool('browser_tabs', { action: 'list' });
+    return { ok: b1.data?.code === 'SLOT_B_UNAVAILABLE' && b2.data?.code === 'SLOT_B_UNAVAILABLE' && b3.data?.ok === false && !tabs.text.includes('/b'), detail: `${b1.data?.code} ${b2.data?.code} ${String(b3.data?.error).slice(0, 80)}` };
+  });
+  await runCase('without a scope the empty request list says why', async () => {
+    const r = await a.callTool('browser_network', {});
+    return { ok: r.data?.total === 0 && /scope/i.test(String(r.data?.hint)), detail: String(r.data?.hint) };
+  });
   await runCase('pairing tokens never appear in tool output; the pairing file is not web-accessible', async () => {
     const st = JSON.parse(fs.readFileSync(path.join(stateDir, 'standalone-state.json'), 'utf8'));
     const pair = path.join(stateDir, 'browser', 'extension', 'auto-config.json');
