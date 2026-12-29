@@ -728,7 +728,7 @@
   }
   // How far a scroller may still move its content: text beyond the edge but reachable by scrolling is visible text.
   function scrollReach(el, cs) {
-    return { x: cs.direction === 'rtl' ? el.scrollWidth : el.scrollLeft, y: el.scrollTop };
+    return { x: cs.direction === 'rtl' ? el.scrollWidth : el.scrollLeft, y: /column-reverse/.test(cs.flexDirection) ? el.scrollHeight : el.scrollTop };
   }
   function isTextInvisible(cs) {
     return parseFloat(cs.fontSize) < 1 || parseFloat(cs.textIndent) <= -500
@@ -752,8 +752,9 @@
     let reach = { x: 0, y: 0 };
     const isOffscreen = (node, win) => {
       const r = node.getBoundingClientRect();
+      const spill = Math.max(0, node.scrollWidth - node.clientWidth); // content wider than its box, e.g. a moved carousel track
       return r.width > 0 && r.height > 0 // an empty box says nothing about where its positioned children are
-        && (r.right + win.scrollX + reach.x <= 0 || r.bottom + win.scrollY + reach.y <= 0);
+        && (r.right + spill + win.scrollX + reach.x <= 0 || r.bottom + win.scrollY + reach.y <= 0);
     };
     const kidsOf = (el) => {
       if (el.shadowRoot) return el.shadowRoot.childNodes;
@@ -785,6 +786,7 @@
         try { body = node.contentDocument && node.contentDocument.body; } catch { body = null; }
         const r = node.getBoundingClientRect();
         if (r.width < 2 || r.height < 2 || cs.visibility === 'hidden') return;
+        if (!withHidden && (clip || isStyledInvisible(node, cs) || isOffscreen(node, win))) return;
         if (!body) { st.unreadFrames++; return; }
         flush();
         const saved = reach;
@@ -805,8 +807,8 @@
       const oldReach = reach;
       if (clip && (cs.position === 'fixed' || (cs.position === 'absolute' && clip === 'abs'))) clip = '';
       else if (clip === 'abs' && cs.position !== 'static') clip = 'fixed';
-      if (tag !== 'BODY' && tag !== 'HTML' && !cs.display.startsWith('inline') && cs.display !== 'contents' && cs.overflow !== 'visible') {
-        if (!withHidden && /hidden|clip/.test(cs.overflow)) {
+      if (!cs.display.startsWith('inline') && cs.display !== 'contents' && cs.overflow !== 'visible') {
+        if (!withHidden && tag !== 'BODY' && tag !== 'HTML' && /hidden|clip/.test(cs.overflow)) {
           const r = node.getBoundingClientRect();
           if (r.width <= 1 || r.height <= 1) clip = cs.position === 'static' && clip !== 'fixed' ? 'abs' : 'fixed';
         }

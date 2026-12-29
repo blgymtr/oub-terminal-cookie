@@ -194,6 +194,10 @@ async function main() {
       '/inner-scroll': `<title>S</title><div id="box" style="height:300px;overflow:auto">${Array.from({ length: 60 }, (_, i) => `<p>Rule ${i + 1}.</p>`).join('')}</div><div id="wide" style="width:200px;overflow:auto;white-space:nowrap"><span style="display:inline-block;width:900px">WIDE_FIRST</span><span style="display:inline-block;width:900px">WIDE_LAST</span></div><div dir="rtl" style="width:200px;overflow:auto;white-space:nowrap"><span style="display:inline-block;width:900px">RTL_FIRST</span><span style="display:inline-block;width:900px">RTL_LAST</span></div><p style="position:absolute;top:-9999px">HID1</p>`,
       '/app-shell': '<title>App</title><style>body{margin:0;overflow:hidden}</style><div style="position:fixed;inset:0;overflow:auto"><h1>Shell</h1><p>FIXED_TEXT</p></div>',
       '/zero-box': '<title>Z</title><div style="height:0;overflow:hidden">HID1<div style="position:absolute;top:20px">ESCAPES_ABS</div><div style="position:relative">HID2<div style="position:absolute;top:5px">HID3</div><div style="position:fixed;top:60px">ESCAPES_FIXED</div></div></div><div style="position:relative;height:0;overflow:hidden"><div style="position:absolute;top:5px">HID4</div></div>',
+      '/body-scroll': `<title>B</title><style>html,body{height:100%;margin:0;overflow-x:hidden}</style>${Array.from({ length: 60 }, (_, i) => `<p>Rule ${i + 1}.</p>`).join('')}`,
+      '/chat': `<title>C</title><div style="height:200px;overflow:auto;display:flex;flex-direction:column-reverse"><div>${Array.from({ length: 60 }, (_, i) => `<p>Msg ${i + 1}.</p>`).join('')}</div></div>`,
+      '/carousel': '<title>K</title><style>body{margin:0}</style><div style="width:300px;overflow:hidden"><div style="display:flex;transform:translateX(-100%)"><div style="flex:0 0 100%">SLIDE_ONE</div><div style="flex:0 0 100%">SLIDE_TWO</div></div></div>',
+      '/hidden-frame': '<title>HF</title><p>SEEN</p><iframe style="opacity:0" srcdoc="HID1"></iframe><iframe style="position:absolute;left:-9999px" srcdoc="HID2"></iframe><iframe srcdoc="FRAME_OK"></iframe>',
       '/terms': '<title>T</title><main><h2>Rate limit</h2><p>' + 'slow down please '.repeat(40) + '</p></main><footer><h2>Out of scope</h2><p>FOOT_OOS</p></footer>',
       '/short': '<title>Short</title><p id="a">Short page</p>',
     };
@@ -289,6 +293,16 @@ async function main() {
       const ok = b.text === a.text && ['Rule 1.', 'Rule 60.', 'WIDE_FIRST', 'WIDE_LAST', 'RTL_FIRST', 'RTL_LAST'].every((t) => b.text.includes(t)) && !b.text.includes('HID') && f.meta.matches === 1
         && shell.text.includes('FIXED_TEXT') && !shell.meta.hiddenChars && z.text === 'ESCAPES_ABS\nESCAPES_FIXED' && z.meta.hiddenChars === 16;
       return { ok, detail: `same=${b.text === a.text} find=${f.meta.matches} hidden=${b.meta.hiddenChars} shell=${JSON.stringify(shell.text)} zero=${JSON.stringify(z.text)}/${z.meta.hiddenChars}` };
+    });
+    await sleep(10_500);
+    await runCase('visible text stays: page scrolled through <body>, reversed chat list, moved carousel; hidden iframes stay out', async () => {
+      const a = await read({ url: at('/body-scroll') });
+      const moved = await context.pages().find((p) => p.url().endsWith('/body-scroll')).evaluate(() => { document.body.scrollTop = 99999; return document.body.scrollTop; });
+      const b = await read({ tabId: a.meta.tabId });
+      const c = await read({ url: at('/chat') });
+      const k = await read({ url: at('/carousel') });
+      const h = await read({ url: at('/hidden-frame') });
+      return { ok: moved > 0 && b.text === a.text && b.text.includes('Rule 1.') && c.text.includes('Msg 1.') && c.text.includes('Msg 60.') && k.text.includes('SLIDE_TWO') && h.text === 'SEEN\nFRAME_OK', detail: `moved=${moved} same=${b.text === a.text} chat=${c.text.length}/${c.meta.hiddenChars} carousel=${JSON.stringify(k.text)} frames=${JSON.stringify(h.text)}` };
     });
     await runCase('find looks for every alternative, not just the first one that matches', async () => {
       const r = await read({ url: at('/terms'), find: 'out of scope|rate limit' });
