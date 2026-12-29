@@ -35,6 +35,15 @@
     <pre class="confirm-preview confirm-hidden" id="confirmPreview"></pre>
   </div>
 
+  <div class="handover-bar" id="handoverBar">
+    <div class="handover-top">
+      <span class="handover-title">HUMAN HANDOVER</span>
+      <span class="handover-text" id="handoverText"></span>
+      <button class="btn ok" id="handoverDone" type="button">Done</button>
+      <button class="btn danger" id="handoverCancel" type="button">Cancel</button>
+    </div>
+  </div>
+
   <div class="approval-card" id="approvalCard">
     <div class="approval-hdr">HUMAN APPROVAL REQUIRED</div>
     <pre class="approval-diff" id="approvalText"></pre>
@@ -287,6 +296,25 @@
           <textarea id="aiPersona"></textarea>
           <div class="ctrls">
             <button class="btn primary" id="btn-save-ai" type="button">Save AI Settings</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">CAPTCHA Solver (3rd-party, optional)</span>
+          </div>
+          <div class="muted">Sends the sitekey and page URL of a detected captcha to the chosen provider. The key stays in chrome.storage.local; max 2 solver attempts per challenge, then the agent must hand over to you.</div>
+          <label class="muted" for="captchaSolverProvider">Provider</label>
+          <select id="captchaSolverProvider">
+            <option value="none">None (always hand over to the human)</option>
+            <option value="2captcha">2Captcha (https://2captcha.com)</option>
+            <option value="capsolver">CapSolver (https://api.capsolver.com)</option>
+          </select>
+          <label class="muted" for="captchaSolverKey">Solver API Key (stored locally only)</label>
+          <input id="captchaSolverKey" type="password" placeholder="Paste provider API key" autocomplete="off" />
+          <div class="ctrls">
+            <button class="btn primary" id="btn-save-captcha-solver" type="button">Save Solver</button>
+            <span id="captchaSolverStatus" class="muted"></span>
           </div>
         </div>
       </div>

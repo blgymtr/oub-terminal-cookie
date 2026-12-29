@@ -1981,6 +1981,147 @@
     return { ok: true, op: 'mail', url: location.href, subject: document.title || '', codes: [...codes].slice(0, 10), links: [...links].slice(0, 10) };
   }
 
+  // Read the SMS inbox tab: pull OTP codes from the visible message list (no network).
+  function extractSms() {
+    const bodyText = String((document.body && document.body.innerText) || '').trim();
+    const rawText = bodyText + '\n' + (document.documentElement ? document.documentElement.innerHTML.slice(0, 200000) : '');
+    const out = [];
+    const seen = new Set();
+    const push = (code) => {
+      const c = String(code || '');
+      if (!c || seen.has(c)) return;
+      seen.add(c);
+      out.push(c);
+    };
+    // 1) contextual matches (code/otp/verify/pin/passcode/kod/sifre) first, in page order
+    const ctxRe = /\b(?:code|otp|passcode|verification|verify|pin|kod|sifre)[^0-9]{0,24}(\d{4,8})\b/gi;
+    const ctxHits = [];
+    for (const m of rawText.matchAll(ctxRe)) ctxHits.push({ code: m[1], idx: Number(m.index) || 0 });
+    ctxHits.sort((a, b) => a.idx - b.idx);
+    for (const h of ctxHits) { if (out.length >= 10) break; push(h.code); }
+    // 2) standalone 6-digit groups inside lines that look like an OTP message
+    const kwRe = /(?:code|otp|passcode|verification|verify|pin|kod|sifre)/i;
+    for (const line of bodyText.split(/\r?\n/)) {
+      if (out.length >= 10) break;
+      if (!kwRe.test(line)) continue;
+      for (const m of line.matchAll(/\b(\d{4,8})\b/g)) { if (out.length >= 10) break; push(m[1]); }
+    }
+    // 3) last resort: standalone 6-digit groups anywhere in the visible text (page order)
+    if (out.length < 10) {
+      for (const m of bodyText.matchAll(/\b(\d{6})\b/g)) { if (out.length >= 10) break; push(m[1]); }
+    }
+    const text = bodyText.slice(-400);
+    return { ok: true, op: 'sms', url: location.href, title: document.title || '', codes: out.slice(0, 10), text };
+  }
+
+  // Detect a solvable CAPTCHA widget (recaptcha / hcaptcha / turnstile) on the current page.
+  function detectCaptcha() {
+    const hints = [];
+    const addHint = (h) => {
+      const s = String(h || '').slice(0, 80);
+      if (s && hints.length < 5 && hints.indexOf(s) < 0) hints.push(s);
+    };
+    let type = null;
+    let sitekey = null;
+    let invisible = false;
+    const setType = (t) => { if (!type) type = t; };
+    const widgetRules = [['.g-recaptcha', 'recaptcha'], ['.h-captcha', 'hcaptcha'], ['.cf-turnstile', 'turnstile']];
+    const scanRoot = (root, label) => {
+      for (const pair of widgetRules) {
+        let els = [];
+        try { els = Array.from(root.querySelectorAll(pair[0])); } catch { els = []; }
+        if (!els.length) continue;
+        setType(pair[1]);
+        addHint(label + ' ' + pair[0].slice(1));
+        for (const el of els) {
+          const k = el.getAttribute && el.getAttribute('data-sitekey');
+          if (k && !sitekey) sitekey = String(k).slice(0, 200);
+          const sz = el.getAttribute && el.getAttribute('data-size');
+          if (sz && String(sz).toLowerCase() === 'invisible') invisible = true;
+        }
+      }
+    };
+    scanRoot(document, 'class');
+    const frameRules = [
+      { re: /recaptcha/i, type: 'recaptcha', hint: 'iframe recaptcha' },
+      { re: /hcaptcha\.com/i, type: 'hcaptcha', hint: 'iframe hcaptcha' },
+      { re: /challenges\.cloudflare\.com/i, type: 'turnstile', hint: 'iframe turnstile' },
+    ];
+    let frames = [];
+    try { frames = Array.from(document.querySelectorAll('iframe')); } catch { frames = []; }
+    for (const fr of frames) {
+      let src = '';
+      try { src = String(fr.getAttribute('src') || fr.src || ''); } catch { src = ''; }
+      if (!src) continue;
+      for (const rule of frameRules) {
+        if (!rule.re.test(src)) continue;
+        setType(rule.type);
+        addHint(rule.hint);
+        if (/size=invisible|invisible=1/i.test(src)) invisible = true;
+        const m = src.match(/[?&](?:k|sitekey)=([A-Za-z0-9_-]{8,200})/);
+        if (m && !sitekey) sitekey = m[1];
+      }
+    }
+    // Same-origin child frames only (cross-origin access throws and is skipped).
+    for (const fr of frames) {
+      try {
+        const doc = fr.contentDocument;
+        if (doc) scanRoot(doc, 'child frame');
+      } catch { /* cross-origin or detached */ }
+    }
+    try {
+      const bodyTxt = String((document.body && document.body.innerText) || '').slice(0, 20000);
+      if (/captcha|verify you are human|are you human|robot check/i.test(bodyTxt)) {
+        addHint('page text mentions captcha/human verification');
+      }
+    } catch { /* ignore */ }
+    return {
+      ok: true,
+      op: 'captcha-detect',
+      found: Boolean(type),
+      type: type || null,
+      sitekey: sitekey || null,
+      invisible: Boolean(invisible),
+      hints: hints.slice(0, 5),
+    };
+  }
+
+  // Write a solved CAPTCHA token into the site's hidden response field (React-safe native setter).
+  function injectCaptchaToken(msg) {
+    const ctype = String((msg && msg.captchaType) || '').toLowerCase();
+    const token = typeof (msg && msg.token) === 'string' ? msg.token : '';
+    if (!token) return { ok: false, found: false, injected: false, valueLength: 0, error: 'missing captcha token' };
+    let el = null;
+    if (ctype === 'recaptcha') {
+      el = document.querySelector('textarea[name="g-recaptcha-response"]') || document.querySelector('#g-recaptcha-response');
+    } else if (ctype === 'hcaptcha') {
+      el = document.querySelector('textarea[name="h-captcha-response"]') || document.querySelector('[name="h-captcha-response"]');
+    } else if (ctype === 'turnstile') {
+      el = document.querySelector('input[name="cf-turnstile-response"]') || document.querySelector('[name="cf-turnstile-response"]');
+    } else {
+      return { ok: false, found: false, injected: false, valueLength: 0, error: 'unknown captcha type' };
+    }
+    if (!el) return { ok: false, found: false, injected: false, valueLength: 0, error: 'captcha response field not found on this page' };
+    const tag = String(el.tagName || '').toUpperCase();
+    try {
+      if (tag === 'TEXTAREA') {
+        const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+        if (proto && proto.set) proto.set.call(el, token); else el.value = token;
+      } else if (tag === 'INPUT') {
+        const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+        if (proto && proto.set) proto.set.call(el, token); else el.value = token;
+      } else {
+        el.value = token;
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    } catch {
+      return { ok: false, found: true, injected: false, valueLength: 0, error: 'could not set the captcha response value' };
+    }
+    const len = Number(el.value && el.value.length) || 0;
+    return { ok: true, injected: len > 0, found: true, valueLength: len };
+  }
+
   function isSandboxOpaqueFrame(frame) {
     if (!frame || !frame.hasAttribute) return false;
     if (!frame.hasAttribute('sandbox')) return false;
@@ -2115,6 +2256,9 @@
       return false;
     }
     if (msg.type === 'oub-mail') { sendResponse(extractMail()); return false; }
+    if (msg.type === 'oub-sms') { sendResponse(extractSms()); return false; }
+    if (msg.type === 'oub-captcha-detect') { sendResponse(detectCaptcha()); return false; }
+    if (msg.type === 'oub-captcha-inject') { sendResponse(injectCaptchaToken(msg)); return false; }
     if (msg.type === 'oub-hud') { if (msg.show === false) hideHud(); else showHud(msg.text || 'active', msg.ms); sendResponse({ ok: true }); return false; }
     if (msg.type === 'oub-snapshot') { sendResponse(buildSnapshot(msg)); return false; }
     if (msg.type === 'oub-read') { sendResponse(buildRead()); return false; }

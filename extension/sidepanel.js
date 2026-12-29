@@ -97,6 +97,7 @@
   let lastReconTabId = 0;
   let lastReconHost = '';
   let pendingConfirms = [];
+  let pendingHandovers = [];
   let activeConfirmId = null;
   let expandedConfirmId = null;
   let pendingApprovals = [];
@@ -197,6 +198,36 @@
       if (yesBtn) yesBtn.disabled = false;
     }
     bar.classList.add('show');
+  }
+
+  // FAZ 5.5 -- human handover prompts (agent paused, operator acts in the real browser).
+  function renderHandovers() {
+    const bar = $('handoverBar');
+    if (!bar) return;
+    const textEl = $('handoverText');
+    if (!pendingHandovers.length) {
+      bar.classList.remove('show');
+      if (textEl) textEl.textContent = '';
+      return;
+    }
+    const list = pendingHandovers.slice(-3).reverse();
+    const now = Date.now();
+    const lines = [];
+    for (const h of list) {
+      let line = String(h.instruction || '');
+      if (h.host) line += ' -- ' + String(h.host);
+      if (h.expiresAt) {
+        const remSec = Math.max(0, Math.round((Number(h.expiresAt) - now) / 1000));
+        line += ' (' + remSec + 's left)';
+      }
+      lines.push(line);
+    }
+    if (textEl) textEl.textContent = lines.join('  |  ');
+    bar.classList.add('show');
+  }
+
+  function newestHandoverId() {
+    return pendingHandovers.length ? String(pendingHandovers[pendingHandovers.length - 1].id || '') : '';
   }
 
   function formatApprovalDiff(a) {
@@ -748,6 +779,7 @@
     if (Array.isArray(r.network)) liveNet = r.network;
     if (Array.isArray(r.console)) liveCon = r.console;
     if (Array.isArray(r.pendingConfirms)) { pendingConfirms = r.pendingConfirms; renderConfirms(); }
+    if (Array.isArray(r.pendingHandovers)) { pendingHandovers = r.pendingHandovers; renderHandovers(); }
     if (Array.isArray(r.pendingApprovals)) { pendingApprovals = r.pendingApprovals; renderApprovals(); }
     if (r.mcp) {
       const wp = $('wsPill');
@@ -918,6 +950,24 @@
     pendingConfirms = pendingConfirms.filter((c) => c.id !== id);
     await send({ type: 'oub-confirm-reply', id, allow: false });
     renderConfirms();
+  });
+
+  // Human handover buttons (agent waits on the operator; done = continue, cancel = abort)
+  if ($('handoverDone')) $('handoverDone').addEventListener('click', async () => {
+    const id = newestHandoverId();
+    if (!id) return;
+    pendingHandovers = pendingHandovers.filter((h) => h.id !== id);
+    renderHandovers();
+    await send({ type: 'oub-handover-reply', id, done: true });
+    setStatus('Handover marked done -- agent may continue');
+  });
+  if ($('handoverCancel')) $('handoverCancel').addEventListener('click', async () => {
+    const id = newestHandoverId();
+    if (!id) return;
+    pendingHandovers = pendingHandovers.filter((h) => h.id !== id);
+    renderHandovers();
+    await send({ type: 'oub-handover-reply', id, done: false });
+    setStatus('Handover cancelled');
   });
 
   // Human policy approval buttons (scope expansion, target switch, freeBrowse, resume)
@@ -1120,6 +1170,35 @@
     else setStatus((r && r.error) || 'Invalid AI settings');
   });
 
+  // FAZ 5.5 -- CAPTCHA solver settings (key stored in chrome.storage.local; never shown again)
+  function renderCaptchaSolverStatus(solver) {
+    const el = $('captchaSolverStatus');
+    if (!el) return;
+    const prov = solver && typeof solver.provider === 'string' ? solver.provider : 'none';
+    const hasKey = Boolean(solver && solver.hasKey);
+    el.textContent = prov + (hasKey ? ' (key saved)' : ' (no key)');
+    if ($('captchaSolverProvider')) $('captchaSolverProvider').value = prov;
+  }
+  async function refreshCaptchaSolver() {
+    const r = await send({ type: 'oub-captcha-solver-status' });
+    if (r && r.ok && r.solver) renderCaptchaSolverStatus(r.solver);
+  }
+  if ($('btn-save-captcha-solver')) $('btn-save-captcha-solver').addEventListener('click', async () => {
+    const provider = $('captchaSolverProvider') ? $('captchaSolverProvider').value : 'none';
+    const payload = { type: 'oub-save-captcha-solver', provider };
+    const keyVal = $('captchaSolverKey') ? $('captchaSolverKey').value.trim() : '';
+    if (keyVal) payload.apiKey = keyVal;
+    const r = await send(payload);
+    if (r && r.ok) {
+      if ($('captchaSolverKey')) { $('captchaSolverKey').value = ''; $('captchaSolverKey').placeholder = '(saved locally)'; }
+      renderCaptchaSolverStatus(r.solver);
+      const prov = r.solver && r.solver.provider ? r.solver.provider : 'none';
+      setStatus('CAPTCHA solver settings saved (' + prov + ')');
+    } else {
+      setStatus((r && r.error) || 'Could not save captcha solver settings');
+    }
+  });
+
   // Bottom prompt composer
   async function submitPrompt() {
     const box = $('prompt');
@@ -1142,6 +1221,15 @@
     if (msg.type === 'oub-console-update' && msg.entry) { liveCon.unshift(msg.entry); if (liveCon.length > 80) liveCon.pop(); renderInspect(); }
     if (msg.type === 'oub-confirm-request' && msg.confirm) { pendingConfirms.push(msg.confirm); renderConfirms(); }
     if (msg.type === 'oub-confirm-cleared' && msg.id) { pendingConfirms = pendingConfirms.filter((c) => c.id !== msg.id); renderConfirms(); }
+    if (msg.type === 'oub-handover-request' && msg.handover && msg.handover.id) {
+      if (!pendingHandovers.some((h) => h.id === msg.handover.id)) pendingHandovers.push(msg.handover);
+      renderHandovers();
+      setStatus('HUMAN HANDOVER: ' + String(msg.handover.instruction || '').slice(0, 80));
+    }
+    if (msg.type === 'oub-handover-cleared' && msg.id) {
+      pendingHandovers = pendingHandovers.filter((h) => h.id !== msg.id);
+      renderHandovers();
+    }
     if (msg.type === 'oub-approval-update' && Array.isArray(msg.pendingApprovals)) { pendingApprovals = msg.pendingApprovals; renderApprovals(); }
     if (msg.type === 'oub-state-update') {
       if (typeof msg.paused === 'boolean') setPausedUi(msg.paused);
@@ -1169,5 +1257,7 @@
   });
 
   refreshStatus();
+  refreshCaptchaSolver();
   setInterval(refreshStatus, 5000);
+  setInterval(() => { if (pendingHandovers.length) renderHandovers(); }, 1000);
 })();

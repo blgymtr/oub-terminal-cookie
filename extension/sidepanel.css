@@ -442,3 +442,36 @@ pre {
   padding-left: 6px;
   border-left: 2px solid var(--border-hi);
 }
+
+/* FAZ 5.5 -- human handover bar (flat colors only, zero gradients) */
+.handover-bar {
+  flex: 0 0 auto;
+  display: none;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  background: var(--red-bg);
+  border-bottom: 2px solid var(--red);
+  color: var(--paper);
+}
+.handover-bar.show { display: flex; }
+.handover-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+.handover-title {
+  flex: 0 0 auto;
+  font: 800 10px/1.2 var(--mono);
+  color: var(--red);
+  letter-spacing: 0.04em;
+}
+.handover-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+  font: 600 11.5px/1.35 var(--sans);
+  color: var(--paper);
+}
+#captchaSolverStatus { margin-left: 6px; }

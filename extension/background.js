@@ -61,6 +61,12 @@ let __wsLatencyMs = null;
 const __netRing = [];               // max 140 live in-scope network + lineage records
 const __consoleRing = [];           // max 120 live in-scope console/error records
 const __pendingConfirms = new Map(); // confirmId -> { id, op, summary, host, at, resolve, timer, actionCtx }
+const __pendingHandovers = new Map(); // handoverId -> { id, instruction, host, tabId, at, expiresAt, finish }
+const __captchaAttempts = new Map();  // `${tabId}|${type}|${sitekey}` -> { count, at }
+const CAPTCHA_MAX_ATTEMPTS = 2;
+const CAPTCHA_SOLVER_TIMEOUT_MS = 90_000;
+const CAPTCHA_POLL_MS = 5000;
+const CAPTCHA_HTTP_TIMEOUT_MS = 15_000;
 const MAX_BATCH_SETTLE_MS = 5000;
 const __activeActions = new Map();   // actionId -> { id, deadline, cancelled, cancelCode, stopVersion, confirmId, tabId, waiters }
 const __cancelledActionIds = new Set(); // bounded ring of recent cancelled action IDs
@@ -142,6 +148,11 @@ function notifyAllInFlightStop() {
     }
     broadcastPanel({ type: 'oub-confirm-cleared', id });
     try { rec.resolve({ allowed: false, code: 'PAUSED', error: 'Paused (STOP is active); confirmation closed' }); } catch { /* ignore */ }
+  }
+  // Close every waiting human-handover prompt too (STOP never resumes).
+  for (const [hid, hrec] of [...__pendingHandovers.entries()]) {
+    try { hrec.finish({ status: 'cancelled', code: 'PAUSED', error: 'Paused (STOP is active); handover closed' }); } catch { /* ignore */ }
+    if (__pendingHandovers.has(hid)) __pendingHandovers.delete(hid);
   }
   const notifiedTabs = new Set();
   for (const ctx of __activeActions.values()) {
@@ -237,6 +248,7 @@ const PRIVILEGED_MSG_TYPES = new Set([
   'oub-export-auth', 'oub-inspect-jwt', 'oub-live-cookies', 'oub-cookie-set',
   'oub-cookie-delete', 'oub-heartbeat-now', 'oub-wipe-all',
   'oub-recon-panel', 'oub-recon-reveal',
+  'oub-handover-reply', 'oub-save-captcha-solver', 'oub-captcha-solver-status',
 ]);
 function isTrustedExtensionSender(sender) {
   if (!sender || typeof sender !== 'object') return false;
@@ -274,6 +286,10 @@ function clearBridgeStateInMemory() {
     __pendingConfirms.delete(id);
     broadcastPanel({ type: 'oub-confirm-cleared', id });
     try { rec.resolve({ allowed: false, code: 'ACTION_CANCELLED', error: 'Bridge state reset' }); } catch { /* ignore */ }
+  }
+  for (const [hid, hrec] of [...__pendingHandovers.entries()]) {
+    try { hrec.finish({ status: 'cancelled', code: 'ACTION_CANCELLED', error: 'Bridge state reset' }); } catch { /* ignore */ }
+    if (__pendingHandovers.has(hid)) __pendingHandovers.delete(hid);
   }
   for (const aid of [...__activeActions.keys()]) {
     cancelAction(aid, 'ACTION_CANCELLED');
@@ -3392,6 +3408,302 @@ function resolveSidePanelConfirm(id, allow) {
   return { ok: true };
 }
 
+// ---- FAZ 5.5: Human handover (HITL pause for SSO/2FA/captcha/payment) ----
+
+function refreshHandoverBadge() {
+  try {
+    if (!chrome || !chrome.action || !chrome.action.setBadgeText) return;
+    if (__pendingHandovers.size > 0) {
+      chrome.action.setBadgeText({ text: '!' });
+      if (chrome.action.setBadgeBackgroundColor) chrome.action.setBadgeBackgroundColor({ color: '#ff3b5c' });
+      return;
+    }
+    if (__pendingConfirms.size === 0) {
+      Promise.resolve(getCfg()).then((c) => updateActionBadge(c, false)).catch(() => {});
+    }
+  } catch { /* ignore badge errors */ }
+}
+
+function requestSidePanelHandover(instruction, host, waitMs, urlContains, tabId, actionCtx = null) {
+  const id = 'hov-' + Math.random().toString(36).slice(2, 10);
+  const instr = String(instruction == null ? '' : instruction).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+  const wait = Math.max(5000, Math.min(600000, Math.round(Number(waitMs) || 60000)));
+  const hostStr = String(host || '').slice(0, 80);
+  const urlSub = typeof urlContains === 'string' ? urlContains.replace(/[^\x20-\x7e]/g, '').trim().slice(0, 120) : '';
+  const tid = Number.isInteger(Number(tabId)) && Number(tabId) > 0 ? Number(tabId) : 0;
+  return new Promise((resolve) => {
+    const at = Date.now();
+    const expiresAt = at + wait;
+    let settled = false;
+    const handles = { expiry: null, url: null, stop: null };
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      for (const k of Object.keys(handles)) {
+        const t = handles[k];
+        handles[k] = null;
+        if (t) { try { clearTimeout(t); } catch { /* ignore */ } }
+      }
+      __pendingHandovers.delete(id);
+      broadcastPanel({ type: 'oub-handover-cleared', id });
+      refreshHandoverBadge();
+      resolve(result);
+    };
+    const rec = { id, instruction: instr, host: hostStr, tabId: tid, at, expiresAt, finish };
+    __pendingHandovers.set(id, rec);
+    handles.expiry = setTimeout(() => finish({ status: 'timeout' }), wait);
+    // Optional "the human finished because the page reached this URL" auto-detect.
+    if (urlSub && tid > 0) {
+      const urlTick = () => {
+        if (settled) return;
+        Promise.resolve(chrome.tabs.get(tid)).then((t) => {
+          if (settled) return;
+          const cur = String((t && t.url) || '');
+          if (cur && cur.includes(urlSub)) { finish({ status: 'auto', url: cur }); return; }
+          handles.url = setTimeout(urlTick, 750);
+        }).catch(() => { if (!settled) handles.url = setTimeout(urlTick, 750); });
+      };
+      handles.url = setTimeout(urlTick, 750);
+    }
+    // STOP / pause / action TTL ends the handover immediately (never resumes).
+    const stopTick = () => {
+      if (settled) return;
+      Promise.resolve(getCfg()).then((c) => {
+        if (settled) return;
+        const live = checkActionLive(actionCtx, c);
+        if (live) { finish({ status: 'cancelled', code: live.code || 'PAUSED', error: live.error || 'Handover cancelled' }); return; }
+        handles.stop = setTimeout(stopTick, 500);
+      }).catch(() => { if (!settled) handles.stop = setTimeout(stopTick, 500); });
+    };
+    handles.stop = setTimeout(stopTick, 500);
+    broadcastPanel({ type: 'oub-handover-request', handover: { id, instruction: instr, host: hostStr, tabId: tid, at, expiresAt } });
+    refreshHandoverBadge();
+  });
+}
+
+function resolveSidePanelHandover(id, done) {
+  const rec = __pendingHandovers.get(String(id || ''));
+  if (!rec) return { ok: false, code: 'HANDOVER_NOT_FOUND', error: 'Handover request not found or already closed' };
+  const status = done ? 'done' : 'cancelled';
+  rec.finish(done ? { status: 'done' } : { status: 'cancelled', code: 'HANDOVER_CANCELLED' });
+  return { ok: true, status };
+}
+
+// ---- FAZ 5.5: CAPTCHA solver (2captcha / capsolver, hardcoded https endpoints) ----
+
+const CAPTCHA_2C_URLS = { create: 'https://2captcha.com/in.php', poll: 'https://2captcha.com/res.php' };
+const CAPTCHA_CS_URLS = { create: 'https://api.capsolver.com/createTask', poll: 'https://api.capsolver.com/getTaskResult' };
+const CAPTCHA_2C_METHODS = {
+  recaptcha: { method: 'userrecaptcha', field: 'googlekey' },
+  hcaptcha: { method: 'hcaptcha', field: 'sitekey' },
+  turnstile: { method: 'turnstile', field: 'sitekey' },
+};
+const CAPTCHA_CS_TYPES = {
+  recaptcha: 'ReCaptchaV2TaskProxyLess',
+  hcaptcha: 'HCaptchaTaskProxyLess',
+  turnstile: 'AntiTurnstileTaskProxyLess',
+};
+
+function captchaDelay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+}
+
+function sanitizeSolverError(err, key) {
+  let msg = String((err && err.message) || err || 'captcha solver error');
+  const k = typeof key === 'string' ? key.trim() : '';
+  if (k.length >= 4) msg = msg.split(k).join('[KEY]');
+  try { msg = OubG.redactSecrets(msg); } catch { /* ignore */ }
+  return msg.slice(0, 240);
+}
+
+function captchaTimeoutError(msg) {
+  const e = new Error(msg || 'captcha solver timed out');
+  e.code = 'SOLVER_TIMEOUT';
+  return e;
+}
+
+async function captchaHttpJson(url, options, timeoutMs) {
+  const ms = Math.max(1000, Math.min(30_000, Number(timeoutMs) || CAPTCHA_HTTP_TIMEOUT_MS));
+  let ctrl = null;
+  try { if (typeof AbortController === 'function') ctrl = new AbortController(); } catch { ctrl = null; }
+  let timer = null;
+  try {
+    if (ctrl) timer = setTimeout(() => { try { ctrl.abort(); } catch { /* ignore */ } }, ms);
+    const opts = Object.assign({}, options || {});
+    if (ctrl) opts.signal = ctrl.signal;
+    const res = await fetch(url, opts);
+    if (!res) throw new Error('captcha solver: empty HTTP response');
+    let txt = '';
+    if (typeof res.text === 'function') txt = await res.text();
+    else if (typeof res.json === 'function') txt = JSON.stringify(await res.json());
+    let data = null;
+    try { data = txt ? JSON.parse(txt) : null; } catch { data = null; }
+    if (!res.ok) {
+      const detail = data && typeof data === 'object'
+        ? String(data.error_text || data.errorCode || data.errorDescription || '').replace(/[\r\n]+/g, ' ').slice(0, 80)
+        : '';
+      throw new Error('captcha solver HTTP ' + String(res.status || 0) + (detail ? ' ' + detail : ''));
+    }
+    if (!data || typeof data !== 'object') throw new Error('captcha solver: invalid JSON response');
+    return data;
+  } finally {
+    if (timer) { try { clearTimeout(timer); } catch { /* ignore */ } }
+  }
+}
+
+async function solve2Captcha(apiKey, type, sitekey, pageUrl) {
+  const spec = CAPTCHA_2C_METHODS[type];
+  if (!spec) throw new Error('unsupported captcha type for 2captcha: ' + String(type).slice(0, 24));
+  const body = new URLSearchParams();
+  body.set('key', apiKey);
+  body.set('method', spec.method);
+  body.set(spec.field, sitekey);
+  body.set('pageurl', pageUrl);
+  body.set('json', '1');
+  const created = await captchaHttpJson(CAPTCHA_2C_URLS.create, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  }, CAPTCHA_HTTP_TIMEOUT_MS);
+  if (Number(created.status) !== 1 || !created.request) {
+    throw new Error('2captcha create failed: ' + String(created.request || created.error_text || 'no task id').slice(0, 80));
+  }
+  const taskId = String(created.request).slice(0, 120);
+  const deadline = Date.now() + CAPTCHA_SOLVER_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await captchaDelay(Math.min(CAPTCHA_POLL_MS, Math.max(0, deadline - Date.now())));
+    const pollUrl = CAPTCHA_2C_URLS.poll + '?key=' + encodeURIComponent(apiKey)
+      + '&action=get&id=' + encodeURIComponent(taskId) + '&json=1';
+    const polled = await captchaHttpJson(pollUrl, { method: 'GET' }, CAPTCHA_HTTP_TIMEOUT_MS);
+    if (Number(polled.status) === 1 && typeof polled.request === 'string' && polled.request) return polled.request;
+    const reqTxt = String(polled.request || '');
+    if (reqTxt === 'CAPCHA_NOT_READY' || reqTxt === 'CAPTCHA_NOT_READY') continue;
+    throw new Error('2captcha poll failed: ' + reqTxt.slice(0, 80));
+  }
+  throw captchaTimeoutError('2captcha did not return a token in time');
+}
+
+async function solveCapSolver(apiKey, type, sitekey, pageUrl) {
+  const taskType = CAPTCHA_CS_TYPES[type];
+  if (!taskType) throw new Error('unsupported captcha type for capsolver: ' + String(type).slice(0, 24));
+  const created = await captchaHttpJson(CAPTCHA_CS_URLS.create, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientKey: apiKey, task: { type: taskType, websiteURL: pageUrl, websiteKey: sitekey } }),
+  }, CAPTCHA_HTTP_TIMEOUT_MS);
+  const taskId = String(created.taskId || '');
+  if (!taskId || created.errorCode || (created.errorId !== undefined && Number(created.errorId) !== 0)) {
+    throw new Error('capsolver create failed: ' + String(created.errorCode || created.errorDescription || 'no task id').slice(0, 100));
+  }
+  const deadline = Date.now() + CAPTCHA_SOLVER_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await captchaDelay(Math.min(CAPTCHA_POLL_MS, Math.max(0, deadline - Date.now())));
+    const polled = await captchaHttpJson(CAPTCHA_CS_URLS.poll, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientKey: apiKey, taskId }),
+    }, CAPTCHA_HTTP_TIMEOUT_MS);
+    if (polled.errorCode || (polled.errorId !== undefined && Number(polled.errorId) !== 0)) {
+      throw new Error('capsolver poll failed: ' + String(polled.errorCode || polled.errorDescription || 'error').slice(0, 100));
+    }
+    const st = String(polled.status || '');
+    if (st === 'ready') {
+      const sol = polled.solution && typeof polled.solution === 'object' ? polled.solution : {};
+      const token = sol.gRecaptchaResponse || sol.token || sol.text || '';
+      if (token) return String(token);
+      throw new Error('capsolver returned an empty solution');
+    }
+    if (st === 'processing') continue;
+    throw new Error('capsolver unexpected status: ' + st.slice(0, 40));
+  }
+  throw captchaTimeoutError('capsolver did not return a token in time');
+}
+
+async function getCaptchaSolverConfig() {
+  try {
+    const st = await chrome.storage.local.get(['captchaSolver']);
+    const c = st && st.captchaSolver && typeof st.captchaSolver === 'object' ? st.captchaSolver : null;
+    if (!c) return null;
+    const provider = (c.provider === '2captcha' || c.provider === 'capsolver') ? c.provider : 'none';
+    const apiKey = typeof c.apiKey === 'string' ? c.apiKey.trim() : '';
+    return { provider, apiKey };
+  } catch { return null; }
+}
+
+function captchaSolverWire(cfg) {
+  if (!cfg || (cfg.provider !== '2captcha' && cfg.provider !== 'capsolver')) return { provider: 'none', hasKey: false };
+  return { provider: cfg.provider, hasKey: Boolean(cfg.apiKey) };
+}
+
+async function captchaSolveInTab(tab, opTimeoutMs) {
+  try {
+    const det = await sendTabMessageTimed(tab.id, { type: 'oub-captcha-detect' }, opTimeoutMs, 'captcha-detect').catch(() => null);
+    if (!det || typeof det !== 'object' || det.ok === false) {
+      return { ok: false, code: 'CAPTCHA_NOT_FOUND', error: 'could not inspect the page for a captcha (content script unreachable or blocked)' };
+    }
+    if (!det.found || !det.type || !det.sitekey) {
+      return { ok: false, code: 'CAPTCHA_NOT_FOUND', error: 'no solvable captcha (recaptcha/hcaptcha/turnstile with a sitekey) found on this page; use browser_handover to ask the human', type: det.type || null };
+    }
+    const type = String(det.type);
+    const sitekey = String(det.sitekey).slice(0, 200);
+    const akey = String(tab.id) + '|' + type + '|' + sitekey;
+    const prev = __captchaAttempts.get(akey);
+    const used = prev && Number.isFinite(Number(prev.count)) ? Number(prev.count) : 0;
+    if (used >= CAPTCHA_MAX_ATTEMPTS) {
+      return {
+        ok: false,
+        code: 'CAPTCHA_HANDOVER_REQUIRED',
+        error: 'captcha solver used 2 attempts for this challenge; hand it to the human with browser_handover (handover op)',
+        type,
+        attemptsUsed: used,
+      };
+    }
+    const solver = await getCaptchaSolverConfig();
+    if (!solver || (solver.provider !== '2captcha' && solver.provider !== 'capsolver') || !solver.apiKey) {
+      return {
+        ok: false,
+        code: 'SOLVER_NOT_CONFIGURED',
+        error: 'no captcha solver configured; open the Side Panel MCP/AI tab to add a provider key, or use browser_handover',
+        type,
+      };
+    }
+    const attemptsUsed = used + 1;
+    __captchaAttempts.set(akey, { count: attemptsUsed, at: Date.now() });
+    if (__captchaAttempts.size > 60) {
+      const oldest = __captchaAttempts.keys().next().value;
+      if (oldest !== undefined) __captchaAttempts.delete(oldest);
+    }
+    const pageUrl = String(tab.url || '');
+    let token = '';
+    try {
+      token = solver.provider === '2captcha'
+        ? await solve2Captcha(solver.apiKey, type, sitekey, pageUrl)
+        : await solveCapSolver(solver.apiKey, type, sitekey, pageUrl);
+    } catch (e) {
+      const code = (e && e.code === 'SOLVER_TIMEOUT') ? 'SOLVER_TIMEOUT' : 'SOLVER_FAILED';
+      return { ok: false, code, error: sanitizeSolverError(e, solver.apiKey), type, provider: solver.provider, attemptsUsed };
+    }
+    if (!token || typeof token !== 'string') {
+      return { ok: false, code: 'SOLVER_FAILED', error: 'captcha solver returned an empty token', type, provider: solver.provider, attemptsUsed };
+    }
+    const inj = await sendTabMessageTimed(tab.id, { type: 'oub-captcha-inject', captchaType: type, token }, opTimeoutMs, 'captcha-inject').catch(() => null);
+    if (!inj || typeof inj !== 'object' || inj.ok !== true || !inj.injected) {
+      return {
+        ok: false,
+        code: 'CAPTCHA_INJECT_FAILED',
+        error: 'captcha token obtained but could not be injected into the page response field (the site may use a custom widget; hand it to the human)',
+        type,
+        provider: solver.provider,
+        attemptsUsed,
+        tokenLength: token.length,
+      };
+    }
+    return { ok: true, op: 'captcha-solve', solved: true, type, provider: solver.provider, attemptsUsed, injected: Boolean(inj.injected), tokenLength: token.length };
+  } catch (e) {
+    return { ok: false, code: 'SOLVER_FAILED', error: sanitizeSolverError(e, '') };
+  }
+}
+
 function queryNetRing(p, tabId, cfgPolicy = null) {
   const hostF = typeof p.host === 'string' ? p.host.trim().toLowerCase() : '';
   const methodF = typeof p.method === 'string' ? p.method.trim().toUpperCase() : '';
@@ -4478,6 +4790,45 @@ async function runDriveOp(cfg, p, sourceLabel, actionCtxIn = null) {
     }
     if (op === 'hud') return await sendTabMessageTimed(tab.id, { type: 'oub-hud', show: q.show !== false, text: q.text || 'active', ms: q.ms }, opTimeoutMs, 'hud');
     if (op === 'mail') return await sendTabMessageTimed(tab.id, { type: 'oub-mail' }, opTimeoutMs, 'mail');
+    if (op === 'sms') return await sendTabMessageTimed(tab.id, { type: 'oub-sms' }, opTimeoutMs, 'sms');
+    if (op === 'captcha-detect') {
+      const det = await sendTabMessageTimed(tab.id, { type: 'oub-captcha-detect' }, opTimeoutMs, 'captcha-detect').catch(() => null);
+      if (!det || typeof det !== 'object' || det.ok === false) {
+        return { ok: false, code: 'CAPTCHA_DETECT_FAILED', error: (det && det.error) || 'could not inspect the page for a captcha (content script unreachable or blocked)' };
+      }
+      return {
+        ok: true,
+        op: 'captcha-detect',
+        found: Boolean(det.found),
+        type: det.type || null,
+        sitekey: det.sitekey || null,
+        invisible: Boolean(det.invisible),
+        hints: Array.isArray(det.hints) ? det.hints.slice(0, 8).map((h) => String(h).slice(0, 120)) : [],
+      };
+    }
+    if (op === 'captcha-solve') return await captchaSolveInTab(tab, opTimeoutMs);
+    if (op === 'handover') {
+      const instr = String(q.instruction == null ? '' : q.instruction).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+      if (!instr) return { ok: false, code: 'INVALID_PARAMS', error: 'handover requires instruction (1..240 chars)' };
+      const waitRaw = Math.round(Number(q.waitMs));
+      const waitMs = (Number.isFinite(waitRaw) && waitRaw > 0) ? Math.max(5000, Math.min(600000, waitRaw)) : 60000;
+      const urlSub = typeof q.urlContains === 'string' ? q.urlContains.replace(/[^\x20-\x7e]/g, '').trim().slice(0, 120) : '';
+      const liveErrH = checkActionLive(actionCtx, cfg);
+      if (liveErrH) return { ok: false, op: 'handover', code: liveErrH.code, error: liveErrH.error };
+      const hStart = Date.now();
+      const hRes = await requestSidePanelHandover(instr, u.hostname, waitMs, urlSub || undefined, tab.id, actionCtx);
+      const waitedMs = Math.max(0, Date.now() - hStart);
+      const endTab = await chrome.tabs.get(tab.id).catch(() => null);
+      const endUrl = String((endTab && endTab.url) || tab.url || '');
+      let endHost = u.hostname;
+      try { endHost = new URL(endUrl).hostname; } catch { /* keep */ }
+      const endTitle = String((endTab && endTab.title) || tab.title || '').slice(0, 200);
+      const hBase = { op: 'handover', status: hRes.status, host: endHost, url: endUrl, title: endTitle, waitedMs, instruction: instr };
+      if (hRes.status === 'cancelled' && hRes.code && hRes.code !== 'HANDOVER_CANCELLED') {
+        return { ok: false, code: hRes.code, error: hRes.error || 'Handover cancelled', ...hBase };
+      }
+      return { ok: true, ...hBase };
+    }
     if (CDP_INPUT_OPS.has(op)) {
       const prepTimeout = (Number.isFinite(Number(q.timeoutMs)) && Number(q.timeoutMs) > 0)
         ? Math.max(50, Math.min(30_000, Number(q.timeoutMs)))
@@ -4834,6 +5185,10 @@ function activityText(op, p) {
   if (op === 'dialog') return 'dialog ' + (q.accept === false ? 'dismiss' : 'accept');
   if (op === 'resize') return 'resize ' + (q.width || '') + 'x' + (q.height || '');
   if (op === 'pdf') return 'save pdf';
+  if (op === 'handover') return 'handover ' + String(q.instruction || '').slice(0, 80);
+  if (op === 'sms') return 'sms inbox codes';
+  if (op === 'captcha-detect') return 'captcha detect';
+  if (op === 'captcha-solve') return 'captcha solve';
   return op;
 }
 
@@ -5187,6 +5542,58 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse(res);
     return false;
   }
+  if (msg.type === 'oub-handover-reply') {
+    const res = resolveSidePanelHandover(msg.id, Boolean(msg.done));
+    sendResponse(res);
+    return false;
+  }
+  if (msg.type === 'oub-save-captcha-solver') {
+    (async () => {
+      try {
+        const provider = String(msg.provider || 'none').trim().toLowerCase();
+        if (provider !== '2captcha' && provider !== 'capsolver' && provider !== 'none') {
+          sendResponse({ ok: false, error: 'provider must be 2captcha, capsolver or none' });
+          return;
+        }
+        const localStore = chrome && chrome.storage && chrome.storage.local ? chrome.storage.local : null;
+        if (provider === 'none') {
+          try {
+            if (localStore && typeof localStore.remove === 'function') await localStore.remove('captchaSolver');
+            else if (localStore) await localStore.set({ captchaSolver: { provider: 'none', apiKey: '' } });
+          } catch { /* ignore */ }
+          sendResponse({ ok: true, solver: { provider: 'none', hasKey: false } });
+          return;
+        }
+        const cur = await getCaptchaSolverConfig();
+        let apiKey = typeof msg.apiKey === 'string' ? msg.apiKey.trim().slice(0, 200) : '';
+        if (apiKey && /[^\x20-\x7e]/.test(apiKey)) {
+          sendResponse({ ok: false, error: 'API key must be printable ASCII' });
+          return;
+        }
+        if (!apiKey && cur && cur.provider === provider && cur.apiKey) apiKey = cur.apiKey;
+        if (!apiKey) {
+          sendResponse({ ok: false, error: 'apiKey is required to save provider ' + provider });
+          return;
+        }
+        await localStore.set({ captchaSolver: { provider, apiKey } });
+        sendResponse({ ok: true, solver: { provider, hasKey: true } });
+      } catch (e) {
+        sendResponse({ ok: false, error: 'could not save captcha solver settings' });
+      }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-captcha-solver-status') {
+    (async () => {
+      try {
+        const cur = await getCaptchaSolverConfig();
+        sendResponse({ ok: true, solver: captchaSolverWire(cur) });
+      } catch (e) {
+        sendResponse({ ok: true, solver: { provider: 'none', hasKey: false } });
+      }
+    })();
+    return true;
+  }
   if (msg.type === 'oub-approval-reply') {
     (async () => {
       try {
@@ -5370,6 +5777,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           at: c.at,
           ...(c.requestPreview ? { requestPreview: c.requestPreview } : {}),
         }));
+        const pendingHandovers = [...__pendingHandovers.values()].map((h) => ({
+          id: h.id,
+          instruction: h.instruction,
+          host: h.host,
+          tabId: h.tabId,
+          at: h.at,
+          expiresAt: h.expiresAt,
+        }));
         const pendingApprovals = pruneApprovals(cfg.pendingApprovals);
         const effPolicy = cfg.mcpPolicy || { mode: 'balanced', allowContent: false, allowEval: false };
         sendResponse({
@@ -5413,6 +5828,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           network: __netRing.slice(-50).reverse().map((e) => ({ ...e, respBody: undefined })),
           console: __consoleRing.slice(-50).reverse(),
           pendingConfirms,
+          pendingHandovers,
           pendingApprovals,
           openDialogs: openDialogsList(),
         });

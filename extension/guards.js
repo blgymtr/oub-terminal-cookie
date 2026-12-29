@@ -58,6 +58,7 @@
   const DRIVE_READ_OPS = new Set([
     'observe', 'snapshot', 'read', 'text', 'screenshot', 'wait',
     'network', 'network-get', 'confirm-request', 'lineage', 'console', 'sources', 'jwt', 'tabs-list', 'tab-select', 'recon',
+    'handover', 'captcha-detect',
   ]);
 
   const EXPLICIT_SCOPE_ONLY_OPS = new Set(['recon']);
@@ -71,7 +72,7 @@
     ...DRIVE_WRITE_OPS,
     'hover', 'scroll', 'focus', 'check', 'uncheck', 'back', 'forward', 'reload',
     'batch', 'file-upload', 'dialog', 'resize', 'pdf', 'hud', 'mail',
-    'tab-new', 'tab-close',
+    'tab-new', 'tab-close', 'sms', 'captcha-solve',
   ]);
 
   const SESSION_OPS = new Set([
@@ -84,7 +85,7 @@
   const ALWAYS_CONFIRM_OPS = new Set(['js']);
   const NON_PANEL_CONFIRM_OPS = new Set(['file-upload']);
   const BALANCED_CONFIRM_OPS = new Set([
-    'trusted-click', 'dialog', 'pdf', 'tab-close',
+    'trusted-click', 'dialog', 'pdf', 'tab-close', 'captcha-solve',
     'switch', 'session-switch', 'logout', 'session-logout', 'restore-history',
     'cookie-set', 'cookie-delete',
   ]);
@@ -693,6 +694,7 @@
     DRIVE_ACTIVE_OPS,
     SESSION_OPS,
     ADMIN_POLICY_OPS,
+    BALANCED_CONFIRM_OPS,
     DESTRUCTIVE_CLICK_RE,
     normalizeHost,
     isPrivateOrLoopbackHost,

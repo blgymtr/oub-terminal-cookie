@@ -88,6 +88,13 @@ export function computeActionTimeoutMs(params, mode, { actionTimeoutMs = ACTION_
   const waitFloor = Number.isFinite(rawWait) && rawWait > 0
     ? Math.min(CALL_HUB_TIMEOUT_MS, Math.max(baseMs, Math.min(30_000, rawWait) + 5_000))
     : baseMs;
+  // Human handover: the action waits for a person to finish in the real browser, then clicks Done in the Side Panel.
+  if (op === 'handover') {
+    const waitMs = Math.min(600_000, Math.max(5_000, Number(params && params.waitMs) || 120000));
+    return Math.max(waitMs + 10_000, baseMs);
+  }
+  // Third-party captcha solve: bounded to two solver attempts (contract with the extension).
+  if (op === 'captcha-solve') return Math.max(confMs, 160_000);
   if (params && params.requireConfirm === true) return Math.max(confMs, waitFloor);
   if (op === 'dialog') return params && params.accept === false ? waitFloor : Math.max(confMs, waitFloor);
   if (CONFIRM_ALWAYS_OPS.has(op)) return Math.max(confMs, waitFloor);
@@ -652,6 +659,51 @@ export const TOOL_DEFS = Object.freeze([
     },
   },
   {
+    name: 'browser_handover',
+    side: 'read',
+    description: 'Pause and ask the human operator to act in the real browser (log in, SSO/2FA, captcha, payment, consent), then wait for them to click Done in the Side Panel. Use when automation hits a login wall, 2FA or challenge the human should solve themselves.',
+    inputSchema: {
+      type: 'object',
+      required: ['instruction'],
+      properties: {
+        instruction: { type: 'string', minLength: 1, maxLength: 240 },
+        timeoutSec: { type: 'integer', minimum: 5, maximum: 600, default: 120 },
+        urlContains: { type: 'string', description: 'Auto-complete the handover when the active tab URL contains this text.' },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_sms_otp',
+    side: 'read',
+    description: 'Extract SMS verification codes from an open SMS-inbox tab (a public SMS-receiving service for your own test identity). Read-only; no network.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_captcha',
+    side: 'mixed',
+    description: 'Detect a captcha on the current page (detect) or solve it with the operator-configured third-party solver (solve) and inject the token. Max 2 solver attempts per challenge, then returns CAPTCHA_HANDOVER_REQUIRED: fall back to browser_handover for a human solve.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['detect', 'solve'] },
+        slot: { type: 'string', enum: ['A', 'B'] },
+        tabId: { type: 'integer' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'burp_inspect',
     side: 'read',
     description: 'Redacted in-scope proxy history collected by the local hub.',
@@ -996,7 +1048,7 @@ export function createMcpEngine({
     return { ok: false, code: 'NO_BROWSER', error: 'Browser started but its extension did not connect within 25 s.' };
   }
 
-  async function callHub(body) {
+  async function callHub(body, opts) {
     if (launcher && body.op !== 'status' && body.op !== 'target') {
       if (!launching) launching = ensureBrowser().finally(() => { launching = null; });
       const err = await launching;
@@ -1015,7 +1067,10 @@ export function createMcpEngine({
     }
     const payload = { ...body, allowContent: Boolean(allowContent) };
     if (pinnedInstanceId && body.op !== 'status') payload.instanceId = pinnedInstanceId;
-    const timeoutMs = Math.max(50, Number(callTimeoutMs) || CALL_HUB_TIMEOUT_MS);
+    const timeoutOverride = opts && opts.timeoutMs !== undefined ? Number(opts.timeoutMs) : NaN;
+    const timeoutMs = Number.isFinite(timeoutOverride) && timeoutOverride > 0
+      ? Math.max(50, timeoutOverride)
+      : Math.max(50, Number(callTimeoutMs) || CALL_HUB_TIMEOUT_MS);
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
     if (timer.unref) timer.unref();
@@ -1040,7 +1095,7 @@ export function createMcpEngine({
       }
       if (autoStandalone && !activeStandalone) {
         const fb = await ensureFallbackStandalone();
-        if (fb.ok) return callHub(body);
+        if (fb.ok) return callHub(body, opts);
         if (fb.fatal) return { ok: false, code: 'STATE_FILE_ERROR', error: fb.error };
       }
       const causeCode = e && e.cause && e.cause.code ? String(e.cause.code) : '';
@@ -1085,6 +1140,7 @@ export function createMcpEngine({
       || (name === 'browser_read' && args.url !== undefined)
       || (name === 'browser_tabs' && (args.action === 'new' || args.action === 'close'))
       || (name === 'browser_target' && args.action !== 'list')
+      || (name === 'browser_captcha' && String(args.action || 'detect') !== 'detect')
       || (name === 'session_vault' && args.action !== 'status');
     if (isWriteTool && cliRank < PERM_RANK.ask) {
       return toolResultJson({
@@ -1423,6 +1479,47 @@ export function createMcpEngine({
     if (name === 'browser_mail_otp') {
       const r = await callHub({ op: 'drive', params: { op: 'mail', tabId: args.tabId } });
       return toolResultJson(r, !r || !r.ok);
+    }
+
+    if (name === 'browser_handover') {
+      const instruction = String(args.instruction || '').trim();
+      if (!instruction) {
+        return toolResultJson({ ok: false, code: 'INVALID_ARGUMENT', error: 'instruction is required' }, true);
+      }
+      const waitMs = Math.min(600_000, Math.max(5_000, (Number(args.timeoutSec) || 120) * 1000));
+      const r = await callHub({
+        op: 'drive',
+        params: {
+          op: 'handover',
+          instruction,
+          waitMs,
+          ...(args.urlContains ? { urlContains: String(args.urlContains) } : {}),
+          ...(args.tabId !== undefined ? { tabId: args.tabId } : {}),
+          ...(args.slot ? { slot: args.slot } : {}),
+        },
+      }, { timeoutMs: waitMs + 15_000 });
+      return toolResultJson(r && r.ok ? { ...markUntrusted(slimDriveResult(r)) } : r, !r || !r.ok);
+    }
+
+    if (name === 'browser_sms_otp') {
+      const r = await callHub({ op: 'drive', params: { op: 'sms', tabId: args.tabId, slot: args.slot } });
+      return toolResultJson(markUntrusted(r), !r || !r.ok);
+    }
+
+    if (name === 'browser_captcha') {
+      const action = String(args.action || 'detect').trim().toLowerCase();
+      if (action !== 'detect' && action !== 'solve') {
+        return toolResultJson({ ok: false, code: 'INVALID_ACTION', error: `unknown browser_captcha action: ${action}` }, true);
+      }
+      if (action === 'solve') {
+        const r = await callHub(
+          { op: 'drive', params: { op: 'captcha-solve', tabId: args.tabId, slot: args.slot } },
+          { timeoutMs: 160_000 },
+        );
+        return toolResultJson(r, !r || !r.ok);
+      }
+      const r = await callHub({ op: 'drive', params: { op: 'captcha-detect', tabId: args.tabId, slot: args.slot } });
+      return toolResultJson(markUntrusted(r), !r || !r.ok);
     }
 
     if (name === 'burp_inspect') {

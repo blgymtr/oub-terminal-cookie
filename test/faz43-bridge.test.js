@@ -455,8 +455,8 @@ test('FAZ4.3-A6-preview-auth-headers: confirm card preview includes actually-sen
 });
 
 test('FAZ4.3-A6: pre-confirm credential completeness sends ZERO confirm cards when B missing creds; schemas & pkg', async () => {
-  // Schemas expose csrfSource & keep 26 tools
-  assert.equal(TOOL_DEFS.length, 26);
+  // Schemas expose csrfSource & keep 29 tools
+  assert.equal(TOOL_DEFS.length, 29);
   for (const name of ['browser_replay', 'browser_authz_diff']) {
     const t = TOOL_DEFS.find((x) => x.name === name);
     assert.ok(t && t.inputSchema.properties.csrfSource, `${name} must expose csrfSource`);

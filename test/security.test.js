@@ -155,6 +155,9 @@ test('Standalone MCP server enforces read-only ceiling, 128 KiB cap, and starts 
     'session_vault',
     'security_intel',
     'browser_mail_otp',
+    'browser_handover',
+    'browser_sms_otp',
+    'browser_captcha',
     'burp_inspect',
   ];
   assert.deepEqual(mcpMod.TOOL_DEFS.map((t) => t.name), expectedTools);
