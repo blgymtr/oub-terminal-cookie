@@ -770,7 +770,7 @@ function shSingleQuote(s) {
 function ensureKeepaliveAlarm() {
   try {
     if (chrome.alarms && chrome.alarms.create) {
-      chrome.alarms.create('oub-keepalive', { periodInMinutes: 0.4 });
+      chrome.alarms.create('oub-keepalive', { periodInMinutes: 0.25 });
     }
   } catch { /* ignore */ }
 }

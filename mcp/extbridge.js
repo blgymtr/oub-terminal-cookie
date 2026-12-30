@@ -5,6 +5,9 @@ import { redactText } from './redact.js';
 
 export const EXT_STALE_MS = 75_000;
 export const EXT_MAX = 16;
+// First call after the extension's MV3 service worker has gone idle: wait for it to wake
+// (its keepalive alarm reconnects it) instead of failing instantly with "no extension".
+export const COLD_START_WAIT_MS = 30_000;
 export const MCP_MODES = Object.freeze(['read-only', 'ask', 'balanced', 'auto']);
 
 const ID_RE = /^[a-zA-Z0-9_-]{2,40}$/;
@@ -175,9 +178,16 @@ export class ExtBridge {
 
   enqueueAction(action, params = {}, timeoutMs = 15_000, opts = {}) {
     this._prune();
-    if (!this._exts.size) {
-      return Promise.resolve({ ok: false, error: 'no oub Cookie extension connected (enable MCP bridge in Side Panel)' });
+    // Only read-type actions wait for a sleeping MV3 service worker to wake (first contact after
+    // idle is always a read); writes fail fast so the caller gets an immediate, clear answer.
+    const isReadDrive = String(action) === 'drive' && String((params && params.op) || '').toLowerCase() === 'read';
+    if (this._exts.size === 0 && !isReadDrive) {
+      return Promise.resolve({ ok: false, error: 'no oub Cookie extension connected (open Chrome and enable oub Cookie, then retry)' });
     }
+    // No extension yet but a read: queue and wait; a connecting socket claims it via _flushToSocket.
+    const coldStart = this._exts.size === 0;
+    const coldWaitMs = Number(opts && opts.coldWaitMs) > 0 ? Number(opts.coldWaitMs) : COLD_START_WAIT_MS;
+    const effectiveTimeoutMs = coldStart ? Math.max(timeoutMs, coldWaitMs) : timeoutMs;
     const id = `act-${crypto.randomBytes(6).toString('hex')}`;
     const o = opts && typeof opts === 'object' ? opts : {};
     const wantAccount = normalizeSlot(o.account != null ? o.account : (params && (params.account || params.slot)));
@@ -193,8 +203,11 @@ export class ExtBridge {
       const timer = setTimeout(() => {
         this._actionWaiters.delete(id);
         this._actions = this._actions.filter((a) => a.id !== id);
-        resolve({ ok: false, error: `extension did not answer ${action} within ${Math.round(timeoutMs / 1000)}s` });
-      }, timeoutMs);
+        const err = this._exts.size === 0
+          ? 'no oub Cookie extension connected (open Chrome and enable oub Cookie, then retry)'
+          : `extension did not answer ${action} within ${Math.round(effectiveTimeoutMs / 1000)}s`;
+        resolve({ ok: false, error: err });
+      }, effectiveTimeoutMs);
       if (timer.unref) timer.unref();
       this._actionWaiters.set(id, { resolve, timer, startedAt, extId: null });
     });
