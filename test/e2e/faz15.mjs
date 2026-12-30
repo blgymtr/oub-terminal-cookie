@@ -170,26 +170,31 @@ async function waitForStatus(mcp, pred, timeoutMs = 8000) {
   throw new Error(`Timed out waiting for browser_status condition; last=${JSON.stringify(last).slice(0, 220)}`);
 }
 
+// A bare timeout hides which of the three agreements failed, so each one says its own name.
+async function labelled(what, fn) {
+  try { return await fn(); } catch (e) { throw new Error(`${what}: ${String((e && e.message) || e).split('\n')[0]}`); }
+}
+
 async function ensureMode(panel, mcp, mode, timeoutMs = 8000) {
   await panel.bringToFront();
   await panel.click('.tab[data-tab="ai"]');
   await panel.click(`#mcpModeGrid .mode-btn[data-mode="${mode}"]`);
-  await panel.waitForFunction(
+  await labelled(`panel button ${mode} never became active`, () => panel.waitForFunction(
     (m) => {
       const btn = document.querySelector(`#mcpModeGrid .mode-btn[data-mode="${m}"]`);
       return Boolean(btn && btn.classList.contains('active'));
     },
     mode,
     { timeout: timeoutMs }
-  );
-  await waitForStatus(mcp, (s) => s.mcpPolicy && s.mcpPolicy.mode === mode, timeoutMs);
-  await panel.waitForFunction(
+  ));
+  await labelled(`bridge never reported mode ${mode}`, () => waitForStatus(mcp, (s) => s.mcpPolicy && s.mcpPolicy.mode === mode, timeoutMs));
+  await labelled(`extension never reported mode ${mode}`, () => panel.waitForFunction(
     (m) => new Promise((resolve) => {
       chrome.runtime.sendMessage({ type: 'oub-status' }, (r) => resolve(Boolean(r && r.mcpPolicy && r.mcpPolicy.mode === m)));
     }),
     mode,
     { timeout: timeoutMs }
-  );
+  ));
 }
 
 async function ensureUnpaused(panel, mcp, timeoutMs = 8000) {
