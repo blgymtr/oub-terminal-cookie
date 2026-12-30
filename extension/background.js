@@ -249,6 +249,7 @@ const PRIVILEGED_MSG_TYPES = new Set([
   'oub-cookie-delete', 'oub-heartbeat-now', 'oub-wipe-all',
   'oub-recon-panel', 'oub-recon-reveal',
   'oub-handover-reply', 'oub-save-captcha-solver', 'oub-captcha-solver-status',
+  'oub-hunt-start', 'oub-hunt-config', 'oub-hunt-status', 'oub-hunt-stop',
 ]);
 function isTrustedExtensionSender(sender) {
   if (!sender || typeof sender !== 'object') return false;
@@ -1082,6 +1083,25 @@ async function connectExtWs(cfgIn) {
         broadcastPanel({ type: 'oub-state-update', ws: __extWsReady, wsLatencyMs: __wsLatencyMs, mcpPolicy: nextPolicy });
       }).catch(() => {});
       await wsStateSyncChain;
+      return;
+    }
+    if (msg.t === 'ext-hunt-step' && msg.step) {
+      broadcastPanel({ type: 'oub-hunt-step', step: msg.step });
+      return;
+    }
+    if (msg.t === 'ext-hunt-finding' && msg.finding) {
+      broadcastPanel({ type: 'oub-hunt-finding', finding: msg.finding });
+      return;
+    }
+    if (msg.t === 'ext-hunt-state') {
+      broadcastPanel({
+        type: 'oub-hunt-state',
+        hunt: msg.hunt || null,
+        pending: msg.pending | 0,
+        waiting: msg.waiting | 0,
+        config: msg.config || null,
+        paused: msg.paused === true,
+      });
       return;
     }
     if (msg.t === 'ext-action-cancel' && msg.id) {
@@ -5904,6 +5924,72 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!auth.allow) { sendResponse({ ok: false, code: auth.code, error: auth.reason }); return; }
         const r = await chrome.tabs.sendMessage(tabId, { type: 'oub-mail' }, { frameId: 0 }).catch(() => null);
         sendResponse(r || { ok: false, error: 'could not reach the content script on that tab (reload the tab and retry)' });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  // Start hunt: the Side Panel queues the goal on the bridge; the outside agent picks it up with browser_hunt.
+  if (msg.type === 'oub-hunt-start') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        if (!cfg.token) { sendResponse({ ok: false, error: 'connect the MCP bridge first (MCP/AI tab)' }); return; }
+        if (cfg.paused) { sendResponse({ ok: false, code: 'PAUSED', error: 'STOP is active; press RESUME first' }); return; }
+        const goal = String(msg.goal || '').trim();
+        if (!goal) { sendResponse({ ok: false, error: 'type what the agent should hunt' }); return; }
+        let url = String(msg.url || '').trim();
+        if (!url) {
+          const tab = await getActiveTab();
+          if (tab && tab.url && /^https?:\/\//i.test(tab.url)) url = String(tab.url).slice(0, 500);
+        }
+        let program = String(msg.program || '').trim();
+        if (!program && url) { try { program = new URL(url).hostname; } catch { program = ''; } }
+        const r = await postHub(cfg, '/api/ext/hunt', {
+          action: 'start',
+          goal,
+          url,
+          program,
+          programUrl: String(msg.programUrl || '').trim(),
+          skill: String(msg.skill || '').trim(),
+        });
+        sendResponse(r || { ok: false, error: 'bridge did not answer' });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-hunt-config') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        if (!cfg.token) { sendResponse({ ok: false, error: 'connect the MCP bridge first (MCP/AI tab)' }); return; }
+        const payload = { action: 'config' };
+        if (typeof msg.autoTriage === 'boolean') payload.autoTriage = msg.autoTriage;
+        if (typeof msg.autoDraft === 'boolean') payload.autoDraft = msg.autoDraft;
+        if (msg.webhooks !== undefined) payload.webhooks = Array.isArray(msg.webhooks) ? msg.webhooks : [msg.webhooks];
+        const r = await postHub(cfg, '/api/ext/hunt', payload);
+        sendResponse(r || { ok: false, error: 'bridge did not answer' });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-hunt-status') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        if (!cfg.token) { sendResponse({ ok: false, error: 'no bridge' }); return; }
+        const r = await postHub(cfg, '/api/ext/hunt', { action: 'status' });
+        sendResponse(r || { ok: false, error: 'bridge did not answer' });
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
+  if (msg.type === 'oub-hunt-stop') {
+    (async () => {
+      try {
+        const cfg = await getCfg();
+        if (!cfg.token) { sendResponse({ ok: false, error: 'no bridge' }); return; }
+        const r = await postHub(cfg, '/api/ext/hunt', { action: 'stop' });
+        sendResponse(r || { ok: false, error: 'bridge did not answer' });
       } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
     })();
     return true;

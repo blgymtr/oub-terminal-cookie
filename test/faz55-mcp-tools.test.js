@@ -14,10 +14,10 @@ function makeStubFetch() {
   return { calls, fetchImpl };
 }
 
-test('FAZ5.5-tools: browser_handover, browser_sms_otp, browser_captcha sit after browser_mail_otp and before burp_inspect (29 tools)', async () => {
+test('FAZ5.5-tools: browser_handover, browser_sms_otp, browser_captcha sit after browser_mail_otp and before burp_inspect (30 tools)', async () => {
   const mod = await import('../mcp/browser-mcp.js');
   const names = mod.TOOL_DEFS.map((t) => t.name);
-  assert.equal(names.length, 29);
+  assert.equal(names.length, 30);
   const iMail = names.indexOf('browser_mail_otp');
   const iBurp = names.indexOf('burp_inspect');
   assert.ok(iMail >= 0 && iBurp > iMail);

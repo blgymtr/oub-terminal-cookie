@@ -160,6 +160,178 @@ function sanitizeOpenDialogs(raw) {
   return out;
 }
 
+// --- Start hunt (one-button hunting): bridge-owned queue, op-log and operator settings ---
+export const HUNT_STEP_MAX = 200;
+export const HUNT_FINDING_MAX = 100;
+export const HUNT_QUEUE_MAX = 8;
+export const HUNT_WAIT_DEFAULT_SEC = 300;
+export const HUNT_WAIT_MAX_SEC = 600;
+export const HUNT_WEBHOOK_MAX = 3;
+export const HUNT_WEBHOOK_TIMEOUT_MS = 6_000;
+export const HUNT_PHASES = Object.freeze(['thinking', 'reading', 'tool', 'note', 'done', 'blocked']);
+export const HUNT_SEVERITIES = Object.freeze(['info', 'low', 'medium', 'high', 'critical']);
+
+// The operator types this address in the Side Panel; it is the ONLY place hunt notifications leave the machine.
+export function validateWebhookUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { ok: false, code: 'WEBHOOK_URL_MISSING', error: 'webhook URL is empty' };
+  if (s.length > 500) return { ok: false, code: 'WEBHOOK_URL_INVALID', error: 'webhook URL exceeds 500 chars' };
+  let u;
+  try { u = new URL(s); } catch { return { ok: false, code: 'WEBHOOK_URL_INVALID', error: 'webhook URL is not a valid URL' }; }
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  if (u.protocol === 'http:' && isLoopback) return { ok: true, url: u.toString(), host };
+  if (u.protocol !== 'https:') {
+    return { ok: false, code: 'WEBHOOK_URL_INSECURE', error: 'webhook URL must be https (http only on 127.0.0.1)' };
+  }
+  if (isLoopback) return { ok: true, url: u.toString(), host };
+  // No private / link-local / metadata addresses behind an https URL either.
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    const o = host.split('.').map(Number);
+    const isPrivate = o[0] === 10
+      || o[0] === 127
+      || o[0] === 0
+      || (o[0] === 172 && o[1] >= 16 && o[1] <= 31)
+      || (o[0] === 192 && o[1] === 168)
+      || (o[0] === 169 && o[1] === 254)
+      || (o[0] === 100 && o[1] >= 64 && o[1] <= 127);
+    if (isPrivate) return { ok: false, code: 'WEBHOOK_URL_PRIVATE', error: 'webhook URL points at a private address' };
+  }
+  if (host.includes(':') || /\.(?:local|internal|localhost)$/i.test(host)) {
+    return { ok: false, code: 'WEBHOOK_URL_PRIVATE', error: 'webhook URL points at a private address' };
+  }
+  return { ok: true, url: u.toString(), host };
+}
+
+// Discord/Slack webhook URLs carry their own secret path: never echo one back, not even to the panel.
+export function maskWebhookUrl(raw) {
+  const s = String(raw || '').trim();
+  let u;
+  try { u = new URL(s); } catch { return '(invalid)'; }
+  return `${u.protocol}//${u.host}/***`;
+}
+
+export function normalizeHuntWebhooks(list) {
+  const out = [];
+  const rejected = [];
+  const arr = Array.isArray(list) ? list : (typeof list === 'string' && list.trim() ? [list] : []);
+  for (const raw of arr) {
+    if (out.length >= HUNT_WEBHOOK_MAX) break;
+    const v = validateWebhookUrl(raw);
+    if (!v.ok) { rejected.push({ url: maskWebhookUrl(raw), code: v.code }); continue; }
+    if (!out.includes(v.url)) out.push(v.url);
+  }
+  return { webhooks: out, rejected };
+}
+
+export function normalizeHuntTarget(raw, { seq = 0, now = Date.now() } = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const goal = redactText(String(src.goal || '').trim()).slice(0, 400);
+  if (!goal) return { ok: false, code: 'HUNT_GOAL_REQUIRED', error: 'goal is required' };
+  const clean = (v, max) => redactText(String(v == null ? '' : v).trim()).slice(0, max);
+  let url = '';
+  const rawUrl = String(src.url || '').trim();
+  if (rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol === 'http:' || u.protocol === 'https:') url = u.toString().slice(0, 500);
+    } catch { url = ''; }
+  }
+  let programUrl = '';
+  const rawProgram = String(src.programUrl || '').trim();
+  if (rawProgram) {
+    try {
+      const u = new URL(rawProgram);
+      if (u.protocol === 'https:' || u.protocol === 'http:') programUrl = u.toString().slice(0, 500);
+    } catch { programUrl = ''; }
+  }
+  return {
+    ok: true,
+    hunt: {
+      id: `hunt-${now.toString(36)}-${seq}`,
+      goal,
+      url,
+      program: clean(src.program, 120),
+      programUrl,
+      skill: clean(src.skill, 80),
+      queuedAt: now,
+    },
+  };
+}
+
+export function normalizeHuntStep(raw, { huntId = '', seq = 0, now = Date.now() } = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const phaseRaw = String(src.phase || 'tool').trim().toLowerCase();
+  const phase = HUNT_PHASES.includes(phaseRaw) ? phaseRaw : 'note';
+  const title = redactText(String(src.title || '').trim()).slice(0, 120) || phase;
+  return {
+    n: seq,
+    huntId: String(huntId || src.huntId || '').slice(0, 64),
+    phase,
+    title,
+    detail: redactText(String(src.detail == null ? '' : src.detail).trim()).slice(0, 400),
+    tool: redactText(String(src.tool == null ? '' : src.tool).trim()).slice(0, 60),
+    at: now,
+  };
+}
+
+export function normalizeHuntFinding(raw, { huntId = '', seq = 0, now = Date.now() } = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const title = redactText(String(src.title || '').trim()).slice(0, 160);
+  if (!title) return { ok: false, code: 'HUNT_FINDING_TITLE_REQUIRED', error: 'title is required' };
+  const sevRaw = String(src.severity || 'info').trim().toLowerCase();
+  let host = '';
+  try { host = String(src.host || '').trim().toLowerCase().slice(0, 120); } catch { host = ''; }
+  return {
+    ok: true,
+    finding: {
+      id: `find-${now.toString(36)}-${seq}`,
+      huntId: String(huntId || src.huntId || '').slice(0, 64),
+      title,
+      severity: HUNT_SEVERITIES.includes(sevRaw) ? sevRaw : 'info',
+      host,
+      detail: redactText(String(src.detail == null ? '' : src.detail).trim()).slice(0, 600),
+      at: now,
+    },
+  };
+}
+
+// One shape that Slack (text), Discord (content) and generic receivers all understand.
+export function buildHuntWebhookBody(event, summary, extra = {}) {
+  const text = redactText(String(summary || '').trim()).slice(0, 900);
+  return {
+    source: 'oub-cookie',
+    event: String(event || 'note').slice(0, 24),
+    at: new Date().toISOString(),
+    text,
+    content: text,
+    ...(extra && typeof extra === 'object' ? { fields: extra } : {}),
+  };
+}
+
+export async function postHuntWebhook(url, body, { fetchImpl = globalThis.fetch, timeoutMs = HUNT_WEBHOOK_TIMEOUT_MS } = {}) {
+  const v = validateWebhookUrl(url);
+  if (!v.ok) return { ok: false, code: v.code, error: v.error };
+  if (typeof fetchImpl !== 'function') return { ok: false, code: 'WEBHOOK_NO_FETCH', error: 'fetch unavailable' };
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), Math.max(500, Number(timeoutMs) || HUNT_WEBHOOK_TIMEOUT_MS));
+  if (timer.unref) timer.unref();
+  try {
+    const res = await fetchImpl(v.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+      signal: ac.signal,
+    });
+    return { ok: res.status >= 200 && res.status < 400, status: res.status, host: v.host };
+  } catch (e) {
+    const msg = redactText(String((e && e.message) || e)).slice(0, 120);
+    return { ok: false, code: ac.signal.aborted ? 'WEBHOOK_TIMEOUT' : 'WEBHOOK_FAILED', error: msg, host: v.host };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export const TOOL_DEFS = Object.freeze([
   {
     name: 'browser_status',
@@ -715,6 +887,26 @@ export const TOOL_DEFS = Object.freeze([
         pathContains: { type: 'string' },
         status: { type: 'integer' },
         limit: { type: 'integer', minimum: 1, maximum: 80 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_hunt',
+    side: 'read',
+    description: 'One-button hunting loop driven by the human Side Panel. Loop: browser_hunt{action:"next"} waits (long poll) until the operator presses Start hunt and returns their goal, target URL and program -> work the goal with the other browser_* tools, reporting each move with action:"step" so the panel shows it live -> record anything you find with action:"finding" (the reply says whether the operator wants you to triage it and write a report draft, and gives the program URL) -> send a final action:"step" with phase "done" (or "blocked" when you need the human) -> call next again. Drafts are only ever WRITTEN, never submitted.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['next', 'step', 'finding', 'status'] },
+        timeoutSec: { type: 'integer', minimum: 5, maximum: HUNT_WAIT_MAX_SEC, description: 'next: how long to wait for the operator (default 300).' },
+        phase: { type: 'string', enum: [...HUNT_PHASES], description: 'step: thinking | reading | tool | note | done | blocked.' },
+        title: { type: 'string', maxLength: 160, description: 'step: short line shown on the card. finding: the finding title.' },
+        detail: { type: 'string', maxLength: 600 },
+        tool: { type: 'string', maxLength: 60, description: 'step: which tool this move used, e.g. browser_read.' },
+        severity: { type: 'string', enum: [...HUNT_SEVERITIES], description: 'finding: severity.' },
+        host: { type: 'string', maxLength: 120, description: 'finding: the in-scope host it was found on.' },
       },
       additionalProperties: false,
     },
@@ -1522,6 +1714,43 @@ export function createMcpEngine({
       return toolResultJson(markUntrusted(r), !r || !r.ok);
     }
 
+    if (name === 'browser_hunt') {
+      const action = String(args.action || '').trim().toLowerCase();
+      if (!['next', 'step', 'finding', 'status'].includes(action)) {
+        return toolResultJson({ ok: false, code: 'INVALID_ACTION', error: `unknown browser_hunt action: ${action || '(empty)'}` }, true);
+      }
+      if (action === 'next') {
+        const waitSec = Math.min(HUNT_WAIT_MAX_SEC, Math.max(5, Number(args.timeoutSec) || HUNT_WAIT_DEFAULT_SEC));
+        // The goal is the operator's own instruction (typed in the Side Panel), not page content.
+        const r = await callHub({ op: 'hunt', action: 'next', waitMs: waitSec * 1000 }, { timeoutMs: waitSec * 1000 + 15_000 });
+        return toolResultJson(r, !r || !r.ok);
+      }
+      if (action === 'step') {
+        const r = await callHub({
+          op: 'hunt',
+          action: 'step',
+          phase: args.phase,
+          title: args.title,
+          detail: args.detail,
+          tool: args.tool,
+        });
+        return toolResultJson(r, !r || !r.ok);
+      }
+      if (action === 'finding') {
+        const r = await callHub({
+          op: 'hunt',
+          action: 'finding',
+          title: args.title,
+          detail: args.detail,
+          severity: args.severity,
+          host: args.host,
+        });
+        return toolResultJson(r, !r || !r.ok);
+      }
+      const r = await callHub({ op: 'hunt', action: 'status' });
+      return toolResultJson(r, !r || !r.ok);
+    }
+
     if (name === 'burp_inspect') {
       const r = await callHub({
         op: 'burp',
@@ -1730,6 +1959,15 @@ export async function startStandaloneBridge({
   // Saved freeBrowse:true MUST NOT resurrect unless --free-browse is explicitly passed.
   let unrestricted = Boolean(freeBrowse);
   let unauthedWsCount = 0;
+  // Operator-owned hunt settings (Auto triage & draft + notification webhooks) survive a bridge restart.
+  const persistedHunt = persisted.hunt && typeof persisted.hunt === 'object' && !Array.isArray(persisted.hunt)
+    ? persisted.hunt
+    : {};
+  let huntConfig = {
+    autoTriage: persistedHunt.autoTriage !== false,
+    autoDraft: persistedHunt.autoDraft !== false,
+    webhooks: normalizeHuntWebhooks(persistedHunt.webhooks).webhooks,
+  };
   const pendingApprovals = new Map();
   const wsSockets = new Set();
   const actionMeta = new Map();
@@ -1809,6 +2047,7 @@ export async function startStandaloneBridge({
       policyRevision,
       // Persist human-selected mode, never an ephemeral CLI --permission ceiling.
       mcpPolicy: { mode: humanMode, allowContent: extBridge.getMcpPolicy().allowContent },
+      hunt: { autoTriage: huntConfig.autoTriage, autoDraft: huntConfig.autoDraft, webhooks: huntConfig.webhooks.slice() },
       updatedAt: new Date().toISOString(),
     });
   };
@@ -1954,6 +2193,94 @@ export async function startStandaloneBridge({
     return pub;
   };
 
+  // --- Start hunt: the operator queues a goal in the Side Panel, the outside agent long-polls for it ---
+  const huntPending = [];
+  const huntWaiters = [];
+  const huntSteps = [];
+  const huntFindings = [];
+  let huntSeq = 0;
+  let huntStepSeq = 0;
+  let huntCurrent = null;
+
+  const huntAgentConfig = () => ({
+    autoTriage: huntConfig.autoTriage,
+    autoDraft: huntConfig.autoDraft,
+    webhookCount: huntConfig.webhooks.length,
+  });
+  const huntPanelConfig = () => ({
+    autoTriage: huntConfig.autoTriage,
+    autoDraft: huntConfig.autoDraft,
+    webhooks: huntConfig.webhooks.map(maskWebhookUrl),
+  });
+  const huntPublicState = () => ({
+    hunt: huntCurrent,
+    pending: huntPending.length,
+    waiting: huntWaiters.length,
+    steps: huntSteps.slice(-HUNT_STEP_MAX),
+    findings: huntFindings.slice(-HUNT_FINDING_MAX),
+    config: huntPanelConfig(),
+    paused,
+  });
+  const huntBroadcastState = () => {
+    extBridge.broadcastWs({
+      t: 'ext-hunt-state',
+      instanceId,
+      hunt: huntCurrent,
+      pending: huntPending.length,
+      waiting: huntWaiters.length,
+      config: huntPanelConfig(),
+      paused,
+    });
+  };
+  const huntRecordStep = (raw, huntId) => {
+    huntStepSeq++;
+    const step = normalizeHuntStep(raw, { huntId, seq: huntStepSeq });
+    huntSteps.push(step);
+    while (huntSteps.length > HUNT_STEP_MAX) huntSteps.shift();
+    extBridge.broadcastWs({ t: 'ext-hunt-step', instanceId, step });
+    return step;
+  };
+  const huntNotify = (event, summary, fields) => {
+    if (!huntConfig.webhooks.length) return;
+    const body = buildHuntWebhookBody(event, summary, fields);
+    for (const url of huntConfig.webhooks.slice()) {
+      postHuntWebhook(url, body).then((r) => {
+        if (!r || r.ok) return;
+        huntRecordStep({
+          phase: 'note',
+          title: 'webhook not delivered',
+          detail: `${r.code || 'WEBHOOK_FAILED'} (${r.host || 'unknown host'})`,
+        }, huntCurrent ? huntCurrent.id : '');
+      }).catch(() => { /* notifications never break a hunt */ });
+    }
+  };
+  const huntDropWaiter = (rec) => {
+    const i = huntWaiters.indexOf(rec);
+    if (i !== -1) huntWaiters.splice(i, 1);
+    if (rec && rec.timer) clearTimeout(rec.timer);
+  };
+  const huntWakeWaiters = () => {
+    while (huntWaiters.length && huntPending.length) {
+      const rec = huntWaiters[0];
+      huntDropWaiter(rec);
+      huntCurrent = huntPending.shift();
+      huntStepSeq = 0;
+      huntSteps.length = 0;
+      rec.deliver({ ok: true, hunt: huntCurrent, config: huntAgentConfig(), instanceId });
+    }
+    huntBroadcastState();
+  };
+  const huntAbort = (code, error) => {
+    huntPending.length = 0;
+    while (huntWaiters.length) {
+      const rec = huntWaiters[0];
+      huntDropWaiter(rec);
+      rec.deliver({ ok: false, code, error, instanceId });
+    }
+    huntCurrent = null;
+    huntBroadcastState();
+  };
+
   const server = http.createServer((req, res) => {
     const answer = (code, obj) => {
       if (res.writableEnded || res.destroyed) return;
@@ -2055,6 +2382,69 @@ export async function startStandaloneBridge({
         answer(200, { ok: true });
         return;
       }
+      // Side Panel: queue a hunt (Start hunt), save Auto triage & draft / webhooks, or read hunt state.
+      if (u.pathname === '/api/ext/hunt') {
+        const action = String(body.action || 'status').trim().toLowerCase();
+        if (action === 'status') {
+          answer(200, { ok: true, instanceId, ...huntPublicState() });
+          return;
+        }
+        if (action === 'config') {
+          let changed = false;
+          if (typeof body.autoTriage === 'boolean' && body.autoTriage !== huntConfig.autoTriage) {
+            huntConfig.autoTriage = body.autoTriage;
+            changed = true;
+          }
+          if (typeof body.autoDraft === 'boolean' && body.autoDraft !== huntConfig.autoDraft) {
+            huntConfig.autoDraft = body.autoDraft;
+            changed = true;
+          }
+          let rejected = [];
+          if (body.webhooks !== undefined) {
+            const norm = normalizeHuntWebhooks(body.webhooks);
+            rejected = norm.rejected;
+            if (JSON.stringify(norm.webhooks) !== JSON.stringify(huntConfig.webhooks)) {
+              huntConfig.webhooks = norm.webhooks;
+              changed = true;
+            }
+          }
+          if (changed) persistState();
+          huntBroadcastState();
+          answer(200, { ok: true, instanceId, config: huntPanelConfig(), ...(rejected.length ? { rejected } : {}) });
+          return;
+        }
+        if (action === 'start') {
+          if (paused) {
+            answer(403, { ok: false, code: 'PAUSED', error: 'Paused (STOP is active); resume before starting a hunt', instanceId });
+            return;
+          }
+          if (huntPending.length >= HUNT_QUEUE_MAX) {
+            answer(429, { ok: false, code: 'HUNT_QUEUE_FULL', error: `at most ${HUNT_QUEUE_MAX} queued hunts`, instanceId });
+            return;
+          }
+          huntSeq++;
+          const norm = normalizeHuntTarget(body, { seq: huntSeq });
+          if (!norm.ok) { answer(400, { ok: false, code: norm.code, error: norm.error, instanceId }); return; }
+          huntPending.push(norm.hunt);
+          huntWakeWaiters();
+          answer(200, {
+            ok: true,
+            instanceId,
+            queued: norm.hunt,
+            delivered: huntCurrent ? huntCurrent.id === norm.hunt.id : false,
+            pending: huntPending.length,
+            config: huntPanelConfig(),
+          });
+          return;
+        }
+        if (action === 'stop') {
+          huntAbort('HUNT_STOPPED', 'operator stopped the hunt in the Side Panel');
+          answer(200, { ok: true, instanceId, stopped: true, ...huntPublicState() });
+          return;
+        }
+        answer(400, { ok: false, code: 'UNKNOWN_HUNT_ACTION', error: `unknown hunt action: ${action}`, instanceId });
+        return;
+      }
       if (u.pathname === '/api/ext/mcp-policy') {
         const cur = extBridge.getMcpPolicy();
         const prevHumanMode = humanMode;
@@ -2080,7 +2470,7 @@ export async function startStandaloneBridge({
       if (u.pathname === '/api/ext/set-paused') {
         const nextPaused = Boolean(body.paused);
         paused = nextPaused;
-        if (paused) abortFaz4Requests();
+        if (paused) { abortFaz4Requests(); huntAbort('PAUSED', 'STOP pressed in the Side Panel'); }
         policyRevision++;
         extBridge.setPaused('all', paused);
         persistState();
@@ -2127,6 +2517,7 @@ export async function startStandaloneBridge({
           if (action === 'pause') {
             paused = true;
             abortFaz4Requests();
+            huntAbort('PAUSED', 'the agent paused the session');
             policyRevision++;
             extBridge.setPaused('all', true);
             persistState();
@@ -2177,6 +2568,108 @@ export async function startStandaloneBridge({
             return;
           }
           answer(400, { ok: false, error: `unknown target action: ${action}` });
+          return;
+        }
+        // Hunt loop: answered by the bridge itself, never forwarded to the extension.
+        if (op === 'hunt') {
+          const action = String(body.action || 'status').trim().toLowerCase();
+          if (action === 'status') {
+            answer(200, {
+              ok: true,
+              instanceId,
+              hunt: huntCurrent,
+              pending: huntPending.length,
+              steps: huntSteps.slice(-40),
+              findings: huntFindings.slice(-20),
+              config: huntAgentConfig(),
+              paused,
+            });
+            return;
+          }
+          if (action === 'next') {
+            if (paused) {
+              answer(403, { ok: false, code: 'PAUSED', error: 'Paused (STOP is active); human resume required in Side Panel', instanceId });
+              return;
+            }
+            if (huntPending.length) {
+              huntCurrent = huntPending.shift();
+              huntStepSeq = 0;
+              huntSteps.length = 0;
+              huntBroadcastState();
+              answer(200, { ok: true, instanceId, hunt: huntCurrent, config: huntAgentConfig() });
+              return;
+            }
+            const waitMs = Math.min(
+              HUNT_WAIT_MAX_SEC * 1000,
+              Math.max(1_000, Number(body.waitMs) || HUNT_WAIT_DEFAULT_SEC * 1000),
+            );
+            const rec = {
+              timer: null,
+              done: false,
+              deliver: (payload) => {
+                if (rec.done) return;
+                rec.done = true;
+                answer(payload && payload.ok ? 200 : 403, payload);
+              },
+            };
+            rec.timer = setTimeout(() => {
+              huntDropWaiter(rec);
+              rec.deliver({
+                ok: true,
+                instanceId,
+                idle: true,
+                waitedMs: waitMs,
+                config: huntAgentConfig(),
+                hint: 'No hunt queued yet. The operator has not pressed Start hunt; call browser_hunt{action:"next"} again to keep waiting.',
+              });
+            }, waitMs);
+            if (rec.timer.unref) rec.timer.unref();
+            huntWaiters.push(rec);
+            res.once('close', () => {
+              if (!rec.done) { rec.done = true; huntDropWaiter(rec); }
+            });
+            huntBroadcastState();
+            return;
+          }
+          if (action === 'step') {
+            const step = huntRecordStep(body, huntCurrent ? huntCurrent.id : '');
+            if (step.phase === 'done' || step.phase === 'blocked') {
+              huntNotify(step.phase === 'done' ? 'done' : 'blocked', `${step.phase === 'done' ? 'Hunt finished' : 'Hunt blocked'}: ${step.title}${step.detail ? ' -- ' + step.detail : ''}`, {
+                goal: huntCurrent ? huntCurrent.goal : '',
+                program: huntCurrent ? huntCurrent.program : '',
+              });
+              if (step.phase === 'done') { huntCurrent = null; huntBroadcastState(); }
+            }
+            answer(200, { ok: true, instanceId, step, logged: huntSteps.length });
+            return;
+          }
+          if (action === 'finding') {
+            const norm = normalizeHuntFinding(body, { huntId: huntCurrent ? huntCurrent.id : '', seq: huntFindings.length + 1 });
+            if (!norm.ok) { answer(400, { ok: false, code: norm.code, error: norm.error, instanceId }); return; }
+            huntFindings.push(norm.finding);
+            while (huntFindings.length > HUNT_FINDING_MAX) huntFindings.shift();
+            extBridge.broadcastWs({ t: 'ext-hunt-finding', instanceId, finding: norm.finding });
+            huntRecordStep({
+              phase: 'note',
+              title: `finding: ${norm.finding.title}`,
+              detail: `${norm.finding.severity}${norm.finding.host ? ' on ' + norm.finding.host : ''}`,
+            }, norm.finding.huntId);
+            huntNotify('finding', `Finding (${norm.finding.severity}): ${norm.finding.title}${norm.finding.host ? ' on ' + norm.finding.host : ''}${norm.finding.detail ? ' -- ' + norm.finding.detail : ''}`, {
+              severity: norm.finding.severity,
+              program: huntCurrent ? huntCurrent.program : '',
+            });
+            answer(200, {
+              ok: true,
+              instanceId,
+              finding: norm.finding,
+              triage: huntConfig.autoTriage,
+              draft: huntConfig.autoDraft,
+              programUrl: huntCurrent ? huntCurrent.programUrl : '',
+              notice: 'Write the report draft only. Never submit it; the human submits.',
+            });
+            return;
+          }
+          answer(400, { ok: false, code: 'UNKNOWN_HUNT_ACTION', error: `unknown hunt action: ${action}`, instanceId });
           return;
         }
         if (op === 'drive') {

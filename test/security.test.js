@@ -159,6 +159,7 @@ test('Standalone MCP server enforces read-only ceiling, 128 KiB cap, and starts 
     'browser_sms_otp',
     'browser_captcha',
     'burp_inspect',
+    'browser_hunt',
   ];
   assert.deepEqual(mcpMod.TOOL_DEFS.map((t) => t.name), expectedTools);
   const ro = mcpMod.createMcpEngine({ hubUrl: 'http://127.0.0.1:7788', token: 'test-token-1234567890abcdef', permission: 'read-only' });

@@ -635,6 +635,8 @@
       const tab = btn.dataset.tab;
       for (const b of document.querySelectorAll('.tab')) b.classList.toggle('active', b === btn);
       for (const p of document.querySelectorAll('.panel')) p.classList.toggle('active', p.id === 'tab-' + tab);
+      if (tab === 'hunt') renderHunt();
+      if (tab === 'findings') { refreshHunt(); refreshHubFindings(); }
       if (tab === 'audit') refreshAudit();
       if (tab === 'vault') refreshStatus();
       if (tab === 'recon') renderRecon();
@@ -1109,6 +1111,7 @@
   stopBtn.addEventListener('click', async () => {
     const next = !paused;
     const r = await send({ type: 'oub-set-paused', paused: next });
+    if (next) { send({ type: 'oub-hunt-stop' }); huntEnd(); }
     if (r && r.ok) {
       setPausedUi(r.paused);
       if (r.syncError) {
@@ -1199,6 +1202,298 @@
     }
   });
 
+
+  // --- Start hunt: one-button hunting driven from this panel through the bridge ---
+  let huntRunning = false;
+  let huntStartedAt = 0;
+  let huntToolCount = 0;
+  let huntPhase = 'thinking';
+  let huntSteps = [];
+  let huntFindings = [];
+  let hubFindings = [];
+  let huntSkills = [];
+  let huntTimer = null;
+
+  const HUNT_PHASE_LABEL = {
+    thinking: 'Thinking...',
+    reading: 'Reading the page',
+    tool: 'Running tools',
+    note: 'Working',
+    done: 'Done',
+    blocked: 'Blocked -- needs you',
+  };
+
+  function huntStatusText() {
+    const label = HUNT_PHASE_LABEL[huntPhase] || 'Working';
+    if (!huntRunning) return label;
+    const secs = Math.max(0, Math.round((Date.now() - huntStartedAt) / 1000));
+    return label + ' - ' + secs + 's - ' + huntToolCount + ' tools';
+  }
+
+  function renderHuntSteps() {
+    const wrap = $('huntSteps');
+    if (!wrap) return;
+    clearNode(wrap);
+    for (const st of huntSteps.slice(-40)) {
+      const row = document.createElement('div');
+      row.className = 'hunt-step' + (st.phase === 'done' ? ' done' : (st.phase === 'blocked' ? ' blocked' : ''));
+      const ic = document.createElement('span');
+      ic.className = 'hs-ic';
+      ic.textContent = st.phase === 'done' ? '[ok]' : (st.phase === 'blocked' ? '[!]' : '[>]');
+      const tx = document.createElement('span');
+      tx.className = 'hs-tx';
+      tx.textContent = String(st.title || '') + (st.detail ? ' -- ' + String(st.detail) : '');
+      row.appendChild(ic);
+      row.appendChild(tx);
+      if (st.tool) {
+        const tl = document.createElement('span');
+        tl.className = 'hs-tool';
+        tl.textContent = String(st.tool);
+        row.appendChild(tl);
+      }
+      wrap.appendChild(row);
+    }
+    wrap.scrollTop = wrap.scrollHeight;
+  }
+
+  function renderHunt() {
+    const box = document.querySelector('.hunt-box');
+    if (box) box.classList.toggle('running', huntRunning);
+    const st = $('huntStatus');
+    if (st) st.textContent = huntStatusText();
+    renderHuntSteps();
+  }
+
+  function startHuntTicker() {
+    if (huntTimer) return;
+    huntTimer = setInterval(() => {
+      if (!huntRunning) return;
+      const st = $('huntStatus');
+      if (st) st.textContent = huntStatusText();
+    }, 1000);
+  }
+
+  function huntBegin(goal) {
+    huntRunning = true;
+    huntStartedAt = Date.now();
+    huntToolCount = 0;
+    huntPhase = 'thinking';
+    huntSteps = [];
+    const echo = $('huntGoalEcho');
+    if (echo) echo.textContent = String(goal || '');
+    renderHunt();
+    startHuntTicker();
+  }
+
+  function huntEnd() {
+    huntRunning = false;
+    huntPhase = 'thinking';
+    renderHunt();
+  }
+
+  function findingSevClass(sev) {
+    const s = String(sev || 'info').toLowerCase();
+    if (s === 'critical' || s === 'high') return 'bad';
+    if (s === 'medium') return 'warn';
+    return 'acc';
+  }
+
+  function renderFindings() {
+    const wrap = $('huntFindingsList');
+    const counter = $('findingsCount');
+    const rows = [];
+    for (const f of huntFindings) {
+      rows.push({ at: Number(f.at) || 0, severity: f.severity, title: f.title, host: f.host, detail: f.detail, src: 'hunt' });
+    }
+    for (const f of hubFindings) {
+      rows.push({
+        at: Number(f.at) || 0,
+        severity: f.severity,
+        title: String(f.kind || 'finding'),
+        host: (f.host || '') + (f.path || ''),
+        detail: (f.cookieName ? '[' + f.cookieName + '] ' : '') + (f.detail || ''),
+        src: 'passive',
+      });
+    }
+    rows.sort((a, b) => b.at - a.at);
+    if (counter) {
+      counter.textContent = String(rows.length);
+      counter.classList.toggle('zero', rows.length === 0);
+    }
+    if (!wrap) return;
+    clearNode(wrap);
+    if (!rows.length) {
+      const m = document.createElement('div');
+      m.className = 'muted';
+      m.textContent = 'No findings yet.';
+      wrap.appendChild(m);
+      return;
+    }
+    for (const r of rows.slice(0, 60)) {
+      const box = document.createElement('div');
+      box.className = 'hunt-find';
+      const top = document.createElement('div');
+      top.className = 'hunt-find-top';
+      top.appendChild(makeTag(String(r.severity || 'info').toUpperCase(), findingSevClass(r.severity)));
+      top.appendChild(makeTag(r.src === 'hunt' ? 'HUNT' : 'PASSIVE', r.src === 'hunt' ? 'acc' : ''));
+      const ttl = document.createElement('b');
+      ttl.textContent = String(r.title || '');
+      top.appendChild(ttl);
+      box.appendChild(top);
+      if (r.host) {
+        const h = document.createElement('div');
+        h.className = 'muted';
+        h.textContent = String(r.host);
+        box.appendChild(h);
+      }
+      if (r.detail) {
+        const d = document.createElement('div');
+        d.textContent = String(r.detail);
+        box.appendChild(d);
+      }
+      wrap.appendChild(box);
+    }
+  }
+
+  function applyHuntConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return;
+    if ($('huntAutoTriage') && typeof cfg.autoTriage === 'boolean') $('huntAutoTriage').checked = cfg.autoTriage;
+    if ($('huntAutoDraft') && typeof cfg.autoDraft === 'boolean') $('huntAutoDraft').checked = cfg.autoDraft;
+    const wh = $('huntWebhook');
+    if (wh && Array.isArray(cfg.webhooks) && !wh.value) wh.placeholder = cfg.webhooks[0] || 'https://discord.com/api/webhooks/...';
+  }
+
+  async function refreshHunt() {
+    const r = await send({ type: 'oub-hunt-status' });
+    if (!r || !r.ok) return;
+    applyHuntConfig(r.config);
+    if (Array.isArray(r.findings)) huntFindings = r.findings;
+    if (Array.isArray(r.steps) && r.steps.length) huntSteps = r.steps;
+    if (r.hunt && r.hunt.goal) {
+      if (!huntRunning) huntBegin(r.hunt.goal);
+    } else if (huntRunning && !(r.hunt && r.hunt.goal)) {
+      huntEnd();
+    }
+    renderHunt();
+    renderFindings();
+  }
+
+  async function refreshHubFindings() {
+    const fr = await send({ type: 'oub-findings' });
+    hubFindings = (fr && Array.isArray(fr.findings)) ? fr.findings : [];
+    renderFindings();
+  }
+
+  async function loadHuntSkills() {
+    if (huntSkills.length) return huntSkills;
+    const r = await send({ type: 'oub-skills' });
+    huntSkills = (r && r.ok && Array.isArray(r.skills)) ? r.skills : [];
+    return huntSkills;
+  }
+
+  function renderHuntSkills() {
+    const wrap = $('huntSkills');
+    if (!wrap) return;
+    clearNode(wrap);
+    for (const sk of huntSkills.slice(0, 12)) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'chip';
+      chip.textContent = String(sk.name || sk.id || 'skill');
+      chip.addEventListener('click', () => {
+        if ($('huntGoal')) $('huntGoal').value = String(sk.goal || sk.name || '');
+        wrap.classList.remove('show');
+      });
+      wrap.appendChild(chip);
+    }
+    if (!huntSkills.length) {
+      const m = document.createElement('span');
+      m.className = 'muted';
+      m.textContent = 'No skills available.';
+      wrap.appendChild(m);
+    }
+  }
+
+  if ($('btn-start-hunt')) $('btn-start-hunt').addEventListener('click', async () => {
+    const goalEl = $('huntGoal');
+    const goal = goalEl ? goalEl.value.trim() : '';
+    if (!goal) { setStatus('Type what the agent should hunt first'); return; }
+    setStatus('Queueing hunt on the bridge...');
+    const r = await send({ type: 'oub-hunt-start', goal });
+    if (r && r.ok) {
+      huntBegin(goal);
+      addFeedRow('Start hunt: ' + goal, true, Date.now());
+      setStatus(r.delivered ? 'Hunt handed to the agent' : 'Hunt queued -- waiting for the agent to pick it up');
+      applyHuntConfig(r.config);
+    } else {
+      setStatus((r && r.error) || 'Could not start the hunt');
+      addFeedRow('Start hunt refused: ' + ((r && r.error) || 'unknown'), false, Date.now());
+    }
+  });
+
+  if ($('btn-choose-skill')) $('btn-choose-skill').addEventListener('click', async () => {
+    const wrap = $('huntSkills');
+    if (!wrap) return;
+    if (wrap.classList.contains('show')) { wrap.classList.remove('show'); return; }
+    await loadHuntSkills();
+    renderHuntSkills();
+    wrap.classList.add('show');
+  });
+
+  if ($('btn-save-hunt')) $('btn-save-hunt').addEventListener('click', async () => {
+    const webhook = $('huntWebhook') ? $('huntWebhook').value.trim() : '';
+    const r = await send({
+      type: 'oub-hunt-config',
+      autoTriage: $('huntAutoTriage') ? $('huntAutoTriage').checked : true,
+      autoDraft: $('huntAutoDraft') ? $('huntAutoDraft').checked : true,
+      webhooks: webhook ? [webhook] : [],
+    });
+    const el = $('huntCfgStatus');
+    if (r && r.ok) {
+      applyHuntConfig(r.config);
+      if ($('huntWebhook')) $('huntWebhook').value = '';
+      const rejected = Array.isArray(r.rejected) ? r.rejected : [];
+      const txt = rejected.length ? 'Saved; webhook refused (' + String(rejected[0].code || 'invalid') + ')' : 'Saved';
+      if (el) { el.textContent = txt; el.className = rejected.length ? 'muted sync-err' : 'muted'; }
+      setStatus('Hunt settings saved' + (rejected.length ? ' -- webhook refused' : ''));
+    } else {
+      if (el) { el.textContent = (r && r.error) || 'Save failed'; el.className = 'muted sync-err'; }
+      setStatus((r && r.error) || 'Could not save hunt settings');
+    }
+  });
+
+  if ($('btn-findings-refresh')) $('btn-findings-refresh').addEventListener('click', async () => {
+    await refreshHunt();
+    await refreshHubFindings();
+    setStatus('Findings refreshed');
+  });
+
+  function onHuntStep(step) {
+    if (!step || typeof step !== 'object') return;
+    if (!huntRunning) { huntBegin(''); refreshHunt(); }
+    huntSteps.push(step);
+    while (huntSteps.length > 200) huntSteps.shift();
+    if (step.tool) huntToolCount++;
+    huntPhase = String(step.phase || 'note');
+    renderHunt();
+    if (huntPhase === 'done') {
+      addFeedRow('Hunt finished: ' + String(step.title || ''), true, Date.now());
+      huntEnd();
+    }
+    if (huntPhase === 'blocked') {
+      addFeedRow('Hunt blocked: ' + String(step.title || ''), false, Date.now());
+      setStatus('Hunt blocked -- the agent needs you');
+    }
+  }
+
+  function onHuntFinding(finding) {
+    if (!finding || typeof finding !== 'object') return;
+    huntFindings.push(finding);
+    while (huntFindings.length > 100) huntFindings.shift();
+    renderFindings();
+    addFeedRow('Finding (' + String(finding.severity || 'info') + '): ' + String(finding.title || ''), true, Date.now());
+  }
+
   // Bottom prompt composer
   async function submitPrompt() {
     const box = $('prompt');
@@ -1230,6 +1525,13 @@
       pendingHandovers = pendingHandovers.filter((h) => h.id !== msg.id);
       renderHandovers();
     }
+    if (msg.type === 'oub-hunt-step' && msg.step) onHuntStep(msg.step);
+    if (msg.type === 'oub-hunt-finding' && msg.finding) onHuntFinding(msg.finding);
+    if (msg.type === 'oub-hunt-state') {
+      if (msg.config) applyHuntConfig(msg.config);
+      if (msg.paused === true && huntRunning) huntEnd();
+      if (!msg.hunt && !msg.pending && huntRunning && msg.paused === true) huntEnd();
+    }
     if (msg.type === 'oub-approval-update' && Array.isArray(msg.pendingApprovals)) { pendingApprovals = msg.pendingApprovals; renderApprovals(); }
     if (msg.type === 'oub-state-update') {
       if (typeof msg.paused === 'boolean') setPausedUi(msg.paused);
@@ -1258,6 +1560,8 @@
 
   refreshStatus();
   refreshCaptchaSolver();
+  refreshHunt();
+  refreshHubFindings();
   setInterval(refreshStatus, 5000);
   setInterval(() => { if (pendingHandovers.length) renderHandovers(); }, 1000);
 })();

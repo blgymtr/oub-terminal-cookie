@@ -295,9 +295,9 @@ test('FAZ4-6: writeEvidencePack writes SHA-256 manifest, redacts secrets/PII, bl
   }
 });
 
-test('FAZ4-7: TOOL_DEFS has 29 tools incl. browser_recon, browser_network upgraded, .gitignore has oob-files/, package.json has test:e2e:faz4', async () => {
+test('FAZ4-7: TOOL_DEFS has 30 tools incl. browser_recon, browser_network upgraded, .gitignore has oob-files/, package.json has test:e2e:faz4', async () => {
   const names = TOOL_DEFS.map((t) => t.name);
-  assert.equal(names.length, 29);
+  assert.equal(names.length, 30);
   for (const t of ['browser_replay', 'browser_authz_diff', 'browser_evidence_pack', 'browser_recon']) {
     assert.equal(names.includes(t), true, `missing ${t}`);
   }

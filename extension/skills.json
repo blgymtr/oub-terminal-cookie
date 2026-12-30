@@ -1,0 +1,10 @@
+{
+  "skills": [
+    { "id": "recon-scope", "name": "Scope & recon", "goal": "Read the program policy page, list the in-scope assets, then map the main app passively. Do not touch anything out of scope." },
+    { "id": "hunt-idor", "name": "IDOR / object access", "goal": "Map every object id in the app, then test cross-account access on each one with the A and B sessions. Report only what you can reproduce." },
+    { "id": "hunt-auth", "name": "Auth & session", "goal": "Walk login, logout, password reset and session rotation. Look for tokens that survive logout, weak reset links and fixation." },
+    { "id": "hunt-xss", "name": "Client-side injection", "goal": "Find every reflected and stored input sink in the client bundle, then test the ones that reach a dangerous sink." },
+    { "id": "hunt-api", "name": "API surface", "goal": "Pull every API spec and client route you can read, then diff old and new versions for missing authorization and rate limits." },
+    { "id": "hunt-logic", "name": "Business logic", "goal": "Walk the money and permission flows step by step. Look for skipped steps, replayed steps and race windows." }
+  ]
+}

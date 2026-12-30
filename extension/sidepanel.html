@@ -55,6 +55,7 @@
 
   <div class="tabs">
     <button class="tab active" data-tab="hunt" type="button">Hunt</button>
+    <button class="tab" data-tab="findings" type="button">Findings <span class="tab-count" id="findingsCount">0</span></button>
     <button class="tab" data-tab="recon" type="button">Recon</button>
     <button class="tab" data-tab="inspect" type="button">Inspect</button>
     <button class="tab" data-tab="vault" type="button">Vault</button>
@@ -65,6 +66,23 @@
   <main>
     <!-- HUNT TAB -->
     <section class="panel active" id="tab-hunt">
+      <div class="hunt-box">
+        <div class="hunt-empty" id="huntEmpty">
+          <div class="hunt-empty-title">Ready to hunt</div>
+          <div class="muted">Say what the agent should do, then press Start hunt. Your coding agent picks the goal up over the MCP bridge and reports every move here.</div>
+          <input id="huntGoal" placeholder="e.g. Analyze the policy page and inscope assets and start hunting. Do not hunt on anything out of scope" autocomplete="off" />
+          <div class="ctrls">
+            <button class="btn hunt-start" id="btn-start-hunt" type="button">Start hunt</button>
+            <button class="btn link-btn" id="btn-choose-skill" type="button">Choose a skill</button>
+          </div>
+          <div id="huntSkills" class="chips hunt-skills"></div>
+        </div>
+        <div class="hunt-run" id="huntRun">
+          <div class="hunt-status" id="huntStatus">Thinking...</div>
+          <div class="muted" id="huntGoalEcho"></div>
+          <div class="hunt-steps" id="huntSteps"></div>
+        </div>
+      </div>
       <div class="scroll" id="feed"></div>
       <div style="padding: 0 10px 8px; display:flex; flex-direction:column; gap:6px;">
         <img id="shotPreview" class="shot-preview" alt="Viewport capture" />
@@ -81,6 +99,22 @@
       <div class="composer">
         <input id="prompt" placeholder="Ask AI, or run /observe, /som, /click o1, /fill o1 text, /lineage, /sources" autocomplete="off" />
         <button class="btn primary" id="btn-send" type="button">Run</button>
+      </div>
+    </section>
+
+    <!-- FINDINGS TAB -->
+    <section class="panel" id="tab-findings">
+      <div class="scroll">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Hunt Findings</span>
+            <button class="btn" id="btn-findings-refresh" type="button">Refresh</button>
+          </div>
+          <div class="muted">Findings the agent recorded with browser_hunt, plus the passive findings the hub logged. Report drafts are written, never submitted.</div>
+          <div id="huntFindingsList" class="recon-list">
+            <div class="muted">No findings yet.</div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -265,6 +299,28 @@
           <div id="mcpSyncStatus" class="muted"></div>
           <div class="ctrls">
             <button class="btn primary" id="btn-save-mcp" type="button">Save &amp; Connect MCP</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">Hunt Autopilot &amp; Notifications</span>
+          </div>
+          <div class="muted">Applies to every Start hunt. The agent is told what you picked; a report draft is only ever written, never submitted.</div>
+          <label class="chk-row">
+            <input id="huntAutoTriage" type="checkbox" />
+            <span>Auto triage: pause on a finding and triage it before hunting on</span>
+          </label>
+          <label class="chk-row">
+            <input id="huntAutoDraft" type="checkbox" />
+            <span>Auto draft: save a report draft for the program page (never submits)</span>
+          </label>
+          <label class="muted" for="huntWebhook">Notification webhook (Discord / Slack / custom, https only)</label>
+          <input id="huntWebhook" placeholder="https://discord.com/api/webhooks/..." autocomplete="off" />
+          <div class="muted">Sent from the local bridge, with secrets redacted, on a finding, when a hunt finishes, and when the agent is blocked. Leave empty for no outbound traffic.</div>
+          <div class="ctrls">
+            <button class="btn primary" id="btn-save-hunt" type="button">Save Hunt Settings</button>
+            <span id="huntCfgStatus" class="muted"></span>
           </div>
         </div>
 

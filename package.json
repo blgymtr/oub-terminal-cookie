@@ -23,6 +23,7 @@
     "test:e2e:faz52": "node test/e2e/faz52.mjs",
     "test:e2e:faz53": "node test/e2e/faz53.mjs",
     "test:e2e:faz54": "node test/e2e/faz54.mjs",
+    "test:e2e:faz56": "node test/e2e/faz56.mjs",
     "test:e2e:recon": "node test/e2e/recon.mjs",
     "bench:faz2": "node test/e2e/bench-faz2.mjs"
   },

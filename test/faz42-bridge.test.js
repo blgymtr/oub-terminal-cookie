@@ -460,8 +460,8 @@ test('FAZ4.2-5: fields compared across A, B, AND Anon (public-content when Anon 
   }
 });
 
-test('FAZ4.2-schema: browser_authz_diff exposes identityUrl & identityField and keeps 29 tools', async () => {
-  assert.equal(TOOL_DEFS.length, 29);
+test('FAZ4.2-schema: browser_authz_diff exposes identityUrl & identityField and keeps 30 tools', async () => {
+  assert.equal(TOOL_DEFS.length, 30);
   const tool = TOOL_DEFS.find((t) => t.name === 'browser_authz_diff');
   assert.ok(tool);
   assert.equal(tool.inputSchema.properties.identityUrl.type, 'string');
