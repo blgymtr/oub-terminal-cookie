@@ -887,6 +887,20 @@ async function applyHubStatePayload(cfg, r, host, isIncognito) {
   } else if (!resetState && sameInst && r.paused === false && r.resumedByHuman === true && remRev !== null && remRev > curRev) {
     updates.paused = false;
   }
+  // This heartbeat read the config, waited for the bridge, and worked out a policy from the
+  // answer -- all against the mode the config held when it started. A mode the human committed
+  // meanwhile would be written back to the one they left, because normalizeLocalPolicy holds the
+  // bridge'"'"'s policy down to the mode in that stale snapshot. policyRevision cannot catch it: the
+  // bridge answers with the revision both sides already agreed on. So the stored mode is read
+  // again here, and a policy worked out against a mode that has since changed is left out. Only
+  // this one answer is left out: the next heartbeat carries the bridge'"'"'s policy, a tightening
+  // also arrives over ext-policy and ext-pong, and a remote STOP is applied on its own path.
+  try {
+    const live = await chrome.storage.local.get({ mcpPolicy: null });
+    const liveMode = live && live.mcpPolicy && live.mcpPolicy.mode;
+    const snapMode = cfg.mcpPolicy && cfg.mcpPolicy.mode;
+    if (liveMode && snapMode && liveMode !== snapMode) delete updates.mcpPolicy;
+  } catch { /* storage unavailable; fall through with what the heartbeat worked out */ }
   await chrome.storage.local.set(updates);
   __cachedScopeHosts = Array.isArray(updates.scopeHosts) ? updates.scopeHosts.slice() : [];
   const merged = { ...cfg, ...updates };
