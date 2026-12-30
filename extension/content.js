@@ -854,6 +854,33 @@
   }
   // A tabbed view loads a panel only when its tab is clicked, and clicking is refused on protected hosts.
   // Those tabs are nearly always real links, so hand the caller their URLs instead of a dead end.
+  // Some platforms draw their program tabs with plain divs, so no selector finds them, yet every
+  // section sits at a fixed path under the program's own handle. Hand those over by name.
+  const PLATFORM_SECTIONS = Object.freeze({
+    'hackerone.com': {
+      reserved: new Set(['directory', 'opportunities', 'hacktivity', 'settings', 'reports', 'users',
+        'security', 'teams', 'programs', 'dashboard', 'leaderboard', 'notifications', 'payouts',
+        'sessions', 'start', 'hackers', 'resources', 'blog', 'explore', 'engagements', 'bounties',
+        'bug-bounty-programs', 'current-programs', 'vulnerability-disclosure-programs',
+        'profile', 'me', 'sign_in', 'sign_up', 'invitations', 'terms', 'privacy', 'about',
+        'jobs', 'careers', 'product', 'pricing', 'contact', 'assets', 'insights', 'calendars']),
+      sections: [['Scope', '/policy_scopes'], ['Hacktivity', '/hacktivity'], ['Thanks', '/thanks'], ['Updates', '/updates']],
+    },
+  });
+  function platformSections(here) {
+    if (!here) return null;
+    const plat = PLATFORM_SECTIONS[String(here.hostname || '').replace(/^www\./, '').toLowerCase()];
+    if (!plat) return null;
+    const segs = String(here.pathname || '').split('/').filter(Boolean);
+    if (segs.length !== 1) return null;
+    const handle = segs[0];
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$/.test(handle)) return null;
+    if (plat.reserved.has(handle.toLowerCase())) return null;
+    return plat.sections.map(([text, suffix]) => ({ text, url: '/' + handle + suffix }));
+  }
+  function onKnownPlatformPage() {
+    try { return platformSections(new URL(location.href)) !== null; } catch { return false; }
+  }
   function collectSectionLinks() {
     const sel = '[role="tab"] a[href], a[role="tab"][href], [role="treeitem"] a[href], a[role="treeitem"][href],'
       + ' [role="tablist"] a[href], nav a[href], [role="navigation"] a[href]';
@@ -874,6 +901,14 @@
       if (seen.has(key)) continue;
       seen.add(key);
       out.push({ text, url: key });
+    }
+    // A platform that draws its tabs without any tab markup would return nothing at all above.
+    for (const s of platformSections(here) || []) {
+      if (out.length >= 12) break;
+      if (s.url === here.pathname + here.search) continue;
+      if (seen.has(s.url)) continue;
+      seen.add(s.url);
+      out.push(s);
     }
     return out;
   }
@@ -945,7 +980,7 @@
     if (omittedChars) out.omittedChars = omittedChars;
     out.text = all.slice(offset, end);
     // Only where the caller would otherwise be stuck: a tabbed view, or a search that found nothing.
-    if (document.querySelector('[role="tab"], [role="tablist"], [role="treeitem"]') || out.shown === 'headings' || out.matches === 0) {
+    if (onKnownPlatformPage() || document.querySelector('[role="tab"], [role="tablist"], [role="treeitem"]') || out.shown === 'headings' || out.matches === 0) {
       const sections = collectSectionLinks();
       if (sections.length) out.sections = sections;
     }

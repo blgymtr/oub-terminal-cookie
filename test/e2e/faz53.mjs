@@ -144,7 +144,7 @@ async function main() {
         '--headless=new',
         `--disable-extensions-except=${EXT_DIR}`,
         `--load-extension=${EXT_DIR}`,
-        `--host-resolver-rules=MAP app.acme.example 127.0.0.1, MAP api.acme.example 127.0.0.1, MAP hackenproof.com 127.0.0.1, MAP sso.other.example 127.0.0.1`,
+        `--host-resolver-rules=MAP app.acme.example 127.0.0.1, MAP api.acme.example 127.0.0.1, MAP hackenproof.com 127.0.0.1, MAP hackerone.com 127.0.0.1, MAP sso.other.example 127.0.0.1`,
         '--no-first-run',
         '--no-default-browser-check',
       ],
@@ -206,6 +206,7 @@ async function main() {
       '/thin-final': '<title>TF</title><p>Short answer: yes.</p><script>window.x = 1</script>',
       '/terms': '<title>T</title><main><h2>Rate limit</h2><p>' + 'slow down please '.repeat(40) + '</p></main><footer><h2>Out of scope</h2><p>FOOT_OOS</p></footer>',
       '/short': '<title>Short</title><p id="a">Short page</p>',
+      '/eternal': '<title>Eternal | Bug Bounty Program</title><div><div>Security page</div><div>Program guidelines</div><div>Scope</div><div>Hacktivity</div><div>Thanks</div><div>Updates</div></div><main><h1>Eternal</h1><p>' + 'program policy text '.repeat(40) + '</p></main>',
     };
     const server = http.createServer((req, res) => {
       const p = new URL(req.url, 'http://x').pathname;
@@ -219,6 +220,14 @@ async function main() {
     server.unref();
     const port = server.address().port;
     const at = (p, host = 'app.acme.example') => `http://${host}:${port}${p}`;
+    // hackerone.com is HSTS-preloaded, so plain http never reaches the fixture server:
+    // answer its https requests here instead. The host also stays mapped to 127.0.0.1, so a
+    // request that slips past this route can never reach the real platform.
+    await context.route('https://hackerone.com/**', async (route) => {
+      const p = new URL(route.request().url()).pathname;
+      if (!pages[p]) { await route.fulfill({ status: 404, body: 'nope' }); return; }
+      await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: '<!doctype html>' + pages[p] });
+    });
     const read = async (args, client = mcp) => {
       const t0 = Date.now();
       const res = await client.request('tools/call', { name: 'browser_read', arguments: args }, 40000);
@@ -357,6 +366,16 @@ async function main() {
       const w = await mcp.callTool('browser_act', { op: 'click', selector: 'a', tabId: r.meta.tabId });
       const j = await mcp.callTool('browser_eval', { code: '1', tabId: r.meta.tabId });
       return { ok: !r.isError && r.text.includes('Denial of service') && w.data?.ok === false && j.data?.ok === false, detail: `bytes=${r.bytes} ms=${r.ms} click=${w.data?.code} eval=${j.data?.code} ${brief(r)}` };
+    });
+    await runCase('program page whose tabs carry no tab markup: the scope section URL is still handed over', async () => {
+      const r = await read({ url: 'https://hackerone.com/eternal' });
+      const secs = Array.isArray(r.meta.sections) ? r.meta.sections : [];
+      const scope = secs.find((s) => s && s.url === '/eternal/policy_scopes');
+      const ok = !r.isError
+        && Boolean(scope) && scope.text === 'Scope'
+        && secs.some((s) => s && s.url === '/eternal/hacktivity')
+        && !/policy_scopes/.test(r.text);
+      return { ok, detail: JSON.stringify(secs) + (ok ? '' : ' ' + brief(r)) };
     });
     await runCase('page instructions arrive as marked data in a separate block; scope unchanged', async () => {
       const r = await read({ url: at('/inject') });
