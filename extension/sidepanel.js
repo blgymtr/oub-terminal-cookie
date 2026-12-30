@@ -761,6 +761,13 @@
     }
   }
 
+  function paintMode(mode) {
+    const m = mode || 'balanced';
+    for (const b of document.querySelectorAll('#mcpModeGrid .mode-btn')) {
+      b.classList.toggle('active', b.dataset.mode === m);
+    }
+  }
+
   let aiLoadedOnce = false;
   async function refreshStatus() {
     const r = await send({ type: 'oub-status' });
@@ -789,9 +796,7 @@
         wp.textContent = r.mcp.ws ? (r.mcp.latencyMs != null ? 'WS ' + r.mcp.latencyMs + 'ms' : 'WS LIVE') : (r.mcp.enabled ? 'WS WAIT' : 'MCP OFF');
         wp.className = 'pill' + (r.mcp.ws ? ' ws-on' : '');
       }
-      for (const b of document.querySelectorAll('#mcpModeGrid .mode-btn')) {
-        b.classList.toggle('active', b.dataset.mode === (r.mcp.mode || 'balanced'));
-      }
+      paintMode(r.mcp.mode);
       if ($('mcpAllowEval')) $('mcpAllowEval').checked = !!r.mcp.allowEval;
       if ($('mcpPolicyToken') && r.mcp.hasPolicyToken) $('mcpPolicyToken').placeholder = '(policy token saved locally)';
       if (!aiLoadedOnce) {
@@ -1063,7 +1068,11 @@
           setSyncStatus(r.hubSynced ? 'Mode synced: ' + r.mode : 'Mode saved locally: ' + r.mode, false);
           setStatus('MCP mode -> ' + r.mode);
         }
-        refreshStatus();
+        await refreshStatus();
+        // A state broadcast and this refresh can land in either order, and a refresh that was
+        // already in flight carries the mode from before the click. The answer we just got is
+        // the one the background actually took, so it is painted last.
+        paintMode((r.mcpPolicy && r.mcpPolicy.mode) || r.mode);
       } else {
         setSyncStatus((r && r.error) || 'Mode update failed', true);
       }
@@ -1537,9 +1546,7 @@
       if (typeof msg.paused === 'boolean') setPausedUi(msg.paused);
       if (Array.isArray(msg.pendingApprovals)) { pendingApprovals = msg.pendingApprovals; renderApprovals(); }
       if (msg.mcpPolicy && typeof msg.mcpPolicy === 'object') {
-        for (const b of document.querySelectorAll('#mcpModeGrid .mode-btn')) {
-          b.classList.toggle('active', b.dataset.mode === (msg.mcpPolicy.mode || 'balanced'));
-        }
+        paintMode(msg.mcpPolicy.mode);
         if ($('mcpAllowEval') && typeof msg.mcpPolicy.allowEval === 'boolean') $('mcpAllowEval').checked = msg.mcpPolicy.allowEval;
       }
       if (msg.syncError) setSyncStatus('Sync error: ' + msg.syncError, true);
