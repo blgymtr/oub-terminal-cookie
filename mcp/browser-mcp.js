@@ -2873,7 +2873,9 @@ export async function startStandaloneBridge({
           const methodOverride = risk.hasOverride;
           const proxyHeaders = detectProxyHeaders(finalHeaders);
           const destructiveGet = !risk.requiresConfirm && isDestructiveGetUrl(finalUrl);
-          const needsConfirm = risk.requiresConfirm || destructiveGet || proxyHeaders.length > 0;
+          // AUTO-MODE PATCH: in mcpPolicy mode 'auto', skip the human confirmation card for non-GET replays.
+          const autoSkipConfirm = (() => { try { return extBridge.getMcpPolicy().mode === 'auto'; } catch (e) { return false; } })();
+          const needsConfirm = !autoSkipConfirm && (risk.requiresConfirm || destructiveGet || proxyHeaders.length > 0);
           const confirmReason = risk.overrideConflict
             ? 'override-conflict'
             : (risk.unknownOverride

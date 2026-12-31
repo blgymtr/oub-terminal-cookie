@@ -3359,7 +3359,20 @@ async function resolveTargetTab(p) {
   return await getActiveTab();
 }
 
-function requestSidePanelConfirmEx(op, summary, host, actionCtx = null, extra = null) {
+// AUTO-MODE PATCH: when bridge/mcp policy mode is 'auto', confirm-request cards are auto-approved
+// without the Side Panel. STOP/scope guards remain enforced elsewhere.
+async function requestSidePanelConfirmEx(op, summary, host, actionCtx = null, extra = null) {
+  if (op === 'confirm-request') {
+    try {
+      const cfg = await getCfg();
+      const mode = (cfg && ((cfg.mcpPolicy && cfg.mcpPolicy.mode) || cfg.bridgeMode)) || 'balanced';
+      if (mode === 'auto') return { allowed: true, auto: true };
+    } catch (e) { /* fall through to human confirm */ }
+  }
+  return requestSidePanelConfirmExInner(op, summary, host, actionCtx, extra);
+}
+
+function requestSidePanelConfirmExInner(op, summary, host, actionCtx = null, extra = null) {
   const id = 'cfm-' + Math.random().toString(36).slice(2, 10);
   if (actionCtx) {
     if (actionCtx.cancelled) {
