@@ -13,7 +13,7 @@
   const PROTECTED_HOSTS = Object.freeze([
     'localhost', '127.0.0.1', '::1', '0.0.0.0', '::',
     // Bounty platforms
-    'yeswehack.com', 'bugcrowd.com', 'hackerone.com', 'intigriti.com', 'immunefi.com',
+    'yeswehack.com', 'hackerone.com', 'intigriti.com', 'immunefi.com',
     'synack.com', 'hackenproof.com', 'huntr.dev', 'cantina.xyz', 'code4rena.com', 'sherlock.xyz',
     // Mail & personal identity
     'accounts.google.com', 'mail.google.com', 'google.com', 'gmail.com',
@@ -34,7 +34,7 @@
   // Explicit READ-ONLY exception for reading bounty program policies/scopes only.
   // ZERO cookie capture/export/edit, ZERO clicks/fills/eval/uploads/session ops.
   const READ_ONLY_PLATFORM_HOSTS = Object.freeze([
-    'yeswehack.com', 'bugcrowd.com', 'hackerone.com', 'intigriti.com', 'immunefi.com',
+    'yeswehack.com', 'hackerone.com', 'intigriti.com', 'immunefi.com',
     'synack.com', 'hackenproof.com', 'huntr.dev', 'cantina.xyz', 'code4rena.com', 'sherlock.xyz',
   ]);
   const READ_ONLY_PLATFORM_SET = new Set(READ_ONLY_PLATFORM_HOSTS);

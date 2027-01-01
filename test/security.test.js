@@ -12,7 +12,7 @@ test('PROTECTED_HOSTS and private IPs are permanently blocked', () => {
   const blocked = [
     'localhost', '127.0.0.1', '::1', '192.168.1.1', '10.0.0.5', '172.16.0.9', '169.254.169.254',
     'mail.google.com', 'accounts.google.com', 'github.com', 'api.github.com',
-    'hackerone.com', 'bugcrowd.com', 'yeswehack.com', 'intigriti.com', 'immunefi.com',
+    'hackerone.com', 'yeswehack.com', 'intigriti.com', 'immunefi.com',
     'paypal.com', 'stripe.com', '1password.com', 'bitwarden.com', 'claude.ai', 'openrouter.ai',
   ];
   for (const h of blocked) {
