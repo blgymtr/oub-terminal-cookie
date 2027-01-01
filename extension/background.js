@@ -3359,10 +3359,11 @@ async function resolveTargetTab(p) {
   return await getActiveTab();
 }
 
-// AUTO-MODE PATCH: when bridge/mcp policy mode is 'auto', confirm-request cards are auto-approved
-// without the Side Panel. STOP/scope guards remain enforced elsewhere.
+// AUTO-MODE PATCH: when bridge/mcp policy mode is 'auto', confirm-request cards and
+// file-upload confirmations are auto-approved without the Side Panel. STOP/scope guards remain enforced elsewhere.
+const AUTO_APPROVE_CONFIRM_OPS = new Set(['confirm-request', 'file-upload']);
 async function requestSidePanelConfirmEx(op, summary, host, actionCtx = null, extra = null) {
-  if (op === 'confirm-request') {
+  if (AUTO_APPROVE_CONFIRM_OPS.has(op)) {
     try {
       const cfg = await getCfg();
       const mode = (cfg && ((cfg.mcpPolicy && cfg.mcpPolicy.mode) || cfg.bridgeMode)) || 'balanced';
